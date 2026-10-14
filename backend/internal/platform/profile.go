@@ -41,10 +41,36 @@ func (c *Client) DebitBalance(ctx context.Context, userID string, amount float64
 	return nil
 }
 
+// legacyBilledSkew tolerates clock drift when accepting a legacy watermark.
+const legacyBilledSkew = 5 * time.Minute
+
+// billingStart returns where unbilled runtime begins: the latest of created_at,
+// runtime_billed_until, and the legacy metadata.last_billed_at watermark written
+// by the previous release (still read during the switch to the column). The
+// legacy value lived in client-writable metadata, so it only counts when it
+// parses and is not in the future; rejected reports a value that was ignored.
+func billingStart(createdAt time.Time, billedUntil *time.Time, legacy *string, now time.Time) (start time.Time, rejected bool) {
+	start = createdAt
+	if billedUntil != nil && billedUntil.After(start) {
+		start = *billedUntil
+	}
+	if legacy == nil || *legacy == "" {
+		return start, false
+	}
+	legacyAt, err := time.Parse(time.RFC3339Nano, *legacy)
+	if err != nil || legacyAt.After(now.Add(legacyBilledSkew)) {
+		return start, true
+	}
+	if legacyAt.After(start) {
+		start = legacyAt
+	}
+	return start, false
+}
+
 // BillSandboxRuntime charges unbilled wall-clock time for one sandbox at its
 // size's rate (rates.RatePerSec: per vCPU and GiB, or flat), debits the
-// owner's balance, and advances metadata.last_billed_at so the same seconds
-// are never charged twice.
+// owner's balance, and advances runtime_billed_until so the same seconds are
+// never charged twice.
 func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates billing.Config) {
 	if sandboxID == "" || !rates.Charges() {
 		return
@@ -58,16 +84,19 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates
 	defer tx.Rollback(ctx)
 
 	var (
-		userID     string
-		state      string
-		createdAt  time.Time
-		updatedAt  time.Time
-		lastUsedAt *time.Time
-		pausedAt   *time.Time
-		lastBilled *time.Time
-		vcpus      int
-		memoryMB   int
+		userID       string
+		state        string
+		createdAt    time.Time
+		updatedAt    time.Time
+		lastUsedAt   *time.Time
+		pausedAt     *time.Time
+		billedUntil  *time.Time
+		legacyBilled *string
+		vcpus        int
+		memoryMB     int
 	)
+	// The legacy watermark is read as raw text: casting it in SQL would fail the
+	// whole query (and skip billing) on a malformed value.
 	err = tx.QueryRow(ctx, `
 		SELECT user_id::text,
 		       COALESCE(vcpus, 0),
@@ -77,25 +106,22 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates
 		       updated_at,
 		       last_used_at,
 		       paused_at,
-		       CASE
-		         WHEN metadata ? 'last_billed_at'
-		              AND NULLIF(metadata->>'last_billed_at','') IS NOT NULL
-		         THEN (metadata->>'last_billed_at')::timestamptz
-		         ELSE NULL
-		       END
+		       runtime_billed_until,
+		       CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata->>'last_billed_at' END
 		FROM sandboxes
 		WHERE id::text = $1
 		FOR UPDATE`, sandboxID).Scan(
-		&userID, &vcpus, &memoryMB, &state, &createdAt, &updatedAt, &lastUsedAt, &pausedAt, &lastBilled,
+		&userID, &vcpus, &memoryMB, &state, &createdAt, &updatedAt, &lastUsedAt, &pausedAt, &billedUntil, &legacyBilled,
 	)
 	if err != nil {
 		slog.Warn("bill runtime: load sandbox failed", "sandbox_id", sandboxID, "err", err)
 		return
 	}
 
-	start := createdAt
-	if lastBilled != nil && lastBilled.After(createdAt) {
-		start = *lastBilled
+	start, rejected := billingStart(createdAt, billedUntil, legacyBilled, time.Now())
+	if rejected {
+		slog.Warn("bill runtime: ignored invalid legacy watermark",
+			"sandbox_id", sandboxID, "last_billed_at", *legacyBilled)
 	}
 
 	var end time.Time
@@ -133,20 +159,17 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates
 		return
 	}
 
-	// Stamp last_billed_at so we never double-charge these seconds.
+	// Stamp the watermark so we never double-charge these seconds, and drop the
+	// legacy metadata copy so only the server-owned column remains.
 	if _, err = tx.Exec(ctx, `
 		UPDATE sandboxes
-		SET metadata = jsonb_set(
-		      CASE
-		        WHEN jsonb_typeof(metadata) = 'object' THEN metadata
-		        ELSE '{}'::jsonb
-		      END,
-		      '{last_billed_at}',
-		      to_jsonb($2::text),
-		      true
-		    )
-		WHERE id::text = $1`, sandboxID, end.UTC().Format(time.RFC3339Nano)); err != nil {
-		slog.Warn("bill runtime: stamp last_billed_at failed", "sandbox_id", sandboxID, "err", err)
+		SET runtime_billed_until = $2,
+		    metadata = CASE
+		                 WHEN jsonb_typeof(metadata) = 'object' THEN metadata - 'last_billed_at'
+		                 ELSE metadata
+		               END
+		WHERE id::text = $1`, sandboxID, end.UTC()); err != nil {
+		slog.Warn("bill runtime: stamp runtime_billed_until failed", "sandbox_id", sandboxID, "err", err)
 		return
 	}
 

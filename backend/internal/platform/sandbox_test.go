@@ -25,6 +25,20 @@ func TestMarshalSandboxMetadataPreservesObject(t *testing.T) {
 	}
 }
 
+func TestMarshalSandboxMetadataDropsBillingWatermark(t *testing.T) {
+	input := map[string]any{"purpose": "test", "last_billed_at": "9999-01-01T00:00:00Z"}
+	metadata, err := marshalSandboxMetadata(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(metadata) != `{"purpose":"test"}` {
+		t.Fatalf("metadata=%s", metadata)
+	}
+	if _, ok := input["last_billed_at"]; !ok {
+		t.Fatal("caller's map was mutated")
+	}
+}
+
 func TestSandboxInsertQueriesCastIdleTimeoutConsistently(t *testing.T) {
 	for name, query := range map[string]string{
 		"insert": insertSandboxQuery,

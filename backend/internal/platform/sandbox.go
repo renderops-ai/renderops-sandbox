@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"time"
 
 	"backend/internal/metering"
@@ -67,6 +68,7 @@ func (c *Client) ListSandboxes(ctx context.Context, userID string) ([]SandboxLis
 			return nil, err
 		}
 		_ = json.Unmarshal(metadata, &item.Metadata)
+		delete(item.Metadata, legacyBilledKey) // server-owned; not part of the caller's labels
 		item.Created = created.UTC().Format(time.RFC3339)
 		items = append(items, item)
 	}
@@ -150,11 +152,18 @@ func (c *Client) InsertSandbox(ctx context.Context, sb Sandbox) error {
 	return nil
 }
 
+// legacyBilledKey is the server-owned billing watermark that used to live in
+// metadata. Billing still reads it during the switch to runtime_billed_until,
+// so callers must never be able to write it.
+const legacyBilledKey = "last_billed_at"
+
 func marshalSandboxMetadata(metadata map[string]any) ([]byte, error) {
 	if metadata == nil {
 		return []byte("{}"), nil
 	}
-	return json.Marshal(metadata)
+	clean := maps.Clone(metadata)
+	delete(clean, legacyBilledKey)
+	return json.Marshal(clean)
 }
 
 func (c *Client) UpdateSandboxState(ctx context.Context, id, state string) {
