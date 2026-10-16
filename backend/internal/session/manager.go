@@ -1,6 +1,7 @@
 package session
 
 import (
+	"backend/internal/exitreason"
 	"context"
 	"errors"
 	"fmt"
@@ -44,6 +45,8 @@ func logTail(value string) string {
 // (the sandboxes DB) can stay in sync. state is "active" | "paused" | "destroyed".
 type StateHook func(sessionID, userID, state string) error
 
+type ExitHook func(sessionID, userID, reason string) error
+
 // MeterSample is one accrual interval's RAW resource-time for a sandbox (no cost).
 type MeterSample struct {
 	UserID        string
@@ -81,6 +84,8 @@ type Manager struct {
 	slotBindMu       sync.Mutex // see BindSlotGrant
 	store            *Store
 	onState          StateHook
+	exitHookMu       sync.RWMutex
+	onExit           ExitHook
 	onMeter          MeterHook
 	vmManager        *firecracker.FireCrackerManager
 	template         *firecracker.SnapshotTemplate
@@ -264,6 +269,27 @@ func (m *Manager) notifyState(sess *Session, state string) error {
 		if err := m.onState(sess.ID, sess.UserID, state); err != nil {
 			return fmt.Errorf("report session %s state %s: %w", sess.ID, state, err)
 		}
+	}
+	return nil
+}
+
+// SetExitHook configures reason-aware terminal reports without changing the
+// legacy state hook used for pause/resume. Set before serving requests.
+func (m *Manager) SetExitHook(hook ExitHook) {
+	m.exitHookMu.Lock()
+	defer m.exitHookMu.Unlock()
+	m.onExit = hook
+}
+
+func (m *Manager) notifyExit(sess *Session, reason string) error {
+	m.exitHookMu.RLock()
+	hook := m.onExit
+	m.exitHookMu.RUnlock()
+	if hook == nil {
+		return m.notifyState(sess, "destroyed")
+	}
+	if err := hook(sess.ID, sess.UserID, reason); err != nil {
+		return fmt.Errorf("report session exit: %w", err)
 	}
 	return nil
 }
@@ -776,7 +802,7 @@ func (m *Manager) Destroy(ctx context.Context, sessionID string) error {
 		m.cleanupPausedFiles(sess)
 		m.purgeCheckpoints(sessionID)
 		m.persistManifest()
-		if err := m.notifyState(sess, "destroyed"); err != nil {
+		if err := m.notifyExit(sess, exitreason.From(ctx)); err != nil {
 			return err
 		}
 		m.forgetMeter(sessionID)
@@ -816,7 +842,7 @@ func (m *Manager) Destroy(ctx context.Context, sessionID string) error {
 	m.removePauseDirs(sessionID)
 	m.purgeCheckpoints(sessionID)
 
-	if err := m.notifyState(sess, "destroyed"); err != nil {
+	if err := m.notifyExit(sess, exitreason.From(ctx)); err != nil {
 		return err
 	}
 	m.forgetMeter(sessionID)
@@ -1446,6 +1472,7 @@ func (m *Manager) reapOnce(ctx context.Context, now time.Time) {
 	for _, sess := range m.store.All() {
 		sess.mu.Lock()
 		action := reapActionFor(sess, now)
+		reason := reapExitReason(sess, now)
 		sessionID := sess.ID
 		sess.mu.Unlock()
 
@@ -1458,11 +1485,22 @@ func (m *Manager) reapOnce(ctx context.Context, now time.Time) {
 				slog.Error("reaper auto-pause failed", "session_id", sessionID, "err", err)
 			}
 		case reapDestroy:
-			if err := m.Destroy(ctx, sessionID); err != nil {
+			if err := m.Destroy(exitreason.With(ctx, reason), sessionID); err != nil {
 				slog.Error("reaper destroy failed", "session_id", sessionID, "err", err)
 			}
 		}
 	}
+}
+
+// Called with sess.mu held. Idle pause itself is not a terminal exit.
+func reapExitReason(sess *Session, now time.Time) string {
+	if sess.MaxLifetime > 0 && !now.Before(sess.CreatedAt.Add(sess.MaxLifetime)) {
+		return exitreason.MaxLifetime
+	}
+	if sess.State == StatePaused && !now.Before(sess.PausedAt.Add(pauseTTL)) {
+		return exitreason.PausedExpired
+	}
+	return exitreason.Unknown
 }
 
 // reaper periodically PAUSES idle active sessions (freeing RAM/slot while

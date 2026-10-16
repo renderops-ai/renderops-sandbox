@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"backend/internal/exitreason"
 	"context"
 	"errors"
 	"fmt"
@@ -499,22 +500,35 @@ func (c *Client) releasePlacement(ctx context.Context, sandboxID, expectedWorker
 		return fmt.Errorf("begin placement release: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	return releasePlacementTx(ctx, tx, sandboxID, expectedWorkerID, finalState)
+}
+
+func releasePlacementTx(ctx context.Context, tx pgx.Tx, sandboxID, expectedWorkerID, finalState string) error {
 
 	var workerID *string
 	var vcpus, memoryMB, diskGB int
 	var currentState string
-	err = tx.QueryRow(ctx, `
-		SELECT host_id, vcpus, memory_mb, disk_gb, state
+	var ownerUserID string
+	err := tx.QueryRow(ctx, `
+		SELECT host_id, vcpus, memory_mb, disk_gb, state, user_id::text
 		FROM sandboxes
 		WHERE id=$1::uuid
 		FOR UPDATE`,
 		sandboxID,
-	).Scan(&workerID, &vcpus, &memoryMB, &diskGB, &currentState)
+	).Scan(&workerID, &vcpus, &memoryMB, &diskGB, &currentState, &ownerUserID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return orchestrator.ErrSandboxNotFound
 		}
 		return fmt.Errorf("lock sandbox placement for release: %w", err)
+	}
+	// The row lock makes the terminal event exactly-once for this transition.
+	// Retries and an API delete racing the worker's report must not rewrite it.
+	if workerID != nil && expectedWorkerID != "" && *workerID != expectedWorkerID {
+		return orchestrator.ErrInvalidState
+	}
+	if currentState == "destroyed" && finalState == "destroyed" {
+		return tx.Commit(ctx)
 	}
 	if workerID == nil {
 		if expectedWorkerID != "" {
@@ -534,6 +548,11 @@ func (c *Client) releasePlacement(ctx context.Context, sandboxID, expectedWorker
 				return fmt.Errorf("finalize unplaced sandbox: %w", err)
 			}
 		}
+		if finalState == "destroyed" {
+			if err := recordSandboxExit(ctx, tx, sandboxID, ownerUserID, currentState); err != nil {
+				return err
+			}
+		}
 		return tx.Commit(ctx)
 	}
 	if expectedWorkerID != "" && *workerID != expectedWorkerID {
@@ -551,8 +570,27 @@ func (c *Client) releasePlacement(ctx context.Context, sandboxID, expectedWorker
 	); err != nil {
 		return fmt.Errorf("clear sandbox placement: %w", err)
 	}
+	if finalState == "destroyed" {
+		if err := recordSandboxExit(ctx, tx, sandboxID, ownerUserID, currentState); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit placement release: %w", err)
+	}
+	return nil
+}
+
+// The terminal state and its cause commit together, including automatic worker
+// expiry. Existing audit_events storage is sufficient; no migration/backfill.
+func recordSandboxExit(ctx context.Context, tx pgx.Tx, sandboxID, ownerUserID, previousState string) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO audit_events(scope_type,scope_id,actor_type,action,resource_type,resource_id,outcome,metadata)
+		VALUES ('personal',$1::uuid,'system','sandbox.exited','sandbox',$2,'success',
+			jsonb_build_object('exit_reason',$3::text,'previous_state',$4::text))`,
+		ownerUserID, sandboxID, exitreason.From(ctx), previousState)
+	if err != nil {
+		return fmt.Errorf("record sandbox exit: %w", err)
 	}
 	return nil
 }

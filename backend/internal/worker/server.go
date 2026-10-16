@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"backend/internal/exitreason"
 	"context"
 	"encoding/json"
 	"errors"
@@ -234,7 +235,12 @@ func (s *Server) sandboxOp(w http.ResponseWriter, r *http.Request) {
 		s.revokeModelAccess(w, id)
 
 	case op == "" && r.Method == http.MethodDelete:
-		if err := s.svc.Destroy(r.Context(), id); err != nil {
+		ctx, err := exitreason.Receive(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		if err := s.svc.Destroy(ctx, id); err != nil {
 			if s.admission != nil && strings.Contains(strings.ToLower(err.Error()), "not found") {
 				s.admission.Release(id)
 			}

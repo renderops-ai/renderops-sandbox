@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"backend/internal/exitreason"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -144,6 +145,7 @@ func (c *Client) doWith(ctx context.Context, client *http.Client, method, path s
 		return err
 	}
 	req.Header.Set(plane.AuthHeader, c.token)
+	exitreason.Send(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

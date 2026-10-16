@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"backend/internal/exitreason"
 	"context"
 	"errors"
 
@@ -509,7 +510,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 
 			// Debit remaining wall-clock before destroy (sync so we don't lose the charge).
 			usageLogger.BillSandboxRuntime(r.Context(), sessionID, auth.Billing.ExecutionRateUSDPerSec)
-			if err := mgr.Destroy(r.Context(), sessionID); err != nil {
+			if err := mgr.Destroy(exitreason.With(r.Context(), exitreason.Deleted), sessionID); err != nil {
 				slog.Error("session destroy failed", "session_id", sessionID, "err", err)
 				http.Error(w, err.Error(), http.StatusNotFound)
 				return

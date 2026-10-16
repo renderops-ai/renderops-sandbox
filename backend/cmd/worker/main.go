@@ -7,6 +7,7 @@ import (
 	"backend/internal/cgroup"
 	"backend/internal/checkpoint"
 	"backend/internal/executor/firecracker"
+	"backend/internal/exitreason"
 	"backend/internal/gitproxy"
 	"backend/internal/ide"
 	"backend/internal/logagent"
@@ -387,6 +388,7 @@ func main() {
 	}
 
 	var onState session.StateHook
+	var onExit session.ExitHook
 	// A lost sandbox frees its local reservation; with an orchestrator, its
 	// final usage is flushed and the loss reported (the row becomes "lost").
 	onLost := func(sandboxID, _, _ string) error {
@@ -410,7 +412,7 @@ func main() {
 			defer cancel()
 			return orchestrationClient.ReportWorkerLost(ctx, workerID, sandboxID, reason)
 		}
-		onState = func(sandboxID, _ string, state string) error {
+		reportState := func(sandboxID, state, reason string) error {
 			switch state {
 			case "active":
 				admission.MarkActive(sandboxID)
@@ -428,8 +430,13 @@ func main() {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
+			if reason != "" {
+				ctx = exitreason.With(ctx, reason)
+			}
 			return orchestrationClient.ReportWorkerState(ctx, workerID, sandboxID, state)
 		}
+		onState = func(id, _ string, state string) error { return reportState(id, state, "") }
+		onExit = func(id, _ string, reason string) error { return reportState(id, "destroyed", reason) }
 	}
 
 	// The worker never accesses the DB. Lifecycle events go to the orchestrator;
@@ -446,6 +453,7 @@ func main() {
 		onState,
 		onMeter,
 	)
+	sessionMgr.SetExitHook(onExit)
 	if account := env("BLOB_STORAGE_ACCOUNT", ""); account != "" && env("SANDBOX_CHECKPOINTS_ENABLED", "true") != "false" {
 		store, err := template.NewAzureBlobStore(account, env("BLOB_SECRET_KEY", ""), env("SANDBOX_CHECKPOINT_CONTAINER_NAME", env("BLOB_CONTAINER_NAME", "")))
 		if err != nil {

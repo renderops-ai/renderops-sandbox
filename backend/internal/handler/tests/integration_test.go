@@ -2,6 +2,7 @@ package handler_test
 
 import (
 	"backend/internal/billing"
+	"backend/internal/exitreason"
 	"backend/internal/handler"
 	"backend/internal/middleware"
 	"backend/internal/orchestrator"
@@ -547,6 +548,7 @@ type fakeSessionService struct {
 	createErr     error
 	execTimeouts  []int    // timeoutSec of each Exec call
 	quietCommands []string // command of each ExecQuiet call
+	destroyReason string
 }
 
 func newFakeSessionService() *fakeSessionService {
@@ -640,6 +642,7 @@ func (f *fakeSessionService) Resume(ctx context.Context, sessionID string) error
 func (f *fakeSessionService) Destroy(ctx context.Context, sessionID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.destroyReason = exitreason.From(ctx)
 	if _, ok := f.sessions[sessionID]; !ok {
 		return fmt.Errorf("session %s not found", sessionID)
 	}

@@ -1,0 +1,24 @@
+package handler_test
+
+import (
+	"backend/internal/exitreason"
+	"backend/internal/plane"
+	"backend/internal/platform"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestPublicDeleteCannotChooseExitCause(t *testing.T) {
+	svc := newFakeSessionService()
+	svc.sessions["sandbox-1"] = &plane.SessionInfo{ID: "sandbox-1", UserID: "tenant-1"}
+	server := newTestServer(t, testDeps{sessionSvc: svc, resolver: &fakePlatformService{record: platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10}}})
+	req := httptest.NewRequest(http.MethodDelete, "/session/sandbox-1", nil)
+	req.Header.Set("Authorization", "Bearer ro_live_test-key")
+	req.Header.Set(exitreason.Header, exitreason.MaxLifetime)
+	res := httptest.NewRecorder()
+	server.ServeHTTP(res, req)
+	if res.Code != http.StatusNoContent || svc.destroyReason != exitreason.Deleted {
+		t.Fatalf("status=%d reason=%s body=%s", res.Code, svc.destroyReason, res.Body.String())
+	}
+}

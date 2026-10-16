@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"backend/internal/exitreason"
 	"context"
 	"encoding/json"
 	"errors"
@@ -131,6 +132,11 @@ func (s *HTTPServer) setWorkerDraining(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) workerState(w http.ResponseWriter, r *http.Request) {
+	ctx, err := exitreason.Receive(r)
+	if err != nil {
+		writeHTTPError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	var request struct {
 		State  string `json:"state"`
 		Reason string `json:"reason,omitempty"` // why a "lost" sandbox was lost
@@ -138,12 +144,11 @@ func (s *HTTPServer) workerState(w http.ResponseWriter, r *http.Request) {
 	if err := decodeHTTPJSON(w, r, &request); err != nil {
 		return
 	}
-	var err error
 	if strings.TrimSpace(request.State) == "lost" {
-		err = s.service.ReportWorkerLost(r.Context(), r.PathValue("workerID"), r.PathValue("sandboxID"), request.Reason)
+		err = s.service.ReportWorkerLost(ctx, r.PathValue("workerID"), r.PathValue("sandboxID"), request.Reason)
 	} else {
 		err = s.service.ReportWorkerState(
-			r.Context(),
+			ctx,
 			r.PathValue("workerID"),
 			r.PathValue("sandboxID"),
 			request.State,
@@ -238,7 +243,12 @@ func (s *HTTPServer) resume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) destroy(w http.ResponseWriter, r *http.Request) {
-	if err := s.service.Destroy(r.Context(), r.PathValue("sandboxID")); err != nil {
+	ctx, err := exitreason.Receive(r)
+	if err != nil {
+		writeHTTPError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if err := s.service.Destroy(ctx, r.PathValue("sandboxID")); err != nil {
 		writeServiceError(w, err)
 		return
 	}

@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"backend/internal/exitreason"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -125,6 +126,7 @@ func (c *Client) doWith(ctx context.Context, client *http.Client, method, path s
 		return err
 	}
 	request.Header.Set(AuthHeader, c.token)
+	exitreason.Send(request)
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}

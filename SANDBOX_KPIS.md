@@ -34,6 +34,15 @@ totals/percentiles on every sandbox row or duplicate billing amounts there.
   latency, failed provisions, resumes and application readiness. Historical
   events without valid metadata have no measurement; they are not backfilled
   from created_at/updated_at.
+- Exit reasons: one canonical `sandbox.exited` audit event, written in the same
+  transaction that makes the sandbox destroyed. The first durably recorded
+  terminal cause wins; duplicate worker/API reports do not rewrite the cause
+  or count again. Known causes: `deleted` (public delete), `max_lifetime`, and
+  `paused_expired` (paused-retention TTL). Active idle timeout only pauses a VM
+  and is NOT a terminal exit. Older successful destroy events without a cause
+  are counted as `unknown`; missing audit events are not invented. The query
+  prefers canonical exit records over legacy destroy audits per sandbox and
+  lifetime samples now also include canonical worker-expiry events.
 
 All queries are owner-scoped and parameterized. Windows are [start,end), and
 startup buckets explicitly use UTC regardless of the DB session timezone.
@@ -55,6 +64,10 @@ Backend:
   latency in the existing audit event (no migration or new writer service).
 - `backend/internal/handler/tests/integration_test.go`: assert non-negative
   measured duration on the dashboard lifecycle contract.
+- `backend/internal/exitreason`: validated trusted context/header propagation.
+  The public delete route overrides any client-supplied cause; only protected
+  internal routes accept the reason header. Worker reaper, internal clients,
+  worker exit hook and transactional placement release carry the cause.
 
 ## Verification / rollout
 
@@ -69,4 +82,12 @@ Backend:
   or changes the paused Azure migration. Other agents' edits remain untouched.
 
 CPU utilization, guest RAM usage, network rates, readiness probes, classified
-exit reasons and filesystem-used bytes remain separate telemetry work.
+OOM/crash evidence and filesystem-used bytes remain separate telemetry work.
+No OOM/crash category is inferred from a nonzero shell-command exit code.
+
+For exit-reason rollout, update the orchestrator, workers and control plane as
+well as the platform. The protocol uses an optional internal header so older
+senders remain compatible and their causes remain unknown. A worker that dies
+or loses its state report cannot supply a known cause: this slice does not add
+a durable worker-state outbox or crash/OOM detector. The chart is explicitly a
+count of recorded exits, not a claim that every physical VM loss is audited.
