@@ -43,9 +43,9 @@ var AgentSizes = []Size{
 var Large = AgentSizes[0]
 
 // DefaultAgent is the size an agent sandbox (Slack and dashboard agent
-// sessions) gets when it doesn't ask for one. It moves to 2cpu-8gb (what
-// Claude Code and Codex recommend in practice) once every worker serves it.
-var DefaultAgent = AgentSizes[0]
+// sessions) gets when it doesn't ask for one: 8 GB, what Claude Code and
+// Codex recommend in practice. Every worker serves it (WORKER_AGENT_SIZES).
+var DefaultAgent = AgentSizes[1]
 
 // aliases are older names still accepted by the API.
 var aliases = map[string]string{"large": Large.Name}
