@@ -80,8 +80,10 @@ func shellQuote(value string) string {
 // plugin options only from user and flag settings, so a repository's own
 // settings files cannot change this. It loads each directory's AGENTS.md
 // beside its CLAUDE.md; by default AGENTS.md is read only where a project
-// has no CLAUDE.md.
-const claudeSettings = `{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}` + "\n"
+// has no CLAUDE.md. includeCoAuthoredBy false keeps Claude Code's
+// "Generated with Claude Code" and Co-Authored-By lines out of the agent's
+// commits and messages; the platform's PR body says where the PR came from.
+const claudeSettings = `{"includeCoAuthoredBy":false,"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}` + "\n"
 
 // setupScript writes the session's guest files (idempotent; env and
 // system.txt are rewritten on every claim, so a new grant takes effect at the
