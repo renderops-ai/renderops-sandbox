@@ -117,6 +117,10 @@ services:
       SLACK_CLIENT_ID: ${SLACK_CLIENT_ID:-}
       SLACK_CLIENT_SECRET: ${SLACK_CLIENT_SECRET:-}
       SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
+      # Admin page (/dashboard/admin): comma-separated emails; empty hides it.
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      # Optional "TEAMID:CHANNELID" for high-severity security alerts; empty = off.
+      ADMIN_SLACK_CHANNEL: ${ADMIN_SLACK_CHANNEL:-}
     depends_on:
       postgres:
         condition: service_healthy
