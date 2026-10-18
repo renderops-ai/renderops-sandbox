@@ -108,6 +108,15 @@ type Relay struct {
 
 	mu       sync.Mutex
 	inflight map[string]int // by sandbox ID
+
+	// count, when set, is told every relayed request (the admin page's
+	// Model relay panel).
+	count func(userID string, status int, took time.Duration)
+}
+
+// CountRequests sets what every relayed request is reported to.
+func (r *Relay) CountRequests(count func(userID string, status int, took time.Duration)) {
+	r.count = count
 }
 
 func New(store Store, key []byte, workerToken string) *Relay {
@@ -199,8 +208,12 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		},
 	}
 	proxy.ServeHTTP(recorder, req.WithContext(ctx))
+	took := r.now().Sub(started)
 	slog.Info("model relay request", "sandbox_id", sandboxID, "user_id", sandbox.UserID, "model", creds.Model,
-		"path", apiPath, "status", recorder.status, "duration_ms", r.now().Sub(started).Milliseconds())
+		"path", apiPath, "status", recorder.status, "duration_ms", took.Milliseconds())
+	if r.count != nil {
+		r.count(sandbox.UserID, recorder.status, took)
+	}
 }
 
 func allowedPath(path string) bool {

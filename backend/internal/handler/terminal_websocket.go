@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"backend/internal/middleware"
+	"backend/internal/platform"
 	"backend/internal/terminal"
 
 	"github.com/coder/websocket"
@@ -56,6 +57,14 @@ var terminalClosed = terminalEnd{status: websocket.StatusNormalClosure, reason: 
 func terminalLost(status websocket.StatusCode, reason string, err error) terminalEnd {
 	return terminalEnd{status: status, reason: reason, err: err}
 }
+
+// terminalDropLogger receives terminal.dropped audit events (the admin page's
+// Agents panel); nil records nothing. Set once at startup.
+var terminalDropLogger platform.UsageLogger
+
+// RecordTerminalDropsTo makes every terminal that ends without its program
+// exiting an audit event (action terminal.dropped, outcome failure).
+func RecordTerminalDropsTo(logger platform.UsageLogger) { terminalDropLogger = logger }
 
 func AttachTerminalHandler(placements TerminalPlacementResolver, workers TerminalAttachmentWorker, terminals *terminal.Manager, allowedOrigins []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +128,10 @@ func AttachTerminalHandler(placements TerminalPlacementResolver, workers Termina
 			slog.Warn("terminal stream ended without exit",
 				"terminal_id", terminalID, "sandbox_id", session.SandboxID,
 				"reason", end.reason, "close_status", int(end.status), "err", end.err, "request_id", requestID)
+			if logger := terminalDropLogger; logger != nil {
+				recordAuditOutcomeAsync(logger, r, session.UserID, "", "terminal.dropped", "sandbox", session.SandboxID, "failure",
+					map[string]any{"reason": end.reason, "terminal_id": terminalID, "close_status": int(end.status), "error": auditError(end.err)})
+			}
 		}
 		_ = connection.Close(end.status, end.reason)
 	}

@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -72,6 +73,9 @@ func main() {
 	retentionCtx, stopRetention := context.WithCancel(context.Background())
 	defer stopRetention()
 	go platformClient.RunLogRetention(retentionCtx)
+	// Per-minute counters for the admin page (metric_counters).
+	counters := platform.NewCounters(platformClient)
+	go counters.Run(retentionCtx)
 
 	executionPolicy, err := platformClient.LoadExecutionPolicy(context.Background())
 	if err != nil {
@@ -160,6 +164,7 @@ func main() {
 	}
 
 	publicMux := http.NewServeMux()
+	handler.RecordTerminalDropsTo(platformClient)
 	publicMux.HandleFunc("/session", handler.SessionHandler(svc, platformClient))
 	publicMux.HandleFunc("/session/", handler.SessionHandler(svc, platformClient))
 	publicMux.HandleFunc("GET /v1/catalog", handler.CatalogHandler())
@@ -187,7 +192,11 @@ func main() {
 	rootMux.Handle(metering.Route, metering.Handler(platformClient, cfg.WorkerToken))
 	rootMux.Handle(logstream.Route, logstream.Handler(platformClient, cfg.WorkerToken))
 	if len(secretsKey) > 0 {
-		rootMux.Handle(plane.RouteModelRelay, modelrelay.New(platformClient, secretsKey, cfg.WorkerToken))
+		relay := modelrelay.New(platformClient, secretsKey, cfg.WorkerToken)
+		relay.CountRequests(func(userID string, status int, took time.Duration) {
+			counters.Add("model_relay", userID+"|"+strconv.Itoa(status), took)
+		})
+		rootMux.Handle(plane.RouteModelRelay, relay)
 	}
 	rootMux.HandleFunc("GET /v1/terminals/{terminalID}", handler.AttachTerminalHandler(orchestratorClient, terminalWorkers, terminalManager, cfg.TerminalAllowedOrigins))
 	rootMux.Handle("/", middleware.Auth(platformClient, executionPolicy, billingConfig)(publicMux))

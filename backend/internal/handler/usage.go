@@ -17,6 +17,17 @@ func recordAuditEventAsync(
 	userID, apiKeyID, action, resourceType, resourceID string,
 	metadata map[string]any,
 ) {
+	recordAuditOutcomeAsync(logger, r, userID, apiKeyID, action, resourceType, resourceID, "success", metadata)
+}
+
+// recordAuditOutcomeAsync is recordAuditEventAsync with the outcome given
+// ("success" or "failure"); the admin page reads failure rates from it.
+func recordAuditOutcomeAsync(
+	logger platform.UsageLogger,
+	r *http.Request,
+	userID, apiKeyID, action, resourceType, resourceID, outcome string,
+	metadata map[string]any,
+) {
 	actorType := "user"
 	if apiKeyID != "" {
 		actorType = "api_key"
@@ -34,7 +45,7 @@ func recordAuditEventAsync(
 		Action:        action,
 		ResourceType:  resourceType,
 		ResourceID:    resourceID,
-		Outcome:       "success",
+		Outcome:       outcome,
 		RequestID:     middleware.RequestIDFromContext(r.Context()),
 		IPAddress:     ipAddress,
 		UserAgent:     r.UserAgent(),
@@ -135,4 +146,16 @@ func resolveDuration(requestedSec *int, def, cap time.Duration) time.Duration {
 		return cap
 	}
 	return d
+}
+
+// auditError is an error as audit metadata: short, and "" for none.
+func auditError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	return msg
 }

@@ -459,8 +459,11 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			if !ownsLiveSession(w, r, mgr, sessionID, auth.TenantID, requestID) {
 				return
 			}
+			pauseStarted := time.Now()
 			if err := mgr.Pause(r.Context(), sessionID); err != nil {
 				slog.Error("session pause failed", "session_id", sessionID, "err", err)
+				recordAuditOutcomeAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.paused", "sandbox", sessionID, "failure",
+					map[string]any{"error": auditError(err), "duration_ms": time.Since(pauseStarted).Milliseconds()})
 				if writeIfLost(w, requestID, sessionID, err) {
 					return
 				}
@@ -470,7 +473,8 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			// Bill active time up to the pause.
 			billRuntimeAsync(usageLogger, sessionID, auth.Billing)
 			// state + timeline sync to the DB is handled by the manager's state hook
-			recordAuditEventAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.paused", "sandbox", sessionID, nil)
+			recordAuditEventAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.paused", "sandbox", sessionID,
+				map[string]any{"duration_ms": time.Since(pauseStarted).Milliseconds()})
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]string{"status": "success", "session_id": sessionID, "state": "paused"})
 
@@ -484,8 +488,11 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			if !ownsLiveSession(w, r, mgr, sessionID, auth.TenantID, requestID) {
 				return
 			}
+			resumeStarted := time.Now()
 			if err := mgr.Resume(r.Context(), sessionID); err != nil {
 				slog.Error("session resume failed", "session_id", sessionID, "err", err)
+				recordAuditOutcomeAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.resumed", "sandbox", sessionID, "failure",
+					map[string]any{"error": auditError(err), "duration_ms": time.Since(resumeStarted).Milliseconds()})
 				if writeIfLost(w, requestID, sessionID, err) {
 					return
 				}
@@ -493,7 +500,8 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				return
 			}
 			// state + timeline sync to the DB is handled by the manager's state hook
-			recordAuditEventAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.resumed", "sandbox", sessionID, nil)
+			recordAuditEventAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.resumed", "sandbox", sessionID,
+				map[string]any{"duration_ms": time.Since(resumeStarted).Milliseconds()})
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]string{"status": "success", "session_id": sessionID, "state": "active"})
 
