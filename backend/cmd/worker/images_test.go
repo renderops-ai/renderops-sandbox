@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"backend/internal/sandboximage"
+	"backend/internal/vmsize"
 )
 
 func TestParseWorkerImages(t *testing.T) {
@@ -45,5 +48,26 @@ func TestWriteSparseRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) {
 		t.Fatalf("round trip mismatch: got %d bytes", len(got))
+	}
+}
+
+func TestImageSizesServedByThisWorker(t *testing.T) {
+	names := func(sizes []vmsize.Size) []string {
+		var out []string
+		for _, s := range sizes {
+			out = append(out, s.Name)
+		}
+		return out
+	}
+	t.Setenv("WORKER_AGENT_SIZES", "")
+	if got := names(imageSizes("agents", agentSizesFromEnv())); strings.Join(got, ",") != "2cpu-4gb,2cpu-8gb" {
+		t.Errorf("default agent sizes = %v", got)
+	}
+	t.Setenv("WORKER_AGENT_SIZES", " large, 8cpu-32gb ,bogus")
+	if got := names(imageSizes("agents", agentSizesFromEnv())); strings.Join(got, ",") != "2cpu-4gb,8cpu-32gb" {
+		t.Errorf("configured agent sizes = %v", got)
+	}
+	if got := names(imageSizes(sandboximage.Default, map[string]bool{})); strings.Join(got, ",") != "nano,small,medium" {
+		t.Errorf("the default image keeps the standard menu: %v", got)
 	}
 }

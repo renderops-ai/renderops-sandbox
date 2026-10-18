@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"backend/internal/vmsize"
 )
 
 const Default = "alpine"
@@ -30,20 +32,21 @@ func PoolKey(image, sizeKey string) string {
 
 // sizesByImage lists the size names each known image may run at. The standard
 // Alpine image keeps the original menu; the agents image (Claude Code, Codex)
-// needs 4 GB, so it only runs at "large".
+// needs at least 4 GB, so it runs at the agent sizes (vmsize.AgentSizes).
 var sizesByImage = map[string][]string{
 	Default:  {"nano", "small", "medium"},
-	"agents": {"large"},
+	"agents": {"2cpu-4gb", "2cpu-8gb", "4cpu-16gb", "8cpu-32gb"},
 }
 
 // Sizes returns the size names image may run at, or nil when the image has no
 // restriction (worker routing then decides whether it can run).
 func Sizes(image string) []string { return sizesByImage[image] }
 
-// SizeAllowed reports whether a sandbox of image may run at the named size.
+// SizeAllowed reports whether a sandbox of image may run at the named size (an
+// alias such as "large" counts as the size it names).
 func SizeAllowed(image, size string) bool {
 	allowed, known := sizesByImage[image]
-	return !known || slices.Contains(allowed, size)
+	return !known || slices.Contains(allowed, vmsize.Canonical(size))
 }
 
 // The public model is three choices: an OS, a template built on that OS, and a

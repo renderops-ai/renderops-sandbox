@@ -313,7 +313,9 @@ func main() {
 		sizeTemplates[sandboximage.PoolKey(sandboximage.Default, sizeKey)] = tmpl
 	}
 	// Pinned extra images (WORKER_IMAGES, e.g. agents); one that fails is left out.
-	for key, tmpl := range addExtraImages(context.Background(), cfg, vmManager, baseCfg, imageConfigs) {
+	// Agent sizes are the ones this worker serves (WORKER_AGENT_SIZES).
+	agentSizes := agentSizesFromEnv()
+	for key, tmpl := range addExtraImages(context.Background(), cfg, vmManager, baseCfg, imageConfigs, agentSizes) {
 		sizeTemplates[key] = tmpl
 	}
 
@@ -321,7 +323,11 @@ func main() {
 	// limits are derived from the size, matching the monolith.
 	sizePools := make(map[string]*firecracker.VMPool, len(imageConfigs)*len(vmsize.Sizes))
 	for image, imageCfg := range imageConfigs {
-		for _, sz := range imageSizes(image) {
+		for _, sz := range imageSizes(image, agentSizes) {
+			key := sandboximage.PoolKey(image, sz.Key())
+			if image != sandboximage.Default && sizeTemplates[key] == nil {
+				continue // its template failed: no pool, so creates go elsewhere
+			}
 			szCfg := imageCfg
 			szCfg.VCPUCount = sz.VCPUs
 			szCfg.MemSizeMiB = sz.MemoryMB
@@ -331,7 +337,6 @@ func main() {
 				CPUPeriodUS: vmsize.CgroupCPUPeriodUS,
 				MemMaxBytes: sz.CgroupMemMaxBytes(),
 			}
-			key := sandboximage.PoolKey(image, sz.Key())
 			sizePools[key] = firecracker.NewVMPoolWithSnapshot(0, slotCount, szCfg, vmManager, szCgroup, sizeTemplates[key], false, false)
 		}
 	}

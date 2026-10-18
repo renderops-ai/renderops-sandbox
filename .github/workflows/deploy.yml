@@ -98,6 +98,7 @@ jobs:
               - 'backend/internal/rpc/**'
               - 'backend/internal/sandboximage/**'
               - 'backend/internal/terminal/**'
+              - 'backend/internal/vmsize/**'
               - 'backend/cmd/orchestrator/**'
               - 'backend/internal/orchestrator/**'
               - 'backend/internal/platform/**'

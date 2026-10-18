@@ -1,6 +1,10 @@
 package platform
 
-import "context"
+import (
+	"context"
+
+	"backend/internal/billing"
+)
 
 type KeyResolver interface {
 	ResolveKey(keyHash string) (KeyRecord, error)
@@ -20,7 +24,7 @@ type UsageLogger interface {
 	InsertAuditEvent(ctx context.Context, event AuditEvent) error
 	ListSandboxes(ctx context.Context, userID string) ([]SandboxListItem, error)
 	// BillSandboxRuntime debits the owner's balance for unbilled wall-clock time.
-	BillSandboxRuntime(ctx context.Context, sandboxID string, ratePerSec float64)
+	BillSandboxRuntime(ctx context.Context, sandboxID string, rates billing.Config)
 }
 
 type Service interface {

@@ -1,6 +1,10 @@
 package sandboximage
 
-import "testing"
+import (
+	"testing"
+
+	"backend/internal/vmsize"
+)
 
 func TestNormalize(t *testing.T) {
 	tests := []struct {
@@ -42,8 +46,12 @@ func TestSizeAllowed(t *testing.T) {
 		{Default, "nano", true},
 		{Default, "medium", true},
 		{Default, "large", false},
-		{"agents", "large", true},
+		{"agents", "large", true}, // the old name of 2cpu-4gb
+		{"agents", "2cpu-4gb", true},
+		{"agents", "2cpu-8gb", true},
+		{"agents", "8cpu-32gb", true},
 		{"agents", "nano", false},
+		{Default, "2cpu-8gb", false},
 		{"custom-image", "large", true}, // unknown images are left to worker routing
 	}
 	for _, c := range cases {
@@ -77,5 +85,15 @@ func TestResolve(t *testing.T) {
 	}
 	if os, template := Describe("agents"); os != "alpine" || template != "agents" {
 		t.Errorf("Describe(agents) = %q, %q", os, template)
+	}
+}
+
+func TestEveryImageSizeIsOnTheMenu(t *testing.T) {
+	for image, names := range sizesByImage {
+		for _, name := range names {
+			if _, err := vmsize.ByName(name); err != nil {
+				t.Errorf("image %q lists size %q, which vmsize doesn't have: %v", image, name, err)
+			}
+		}
 	}
 }

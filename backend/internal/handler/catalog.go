@@ -12,6 +12,7 @@ import (
 
 type catalogSize struct {
 	Name     string `json:"name"`
+	Label    string `json:"label"` // "2 vCPU · 8 GB"
 	VCPUs    int    `json:"vcpus"`
 	MemoryMB int    `json:"memory_mb"`
 	DiskGB   int    `json:"disk_gb"`
@@ -45,7 +46,7 @@ func CatalogHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		response := catalogResponse{OS: sandboximage.Catalog(), Agents: catalogAgents}
 		for _, sz := range vmsize.All() {
-			response.Sizes = append(response.Sizes, catalogSize{Name: sz.Name, VCPUs: sz.VCPUs, MemoryMB: sz.MemoryMB, DiskGB: sz.DiskGB})
+			response.Sizes = append(response.Sizes, catalogSize{Name: sz.Name, Label: sz.Label(), VCPUs: sz.VCPUs, MemoryMB: sz.MemoryMB, DiskGB: sz.DiskGB})
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "max-age=60")

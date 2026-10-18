@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"backend/internal/billing"
 	"context"
 	"fmt"
 	"log/slog"
@@ -40,11 +41,12 @@ func (c *Client) DebitBalance(ctx context.Context, userID string, amount float64
 	return nil
 }
 
-// BillSandboxRuntime charges unbilled wall-clock time for one sandbox at
-// ratePerSec ($/s), debits the owner's balance, and advances metadata.last_billed_at
-// so the same seconds are never charged twice.
-func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, ratePerSec float64) {
-	if sandboxID == "" || ratePerSec <= 0 {
+// BillSandboxRuntime charges unbilled wall-clock time for one sandbox at its
+// size's rate (rates.RatePerSec: per vCPU and GiB, or flat), debits the
+// owner's balance, and advances metadata.last_billed_at so the same seconds
+// are never charged twice.
+func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates billing.Config) {
+	if sandboxID == "" || !rates.Charges() {
 		return
 	}
 
@@ -63,9 +65,13 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rateP
 		lastUsedAt *time.Time
 		pausedAt   *time.Time
 		lastBilled *time.Time
+		vcpus      int
+		memoryMB   int
 	)
 	err = tx.QueryRow(ctx, `
 		SELECT user_id::text,
+		       COALESCE(vcpus, 0),
+		       COALESCE(memory_mb, 0),
 		       state,
 		       created_at,
 		       updated_at,
@@ -80,7 +86,7 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rateP
 		FROM sandboxes
 		WHERE id::text = $1
 		FOR UPDATE`, sandboxID).Scan(
-		&userID, &state, &createdAt, &updatedAt, &lastUsedAt, &pausedAt, &lastBilled,
+		&userID, &vcpus, &memoryMB, &state, &createdAt, &updatedAt, &lastUsedAt, &pausedAt, &lastBilled,
 	)
 	if err != nil {
 		slog.Warn("bill runtime: load sandbox failed", "sandbox_id", sandboxID, "err", err)
@@ -114,7 +120,7 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rateP
 	if seconds < 1 {
 		return
 	}
-	cost := seconds * ratePerSec
+	cost := seconds * rates.RatePerSec(vcpus, memoryMB)
 	if cost <= 0 {
 		return
 	}

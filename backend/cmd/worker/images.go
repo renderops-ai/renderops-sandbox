@@ -55,16 +55,45 @@ func parseWorkerImages(value string) ([]extraImage, error) {
 	return images, nil
 }
 
-// imageSizes returns the sizes an image is served at on this worker.
-func imageSizes(image string) []vmsize.Size {
+// defaultAgentSizes is WORKER_AGENT_SIZES when unset: the original agents
+// size and the agent default. Bigger sizes are opt-in per worker, since each
+// one costs a template (its full guest memory on disk) at every start.
+const defaultAgentSizes = "2cpu-4gb,2cpu-8gb"
+
+// agentSizesFromEnv is the set of agent sizes (vmsize.AgentSizes) this worker
+// builds templates and pools for: WORKER_AGENT_SIZES, comma-separated names
+// ("large" works as 2cpu-4gb); unknown names are ignored with a warning.
+func agentSizesFromEnv() map[string]bool {
+	out := map[string]bool{}
+	for _, name := range strings.Split(env("WORKER_AGENT_SIZES", defaultAgentSizes), ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		sz, err := vmsize.ByName(name)
+		if err != nil {
+			slog.Warn("WORKER_AGENT_SIZES: unknown size ignored", "size", name, "err", err)
+			continue
+		}
+		out[sz.Name] = true
+	}
+	return out
+}
+
+// imageSizes returns the sizes an image is served at on this worker: the
+// standard menu for the default image, else the image's sizes (sandboximage)
+// that this worker serves (served; nil serves them all).
+func imageSizes(image string, served map[string]bool) []vmsize.Size {
 	if image == sandboximage.Default {
 		return vmsize.Sizes
 	}
 	var sizes []vmsize.Size
 	for _, name := range sandboximage.Sizes(image) {
-		if sz, err := vmsize.ByName(name); err == nil {
-			sizes = append(sizes, sz)
+		sz, err := vmsize.ByName(name)
+		if err != nil || (served != nil && !served[sz.Name]) {
+			continue
 		}
+		sizes = append(sizes, sz)
 	}
 	return sizes
 }
@@ -73,7 +102,7 @@ func imageSizes(image string) []vmsize.Size {
 // it to imageConfigs. An image that cannot be fetched or templated is left out,
 // so the worker keeps serving the others and never advertises a broken image.
 // Returns the extra images' templates keyed by pool key.
-func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig, imageConfigs map[string]firecracker.VMConfig) map[string]*firecracker.SnapshotTemplate {
+func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig, imageConfigs map[string]firecracker.VMConfig, served map[string]bool) map[string]*firecracker.SnapshotTemplate {
 	templates := map[string]*firecracker.SnapshotTemplate{}
 	images, err := parseWorkerImages(env("WORKER_IMAGES", ""))
 	if err != nil {
@@ -96,9 +125,9 @@ func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *fi
 
 	for _, img := range images {
 		logger := slog.With("image", img.Name, "version", img.Version)
-		sizes := imageSizes(img.Name)
+		sizes := imageSizes(img.Name, served)
 		if len(sizes) == 0 {
-			logger.Error("image has no sizes in sandboximage; not serving it")
+			logger.Error("image has no sizes this worker serves (sandboximage, WORKER_AGENT_SIZES); not serving it")
 			continue
 		}
 		rootfs, err := fetchImageRootfs(ctx, store, filepath.Join(cfg.RootDirectory, "images"), img)
@@ -127,12 +156,14 @@ func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *fi
 			}
 			tmpl, err := createTemplateWithRetry(vmManager, szCfg, snapDir, 3)
 			if err != nil {
-				logger.Error("image template failed; not serving it", "size", sz.Name, "err", err)
-				break
+				// Only this size is left out: the worker has no pool for it and
+				// answers no_capacity, so the orchestrator places it elsewhere.
+				logger.Error("image template failed; not serving this size", "size", sz.Name, "err", err)
+				continue
 			}
 			imageTemplates[sandboximage.PoolKey(img.Name, sz.Key())] = tmpl
 		}
-		if len(imageTemplates) != len(sizes) {
+		if len(imageTemplates) == 0 {
 			continue
 		}
 		imageConfigs[img.Name] = imageCfg

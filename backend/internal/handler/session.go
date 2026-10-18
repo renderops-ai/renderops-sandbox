@@ -303,12 +303,12 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				Language:      req.Language,
 				DurationMs:    int(execDurationMs),
 				ExitCode:      int(result.ExitCode),
-				CostUSD:       (execDurationMs / 1000.0) * auth.Billing.ExecutionRateUSDPerSec,
+				CostUSD:       (execDurationMs / 1000.0) * auth.Billing.RatePerSec(sessSt.VCPUs, sessSt.MemoryMB),
 				Stdout:        truncate(result.Stdout, 64*1024),
 				Stderr:        truncate(result.Stderr, 64*1024),
 			})
 			// Wall-clock sandbox time is what burns credit (not just this command).
-			billRuntimeAsync(usageLogger, sessionID, auth.Billing.ExecutionRateUSDPerSec)
+			billRuntimeAsync(usageLogger, sessionID, auth.Billing)
 			recordRunOutputAsync(usageLogger, platform.SandboxRun{
 				ID:         uuid.NewString(),
 				SandboxID:  sessionID,
@@ -428,11 +428,11 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				Language:      "bash",
 				DurationMs:    int(execDurationMs),
 				ExitCode:      int(result.ExitCode),
-				CostUSD:       (execDurationMs / 1000.0) * auth.Billing.ExecutionRateUSDPerSec,
+				CostUSD:       (execDurationMs / 1000.0) * auth.Billing.RatePerSec(sessSt.VCPUs, sessSt.MemoryMB),
 				Stdout:        truncate(recordedStdout, 64*1024),
 				Stderr:        truncate(recordedStderr, 64*1024),
 			})
-			billRuntimeAsync(usageLogger, sessionID, auth.Billing.ExecutionRateUSDPerSec)
+			billRuntimeAsync(usageLogger, sessionID, auth.Billing)
 			recordRunOutputAsync(usageLogger, platform.SandboxRun{
 				ID:         uuid.NewString(),
 				SandboxID:  sessionID,
@@ -468,7 +468,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				return
 			}
 			// Bill active time up to the pause.
-			billRuntimeAsync(usageLogger, sessionID, auth.Billing.ExecutionRateUSDPerSec)
+			billRuntimeAsync(usageLogger, sessionID, auth.Billing)
 			// state + timeline sync to the DB is handled by the manager's state hook
 			recordAuditEventAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.paused", "sandbox", sessionID, nil)
 			w.Header().Set("Content-Type", "application/json")
@@ -509,7 +509,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			}
 
 			// Debit remaining wall-clock before destroy (sync so we don't lose the charge).
-			usageLogger.BillSandboxRuntime(r.Context(), sessionID, auth.Billing.ExecutionRateUSDPerSec)
+			usageLogger.BillSandboxRuntime(r.Context(), sessionID, auth.Billing)
 			if err := mgr.Destroy(exitreason.With(r.Context(), exitreason.Deleted), sessionID); err != nil {
 				slog.Error("session destroy failed", "session_id", sessionID, "err", err)
 				http.Error(w, err.Error(), http.StatusNotFound)

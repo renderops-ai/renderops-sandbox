@@ -235,7 +235,7 @@ func TestEnsureCreatesTheSandboxAndPreparesTheWorkspace(t *testing.T) {
 	}
 	spec := env.sandboxes.specs[0]
 	want := controlplane.SandboxSpec{ID: sandboxID, UserID: "user-1", Name: "agent-6a1f0c2e", BillingModel: "payg", Image: "agents",
-		VCPUs: 2, MemoryMB: 4096, DiskGB: 20, Internet: true, IdleTimeout: 20 * time.Minute, MaxLifetime: 24 * time.Hour}
+		VCPUs: 2, MemoryMB: 8192, DiskGB: 32, Internet: true, IdleTimeout: 20 * time.Minute, MaxLifetime: 24 * time.Hour}
 	if fmt.Sprint(spec) != fmt.Sprint(want) {
 		t.Fatalf("spec = %+v", spec)
 	}

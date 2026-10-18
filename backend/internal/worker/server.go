@@ -120,6 +120,13 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "sandbox_id is required")
 		return
 	}
+	// A size this worker has no pool for (WORKER_AGENT_SIZES, or its template
+	// failed) is no capacity here: the orchestrator then tries another worker.
+	if pools, ok := s.svc.(sizeServer); ok && !pools.Serves(req.Image, req.VCPUs, req.MemoryMB, req.DiskGB) {
+		writeErr(w, http.StatusTooManyRequests, "no_capacity",
+			fmt.Sprintf("this worker does not serve image %q at %dvcpu/%dMB/%dGB", req.Image, req.VCPUs, req.MemoryMB, req.DiskGB))
+		return
+	}
 	if s.admission != nil {
 		if err := s.admission.ReserveCreate(req); err != nil {
 			if errors.Is(err, plane.ErrNoCapacity) {
@@ -258,6 +265,12 @@ func (s *Server) sandboxOp(w http.ResponseWriter, r *http.Request) {
 }
 
 // optionsExecer runs a command with exec options (session.Manager).
+// sizeServer reports whether the session service has a VM pool for an image
+// at a size (session.Manager).
+type sizeServer interface {
+	Serves(image string, vcpus, memoryMB, diskGB int) bool
+}
+
 type optionsExecer interface {
 	ExecWithOptions(ctx context.Context, sessionID, command string, timeoutSec int, opts session.ExecOptions) (executor.ExecutionResult, error)
 }

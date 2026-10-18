@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"backend/internal/billing"
 	"backend/internal/middleware"
 	"backend/internal/platform"
 	"context"
@@ -64,14 +65,14 @@ func insertUsageLogAsync(logger platform.UsageLogger, log platform.UsageLog) {
 }
 
 // billRuntimeAsync debits unbilled sandbox wall-clock time against the user's credit.
-func billRuntimeAsync(logger platform.UsageLogger, sandboxID string, ratePerSec float64) {
-	if sandboxID == "" || ratePerSec <= 0 {
+func billRuntimeAsync(logger platform.UsageLogger, sandboxID string, rates billing.Config) {
+	if sandboxID == "" || !rates.Charges() {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
-		logger.BillSandboxRuntime(ctx, sandboxID, ratePerSec)
+		logger.BillSandboxRuntime(ctx, sandboxID, rates)
 	}()
 }
 

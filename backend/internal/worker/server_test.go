@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -205,6 +206,38 @@ func TestPortProxyForwardsThroughResolvedSandboxSlot(t *testing.T) {
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusOK || response.Body.String() != "guest response" {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
+	}
+}
+
+// sizedSessionService is a session service with pools for some sizes only.
+type sizedSessionService struct {
+	fakeSessionService
+	serves map[string]bool // "image vcpus/memory/disk"
+}
+
+func (f *sizedSessionService) Serves(image string, vcpus, memoryMB, diskGB int) bool {
+	return f.serves[fmt.Sprintf("%s %d/%d/%d", image, vcpus, memoryMB, diskGB)]
+}
+
+func TestCreateOfASizeWithoutPoolIsNoCapacity(t *testing.T) {
+	service := &sizedSessionService{serves: map[string]bool{"agents 2/8192/32": true}}
+	server := NewServerWithAdmission(service, "worker-secret", NewAdmission(64, 1<<20, 1000, 10, 1, 1))
+	create := func(body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/worker/sandbox", bytes.NewBufferString(body))
+		request.Header.Set("X-Worker-Token", "worker-secret")
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, request)
+		return response
+	}
+	response := create(`{"sandbox_id":"big","image":"agents","vcpus":8,"memory_mb":32768,"disk_gb":64}`)
+	if response.Code != http.StatusTooManyRequests || !strings.Contains(response.Body.String(), "no_capacity") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if service.createdID != "" {
+		t.Fatalf("session create was called for %q", service.createdID)
+	}
+	if response := create(`{"sandbox_id":"fits","image":"agents","vcpus":2,"memory_mb":8192,"disk_gb":32}`); response.Code == http.StatusTooManyRequests {
+		t.Fatalf("a served size was refused: %s", response.Body.String())
 	}
 }
 

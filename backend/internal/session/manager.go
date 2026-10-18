@@ -424,6 +424,15 @@ func (m *Manager) Create(ctx context.Context, userID, billingModel, image string
 // CreateWithID creates a session under the control-plane-assigned UUID. Calls
 // for the same UUID are serialized and idempotent, so a retry cannot boot a
 // second VM or consume a second capacity reservation.
+// Serves reports whether this worker has a VM pool for image at the size
+// (an empty image is the default image).
+func (m *Manager) Serves(image string, vcpus, memoryMB, diskGB int) bool {
+	if image == "" {
+		image = sandboximage.Default
+	}
+	return m.sizePools[sandboximage.PoolKey(image, vmsize.Key(vcpus, memoryMB, diskGB))] != nil
+}
+
 func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*Session, error) {
 	if _, err := uuid.Parse(sandboxID); err != nil {
 		return nil, fmt.Errorf("invalid sandbox id %q: %w", sandboxID, err)

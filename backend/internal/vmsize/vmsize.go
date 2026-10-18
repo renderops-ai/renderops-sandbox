@@ -21,16 +21,58 @@ var Sizes = []Size{
 	{Name: "medium", VCPUs: 2, MemoryMB: 1024, DiskGB: 20},
 }
 
-// Large is for images that need more memory (the agents image). It is not in
-// Sizes: standard pools, templates and prebuilt releases are built for Sizes
-// only, and package sandboximage decides which image may run at which size.
-var Large = Size{Name: "large", VCPUs: 2, MemoryMB: 4096, DiskGB: 20}
+// AgentSizes are for images that need real memory (the agents image: Claude
+// Code, Codex). They are not in Sizes: standard pools, templates and prebuilt
+// releases are built for Sizes only, and package sandboximage decides which
+// image may run at which size.
+//
+// They are named by their shape, "<vCPUs>cpu-<GiB>gb", the way Codespaces
+// labels machines "2 cores, 8 GB RAM": the name says what you get and sorts by
+// size, where words like "large" stop meaning anything once there are four.
+// RAM is 4 GiB per vCPU from 2cpu-8gb up (Codespaces' ratio); 2cpu-4gb is the
+// original agents size, Claude Code's stated minimum.
+var AgentSizes = []Size{
+	{Name: "2cpu-4gb", VCPUs: 2, MemoryMB: 4096, DiskGB: 20},
+	{Name: "2cpu-8gb", VCPUs: 2, MemoryMB: 8192, DiskGB: 32},
+	{Name: "4cpu-16gb", VCPUs: 4, MemoryMB: 16384, DiskGB: 48},
+	{Name: "8cpu-32gb", VCPUs: 8, MemoryMB: 32768, DiskGB: 64},
+}
+
+// Large is the agents image's first size, now named 2cpu-4gb ("large" is kept
+// as an alias, see aliases).
+var Large = AgentSizes[0]
+
+// DefaultAgent is the size an agent sandbox (spawn claude, Slack and dashboard
+// agent sessions) gets when it doesn't ask for one: 8 GB, what Claude Code and
+// Codex recommend in practice.
+var DefaultAgent = AgentSizes[1]
+
+// aliases are older names still accepted by the API.
+var aliases = map[string]string{"large": Large.Name}
 
 // All returns every size a sandbox can be created with.
-func All() []Size { return append(append([]Size(nil), Sizes...), Large) }
+func All() []Size { return append(append([]Size(nil), Sizes...), AgentSizes...) }
+
+// Canonical returns the menu name for name, resolving aliases ("large" →
+// "2cpu-4gb"); other names come back unchanged.
+func Canonical(name string) string {
+	if canonical, ok := aliases[name]; ok {
+		return canonical
+	}
+	return name
+}
 
 // Default returns the default size (used when a create request omits resources).
 func Default() Size { return Sizes[0] }
+
+// Label is the size as people read it, e.g. "2 vCPU · 8 GB".
+func (s Size) Label() string {
+	memory := fmt.Sprintf("%d MB", s.MemoryMB)
+	if s.MemoryMB >= 1024 && s.MemoryMB%1024 == 0 {
+		memory = fmt.Sprintf("%d GB", s.MemoryMB/1024)
+	}
+	return fmt.Sprintf("%d vCPU · %s", s.VCPUs, memory)
+}
 
 // cgroupMemOverheadMB is host-side headroom above the guest RAM for the Firecracker VMM
 // process + page cache, so a VM isn't OOM-killed by its own host ceiling.
@@ -72,8 +114,10 @@ func Resolve(vcpus, memoryMB, diskGB int) (Size, error) {
 	return Size{}, fmt.Errorf("unsupported size %dvcpu/%dMB/%dGB (allowed: %s)", vcpus, memoryMB, diskGB, menu())
 }
 
-// ByName resolves a size by its menu name ("nano", "small", ...).
+// ByName resolves a size by its menu name ("nano", "2cpu-8gb", ...) or an
+// alias ("large").
 func ByName(name string) (Size, error) {
+	name = Canonical(name)
 	for _, s := range All() {
 		if s.Name == name {
 			return s, nil

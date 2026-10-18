@@ -39,11 +39,11 @@ func (c *Client) LoadExecutionPolicy(ctx context.Context) (policy.ExecutionPolic
 func (c *Client) LoadBillingConfig(ctx context.Context) (billing.Config, error) {
 	var out billing.Config
 	err := c.pool.QueryRow(ctx, `
-		SELECT billing_model, rate_execution_sec
+		SELECT billing_model, rate_execution_sec, rate_vcpu_sec, rate_gb_ram_sec
 		FROM pricing_rates
 		WHERE billing_model = $1 AND effective_from <= now()
 		ORDER BY effective_from DESC, version DESC
-		LIMIT 1`, billing.PAYG).Scan(&out.Model, &out.ExecutionRateUSDPerSec)
+		LIMIT 1`, billing.PAYG).Scan(&out.Model, &out.ExecutionRateUSDPerSec, &out.VCPURateUSDPerSec, &out.GiBRateUSDPerSec)
 	if err != nil {
 		return billing.Config{}, fmt.Errorf("load PAYG billing config: %w", err)
 	}
