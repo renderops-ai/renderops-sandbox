@@ -81,10 +81,13 @@ echo "[provision] outbound interface: ${MAIN_IF:-<none>}"
 for ns in $(ip netns list 2>/dev/null | awk '/^fc-ns-/{print $1}'); do ip netns del "$ns" 2>/dev/null || true; done
 for veth in $(ip -o link show 2>/dev/null | grep -oE 'veth-fc-[0-9]+' | sort -u); do ip link del "$veth" 2>/dev/null || true; done
 
-# Egress firewall: one nftables table, default-deny forward, conntrack fast-path,
-# O(1) sets. slot_veths is populated below; blocked_veths is toggled at runtime by
-# SetSlotEgress (Go) for the per-sandbox internet on/off control. Idempotent via
-# `destroy` (no error if the table is absent).
+# Egress firewall: one nftables table, default-deny forward, O(1) sets.
+# slot_veths is populated below; blocked_veths is toggled at runtime by
+# SetSlotEgress (Go) for the per-sandbox internet on/off control. Only the
+# skeleton is created here (forward drops everything until filled): the filter
+# rules, which keep sandboxes off the VNet, cloud metadata and the host, live
+# in provision.go (sandboxFirewall) and are applied after this script and on
+# every worker start. Idempotent via `destroy` (no error if the table is absent).
 nft -f - <<NFT
 destroy table inet fc
 table inet fc {
@@ -92,11 +95,6 @@ table inet fc {
 	set blocked_veths { type ifname; }
 	chain forward {
 		type filter hook forward priority filter; policy drop;
-		iifname @blocked_veths drop
-		oifname @blocked_veths drop
-		ct state established,related accept
-		ct state invalid drop
-		iifname @slot_veths accept
 	}
 	chain postrouting {
 		type nat hook postrouting priority srcnat;

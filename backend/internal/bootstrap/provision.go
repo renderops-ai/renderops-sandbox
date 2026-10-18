@@ -16,6 +16,66 @@ var provisionScript string
 // fcUser is the dedicated non-root user Firecracker VMMs drop to.
 const fcUser = "fcvm"
 
+// sandboxBlockedDestinations are the addresses no sandbox may reach. A sandbox
+// gets the public internet and nothing else: not the VNet (control plane,
+// Postgres, the orchestrator, other workers), not other slots on this host
+// (10.66.0.0/16), not loopback, not Azure's metadata service (169.254.169.254)
+// or wireserver (168.63.129.16), and not CGNAT, multicast or reserved space.
+// Its model and git proxies listen on 172.16.0.1 inside its own netns (see
+// slotnet.Listen), so they never cross the host and stay reachable.
+const sandboxBlockedDestinations = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, " +
+	"168.63.129.16, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3"
+
+// sandboxFirewall is the filter half of the `inet fc` table (provision.sh
+// creates the table, its sets and the NAT chain). It is applied on every
+// worker start, fast path included, as one atomic nft transaction: both
+// chains are flushed and refilled, so it is idempotent, existing hosts pick up
+// changes without re-provisioning their slots, and rules added by hand are
+// replaced. Order matters: the drops come before `iifname @slot_veths accept`.
+//
+//   - forward: traffic a sandbox sends through the host. Established
+//     connections pass; new ones may only go to the public internet over IPv4.
+//   - input: traffic a sandbox sends to the host itself (its veth address, its
+//     VNet address, its SSH and worker API). Only replies to connections the
+//     host opened get in.
+const sandboxFirewall = `add table inet fc
+add set inet fc slot_veths { type ifname; }
+add set inet fc blocked_veths { type ifname; }
+add chain inet fc forward { type filter hook forward priority filter; policy drop; }
+add chain inet fc input { type filter hook input priority filter; policy accept; }
+flush chain inet fc forward
+flush chain inet fc input
+add rule inet fc forward iifname @blocked_veths drop
+add rule inet fc forward oifname @blocked_veths drop
+add rule inet fc forward ct state established,related accept
+add rule inet fc forward ct state invalid drop
+add rule inet fc forward iifname @slot_veths ip daddr { ` + sandboxBlockedDestinations + ` } counter drop comment "sandbox: no private networks or cloud metadata"
+add rule inet fc forward iifname @slot_veths meta nfproto ipv6 counter drop comment "sandbox: no ipv6"
+add rule inet fc forward iifname @slot_veths accept
+add rule inet fc input iifname @slot_veths ct state established,related accept
+add rule inet fc input iifname @slot_veths counter drop comment "sandbox: no access to the host"
+`
+
+// runNft feeds an nft script to `nft -f -`. A variable so tests can see what
+// would be applied without root.
+var runNft = func(script string) error {
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w\n%s", err, out)
+	}
+	return nil
+}
+
+// applySandboxFirewall (re)applies sandboxFirewall. A host where it fails must
+// not run sandboxes: they would reach the VNet and cloud metadata.
+func applySandboxFirewall() error {
+	if err := runNft(sandboxFirewall); err != nil {
+		return fmt.Errorf("bootstrap: apply sandbox firewall: %w", err)
+	}
+	return nil
+}
+
 // ProvisionParams are the host-specific paths the embedded provision.sh needs.
 // They come straight from the agent's resolved config so the script and the Go
 // runtime agree on exactly which dirs to own.
@@ -37,6 +97,9 @@ func Provision(p ProvisionParams) (uid, gid int, err error) {
 		return 0, 0, fmt.Errorf("bootstrap: provisioning requires root (start the agent via sudo)")
 	}
 	if u, g, ok := alreadyProvisioned(p.SlotCount); ok {
+		if err := applySandboxFirewall(); err != nil {
+			return 0, 0, err
+		}
 		return u, g, nil
 	}
 
@@ -52,6 +115,9 @@ func Provision(p ProvisionParams) (uid, gid int, err error) {
 	)
 	if out, runErr := cmd.CombinedOutput(); runErr != nil {
 		return 0, 0, fmt.Errorf("bootstrap: provision.sh failed: %w\n%s", runErr, out)
+	}
+	if err := applySandboxFirewall(); err != nil {
+		return 0, 0, err
 	}
 	return fcvmIDs()
 }
