@@ -369,7 +369,7 @@ func maliciousExtractScenario(t *testing.T, h *harness) {
 		})
 	}
 	out := h.mustFixture(t, `find "$WS/evil" -mindepth 1
-find "$(dirname "$WS")" /tmp -maxdepth 3 -name 'spawn-evil*' 2>/dev/null
+find "$(dirname "$WS")" /tmp -maxdepth 3 -name 'spawn-evil*' 2>/dev/null || true
 ls -A `+shellQuote(h.staging)+` | grep '^upload-' || true
 cd "$(dirname "$WS")/outside" && find . | sort`)
 	if out != before {

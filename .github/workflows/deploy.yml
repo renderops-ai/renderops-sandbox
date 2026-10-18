@@ -55,6 +55,7 @@ jobs:
             control_plane:
               - 'backend/internal/agentsession/**'
               - 'backend/internal/executor/**'
+              - 'backend/internal/exitreason/**'
               - 'backend/internal/gitworkspace/**'
               - 'backend/internal/modelaccess/**'
               - 'backend/internal/modelrelay/**'
@@ -89,6 +90,7 @@ jobs:
             orchestrator:
               - 'backend/internal/agent/**'
               - 'backend/internal/billing/**'
+              - 'backend/internal/exitreason/**'
               - 'backend/internal/logstream/**'
               - 'backend/internal/metering/**'
               - 'backend/internal/plane/**'
@@ -113,6 +115,7 @@ jobs:
               - 'backend/internal/writabledisk/**'
               - 'backend/cmd/worker/**'
               - 'backend/internal/executor/**'
+              - 'backend/internal/exitreason/**'
               - 'backend/internal/ide/**'
               - 'backend/internal/session/**'
               - 'backend/internal/metering/**'
