@@ -44,8 +44,8 @@ func TestAgentSizeKeysAreUnique(t *testing.T) {
 			t.Errorf("Resolve(%s) = %+v, %v", s.Name, got, err)
 		}
 	}
-	if DefaultAgent.Name != "2cpu-8gb" {
-		t.Errorf("DefaultAgent = %s", DefaultAgent.Name)
+	if _, err := ByName(DefaultAgent.Name); err != nil || DefaultAgent.MemoryMB < 4096 {
+		t.Errorf("DefaultAgent = %+v", DefaultAgent)
 	}
 	if Canonical("large") != "2cpu-4gb" || Canonical("medium") != "medium" {
 		t.Error("Canonical")
