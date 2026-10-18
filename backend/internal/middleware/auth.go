@@ -90,6 +90,12 @@ type AuthResolver interface {
 
 func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig billing.Config) func(http.Handler) http.Handler {
 	var cache AuthCache = newKeyCache(60 * time.Second)
+	// A resolver that can also store security events gets key monitoring:
+	// refused keys and a key's use from a new address (admin page).
+	var watch *keyWatch
+	if store, ok := pc.(keyWatchStore); ok {
+		watch = newKeyWatch(store)
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +139,9 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 				record, err = pc.ResolveKey(hash)
 				if err != nil {
 					slog.Warn("auth: key resolution failed", "err", err)
+					if watch != nil {
+						watch.failed(r, key, "invalid API key")
+					}
 					writeAuthError(w, http.StatusUnauthorized, "invalid API key")
 					return
 				}
@@ -141,6 +150,9 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 
 			// Validate key state
 			if !record.IsActive {
+				if watch != nil {
+					watch.failed(r, key, "API key is deactivated")
+				}
 				writeAuthError(w, http.StatusUnauthorized, "API key is deactivated")
 				return
 			}
@@ -148,9 +160,16 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 			if record.ExpiresAt != nil {
 				exp, err := time.Parse(time.RFC3339, *record.ExpiresAt)
 				if err == nil && time.Now().After(exp) {
+					if watch != nil {
+						watch.failed(r, key, "API key has expired")
+					}
 					writeAuthError(w, http.StatusUnauthorized, "API key has expired")
 					return
 				}
+			}
+
+			if watch != nil {
+				watch.used(r, record)
 			}
 
 			if record.BalanceUSD <= 0 {

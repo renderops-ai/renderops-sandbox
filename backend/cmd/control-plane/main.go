@@ -73,6 +73,9 @@ func main() {
 	retentionCtx, stopRetention := context.WithCancel(context.Background())
 	defer stopRetention()
 	go platformClient.RunLogRetention(retentionCtx)
+	// The admin page's tables: security_events 90 days, metric_counters 30,
+	// api_key_ips unseen for 90.
+	go platformClient.RunObservabilityRetention(retentionCtx)
 	// Per-minute counters for the admin page (metric_counters).
 	counters := platform.NewCounters(platformClient)
 	go counters.Run(retentionCtx)
