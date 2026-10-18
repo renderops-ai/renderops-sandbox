@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -31,6 +32,29 @@ type terminalWebSocketEvent struct {
 type terminalStreamResult struct {
 	frame terminal.Frame
 	err   error
+}
+
+// errTerminalWorker marks a failure on the worker side of the bridge.
+var errTerminalWorker = errors.New("worker terminal stream")
+
+// errTerminalProtocol marks a message from the client the bridge can't use.
+var errTerminalProtocol = errors.New("terminal protocol")
+
+// terminalEnd is why a terminal's bridge stopped. Only the program exiting
+// or the client closing is a normal closure; anything else (the client
+// stopped answering, the worker stream broke) closes with another status
+// and a reason, so a client can tell "the program ended" from "the
+// connection was lost" and reconnect.
+type terminalEnd struct {
+	status websocket.StatusCode
+	reason string // short: it goes in the close frame (at most 123 bytes)
+	err    error
+}
+
+var terminalClosed = terminalEnd{status: websocket.StatusNormalClosure, reason: "terminal closed"}
+
+func terminalLost(status websocket.StatusCode, reason string, err error) terminalEnd {
+	return terminalEnd{status: status, reason: reason, err: err}
 }
 
 func AttachTerminalHandler(placements TerminalPlacementResolver, workers TerminalAttachmentWorker, terminals *terminal.Manager, allowedOrigins []string) http.HandlerFunc {
@@ -84,16 +108,25 @@ func AttachTerminalHandler(placements TerminalPlacementResolver, workers Termina
 			return
 		}
 		connection.SetReadLimit(64 * 1024)
-		defer connection.Close(websocket.StatusNormalClosure, "terminal closed")
 
+		end := terminalClosed
 		if err := writeTerminalWebSocketEvent(r.Context(), connection, terminalWebSocketEvent{Type: "ready"}); err != nil {
-			return
+			end = terminalLost(websocket.StatusGoingAway, "client connection lost", err)
+		} else {
+			end = bridgeTerminalWebSocket(r.Context(), connection, stream)
 		}
-		bridgeTerminalWebSocket(r.Context(), connection, stream)
+		if end.status != websocket.StatusNormalClosure {
+			slog.Warn("terminal stream ended without exit",
+				"terminal_id", terminalID, "sandbox_id", session.SandboxID,
+				"reason", end.reason, "close_status", int(end.status), "err", end.err, "request_id", requestID)
+		}
+		_ = connection.Close(end.status, end.reason)
 	}
 }
 
-func bridgeTerminalWebSocket(ctx context.Context, connection *websocket.Conn, stream terminal.Stream) {
+// bridgeTerminalWebSocket copies frames both ways until the program exits,
+// the client closes, or either side fails, and says which.
+func bridgeTerminalWebSocket(ctx context.Context, connection *websocket.Conn, stream terminal.Stream) terminalEnd {
 	workerFrames := make(chan terminalStreamResult, 1)
 	webSocketFrames := make(chan terminalStreamResult, 1)
 	go receiveWorkerTerminalFrames(stream, workerFrames)
@@ -104,36 +137,43 @@ func bridgeTerminalWebSocket(ctx context.Context, connection *websocket.Conn, st
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return terminalLost(websocket.StatusGoingAway, "request ended", ctx.Err())
 		case <-ping.C:
 			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err := connection.Ping(pingCtx)
 			cancel()
 			if err != nil {
-				return
+				return terminalLost(websocket.StatusGoingAway, "client did not answer ping", err)
 			}
 		case result := <-webSocketFrames:
-			if result.err != nil {
-				return
+			switch {
+			case errors.Is(result.err, io.EOF):
+				return terminalClosed
+			case errors.Is(result.err, errTerminalWorker):
+				return terminalLost(websocket.StatusInternalError, "sandbox terminal stream lost", result.err)
+			case errors.Is(result.err, errTerminalProtocol):
+				return terminalLost(websocket.StatusPolicyViolation, "invalid terminal message", result.err)
+			case result.err != nil:
+				return terminalLost(websocket.StatusGoingAway, "client connection lost", result.err)
 			}
 			if result.frame.Type == terminal.FrameClose {
-				return
+				return terminalClosed
 			}
 		case result := <-workerFrames:
 			if result.err != nil {
-				return
+				return terminalLost(websocket.StatusInternalError, "sandbox terminal stream lost", result.err)
 			}
 			switch result.frame.Type {
 			case terminal.FrameOutput:
 				if err := connection.Write(ctx, websocket.MessageBinary, result.frame.Data); err != nil {
-					return
+					return terminalLost(websocket.StatusGoingAway, "client connection lost", err)
 				}
 			case terminal.FrameExit:
 				_ = writeTerminalWebSocketEvent(ctx, connection, terminalWebSocketEvent{Type: "exit", ExitCode: result.frame.ExitCode})
-				return
+				return terminalClosed
 			case terminal.FrameError:
 				_ = writeTerminalWebSocketEvent(ctx, connection, terminalWebSocketEvent{Type: "error", Message: result.frame.Message})
-				return
+				return terminalLost(websocket.StatusInternalError, "sandbox terminal error", errors.New(result.frame.Message))
 			}
 		}
 	}
@@ -167,7 +207,7 @@ func receiveWebSocketTerminalFrames(ctx context.Context, connection *websocket.C
 		case websocket.MessageText:
 			var event terminalWebSocketEvent
 			if err := json.Unmarshal(payload, &event); err != nil {
-				results <- terminalStreamResult{err: errors.New("invalid terminal control message")}
+				results <- terminalStreamResult{err: fmt.Errorf("%w: invalid terminal control message", errTerminalProtocol)}
 				return
 			}
 			switch event.Type {
@@ -176,15 +216,15 @@ func receiveWebSocketTerminalFrames(ctx context.Context, connection *websocket.C
 			case "close":
 				frame = terminal.Frame{Type: terminal.FrameClose}
 			default:
-				results <- terminalStreamResult{err: fmt.Errorf("unsupported terminal control message %q", event.Type)}
+				results <- terminalStreamResult{err: fmt.Errorf("%w: unsupported terminal control message %q", errTerminalProtocol, event.Type)}
 				return
 			}
 		default:
-			results <- terminalStreamResult{err: errors.New("unsupported WebSocket message type")}
+			results <- terminalStreamResult{err: fmt.Errorf("%w: unsupported WebSocket message type", errTerminalProtocol)}
 			return
 		}
 		if err := stream.Send(frame); err != nil {
-			results <- terminalStreamResult{err: err}
+			results <- terminalStreamResult{err: fmt.Errorf("%w: %w", errTerminalWorker, err)}
 			return
 		}
 		results <- terminalStreamResult{frame: frame}

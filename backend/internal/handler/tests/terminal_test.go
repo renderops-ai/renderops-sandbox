@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -45,10 +46,11 @@ type fakeTerminalAttachmentWorker struct {
 type fakeTerminalStream struct {
 	toWorker   chan terminal.Frame
 	fromWorker chan terminal.Frame
+	recvErr    chan error // the worker stream failing
 }
 
 func newFakeTerminalStream() *fakeTerminalStream {
-	return &fakeTerminalStream{toWorker: make(chan terminal.Frame, 8), fromWorker: make(chan terminal.Frame, 8)}
+	return &fakeTerminalStream{toWorker: make(chan terminal.Frame, 8), fromWorker: make(chan terminal.Frame, 8), recvErr: make(chan error, 1)}
 }
 
 func (s *fakeTerminalStream) Send(frame terminal.Frame) error {
@@ -57,7 +59,12 @@ func (s *fakeTerminalStream) Send(frame terminal.Frame) error {
 }
 
 func (s *fakeTerminalStream) Receive() (terminal.Frame, error) {
-	return <-s.fromWorker, nil
+	select {
+	case frame := <-s.fromWorker:
+		return frame, nil
+	case err := <-s.recvErr:
+		return terminal.Frame{}, err
+	}
 }
 
 func (f *fakeTerminalAttachmentWorker) AttachTerminal(context.Context, string, string, string) (terminal.Stream, error) {
@@ -280,6 +287,58 @@ func TestAttachTerminalWebSocketStreamsInputOutputAndResize(t *testing.T) {
 	messageType, payload, err = connection.Read(ctx)
 	if err != nil || messageType != websocket.MessageText || !strings.Contains(string(payload), `"exit_code":7`) {
 		t.Fatalf("exit message type=%v payload=%s err=%v", messageType, payload, err)
+	}
+	// The program ended: a normal closure.
+	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Fatalf("close after exit = %v (%v), want normal closure", websocket.CloseStatus(err), err)
+	}
+}
+
+// A worker stream that breaks without the program exiting must not look like
+// the program ended: the client gets 1011 and a reason, so it can reconnect.
+func TestAttachTerminalWebSocketLostWorkerStreamIsNotANormalClose(t *testing.T) {
+	manager, _ := terminal.NewManager(terminalTestSecret, time.Minute)
+	session, _ := manager.Reserve("sandbox-1", "tenant-1", "worker-1")
+	_, token, _ := manager.Authorize(session.ID)
+	placements := &fakePlacementResolver{placement: orchestrator.Placement{
+		SandboxID: "sandbox-1", WorkerID: "worker-1", Endpoint: "http://10.0.0.4:9876",
+	}}
+	stream := newFakeTerminalStream()
+	workers := &fakeTerminalAttachmentWorker{stream: stream}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/terminals/{terminalID}", handler.AttachTerminalHandler(placements, workers, manager, nil))
+	server := httptest.NewServer(middleware.Logging(mux))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/terminals/" + session.ID + "?token=" + token
+	connection, _, err := websocket.Dial(ctx, url, nil)
+	if err != nil {
+		t.Fatalf("dial terminal WebSocket: %v", err)
+	}
+	defer connection.CloseNow()
+	if _, payload, err := connection.Read(ctx); err != nil || !strings.Contains(string(payload), `"type":"ready"`) {
+		t.Fatalf("ready payload=%s err=%v", payload, err)
+	}
+
+	stream.recvErr <- io.EOF
+	_, _, err = connection.Read(ctx)
+	var closeErr websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != websocket.StatusInternalError || closeErr.Reason == "" {
+		t.Fatalf("close = %v, want 1011 with a reason", err)
+	}
+	// The handler still closes the worker's terminal once it returns.
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		workers.mu.Lock()
+		closes := workers.closeCalls
+		workers.mu.Unlock()
+		if closes == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker CloseTerminal calls = %d, want 1", closes)
+		}
 	}
 }
 
