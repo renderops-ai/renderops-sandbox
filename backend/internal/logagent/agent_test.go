@@ -65,3 +65,43 @@ func TestDiskSpoolSurvivesRestartAndRetriesLostACK(t *testing.T) {
 		t.Fatal("expired spool retained")
 	}
 }
+
+// feedConn is a guest output feed: data, then an endless line.
+type feedConn struct {
+	data []byte
+	read int64
+}
+
+func (c *feedConn) Read(p []byte) (int, error) {
+	if len(c.data) > 0 {
+		n := copy(p, c.data)
+		c.data = c.data[n:]
+		c.read += int64(n)
+		return n, nil
+	}
+	for i := range p {
+		p[i] = 'x'
+	}
+	c.read += int64(len(p))
+	return len(p), nil
+}
+
+func (c *feedConn) SetReadDeadline(time.Time) error { return nil }
+
+// A guest that sends a line without end is cut off at the frame cap, and the
+// line is never read much further than that.
+func TestOutputFeedLineIsBounded(t *testing.T) {
+	a, err := New(t.TempDir(), "http://127.0.0.1:1", "secret", "worker-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &feedConn{}
+	epoch, after := "", uint64(0)
+	err = a.readFeed(context.Background(), conn, uuid.NewString(), &epoch, &after)
+	if err == nil || err.Error() != "guest output frame too large" {
+		t.Fatalf("err = %v", err)
+	}
+	if conn.read > maxGuestOutputFrame+128*1024 {
+		t.Fatalf("read %d bytes for a %d-byte cap", conn.read, maxGuestOutputFrame)
+	}
+}

@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"backend/internal/exitreason"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -71,7 +72,7 @@ func requestIDFromContext(ctx context.Context) string {
 
 func (s *HTTPServer) authed(token string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if token == "" || r.Header.Get(AuthHeader) != token {
+		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(AuthHeader)), []byte(token)) != 1 {
 			writeHTTPError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing orchestrator token")
 			return
 		}

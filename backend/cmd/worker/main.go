@@ -503,7 +503,9 @@ func main() {
 	}
 	token := os.Getenv("WORKER_TOKEN")
 	if token == "" {
-		slog.Warn("WORKER_TOKEN not set — worker API is UNAUTHENTICATED (dev only)")
+		// The worker API runs and destroys sandboxes: it never runs open.
+		slog.Error("WORKER_TOKEN is required (deploy/agent-run.sh sets a dev token)")
+		os.Exit(1)
 	}
 	workerServer := worker.NewServerWithAdmission(sessionMgr, token, admission)
 	// Read-only git access for agent sessions: the proxy keeps short-lived,

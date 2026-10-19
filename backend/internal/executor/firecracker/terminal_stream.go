@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"backend/internal/terminal"
 )
@@ -42,9 +43,15 @@ func (v *VsockClient) AttachTerminal(ctx context.Context, terminalID string, str
 		return fmt.Errorf("send terminal attach: %w", err)
 	}
 	reader := bufio.NewReader(conn)
-	responseLine, err := reader.ReadBytes('\n')
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return fmt.Errorf("set terminal attach deadline: %w", err)
+	}
+	responseLine, err := readGuestLine(reader, maxGuestControlResponse)
 	if err != nil {
 		return fmt.Errorf("read terminal attach response: %w", err)
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear terminal attach deadline: %w", err)
 	}
 	var response struct {
 		Success bool   `json:"success"`
@@ -113,6 +120,28 @@ func (v *VsockClient) AttachTerminal(ctx context.Context, terminalID string, str
 			default:
 				return fmt.Errorf("unsupported terminal client frame %q", result.frame.Type)
 			}
+		}
+	}
+}
+
+// readGuestLine reads one newline-terminated line from the guest, at most
+// limit bytes long (newline included); a longer line is an error, read no
+// further than the cap.
+func readGuestLine(reader *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(line)+len(chunk) > limit {
+			return nil, fmt.Errorf("%w (line over %d bytes)", ErrGuestResponseTooLarge, limit)
+		}
+		line = append(line, chunk...)
+		switch {
+		case err == nil:
+			return line, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return nil, err
 		}
 	}
 }

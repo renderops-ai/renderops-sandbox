@@ -3,6 +3,7 @@ package worker
 import (
 	"backend/internal/exitreason"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,15 +63,22 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// authed enforces the internal shared token before dispatching.
+// authed enforces the internal shared token before dispatching. It fails
+// closed: with no token configured, every request is refused.
 func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.token != "" && r.Header.Get(plane.AuthHeader) != s.token {
+		if !tokenMatches(r.Header.Get(plane.AuthHeader), s.token) {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid or missing worker token")
 			return
 		}
 		next(w, r)
 	}
+}
+
+// tokenMatches compares a presented worker token with the configured one in
+// constant time. An empty configured token matches nothing.
+func tokenMatches(provided, expected string) bool {
+	return expected != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {

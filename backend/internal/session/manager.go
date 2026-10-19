@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -520,6 +521,7 @@ func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingMo
 		return nil, fmt.Errorf("vsock connect failed: %w", err)
 	}
 	sess.VsockConn = conn
+	reseedGuest(vsockClient, conn, sess.ID, pvm.VM.ID)
 
 	// Inject env vars into the VM's persistent shell if provided
 	if len(env) > 0 {
@@ -584,6 +586,20 @@ func (m *Manager) OpenTerminalWithEnv(ctx context.Context, sessionID, terminalID
 	sess.Terminals[terminalID] = struct{}{}
 	sess.LastUsed = time.Now()
 	return nil
+}
+
+// reseedGuest gives a VM just restored from a snapshot its own RNG state
+// (see VsockClient.ReseedOnConn). Best effort: images built before the
+// guest learned to reseed keep working, and a failure is logged, not fatal.
+func reseedGuest(client *firecracker.VsockClient, conn net.Conn, sessionID, vmID string) {
+	err := client.ReseedOnConn(conn)
+	switch {
+	case err == nil:
+	case errors.Is(err, firecracker.ErrReseedUnsupported):
+		slog.Debug("guest agent cannot reseed its RNG (older image)", "session_id", sessionID, "vm_id", vmID)
+	default:
+		slog.Warn("guest RNG reseed failed", "session_id", sessionID, "vm_id", vmID, "err", err)
+	}
 }
 
 func (m *Manager) CloseTerminal(ctx context.Context, sessionID, terminalID string) error {
@@ -1160,6 +1176,8 @@ func (m *Manager) Resume(ctx context.Context, sessionID string) error {
 		}
 		return fmt.Errorf("vsock connect on resume: %w", err)
 	}
+
+	reseedGuest(vsockClient, conn, sessionID, vm.ID)
 
 	// Reset all stateful runtimes so in-memory interpreter state is consistently cleared on
 	// pause across every language (a snapshot restore can also leave ZMQ Python kernels

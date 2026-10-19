@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -118,6 +119,9 @@ func (a *Agent) capture(ctx context.Context, id, path string) {
 	}
 }
 
+// maxGuestOutputFrame caps one line of the guest's output feed.
+const maxGuestOutputFrame = 128 * 1024
+
 func (a *Agent) readFeed(ctx context.Context, conn interface {
 	Read([]byte) (int, error)
 	SetReadDeadline(time.Time) error
@@ -141,15 +145,20 @@ func (a *Agent) readFeed(ctx context.Context, conn interface {
 		return nil
 	}
 	// Reader can idle; a short deadline flushes pending batches within 250ms.
-	// bufio.ReadBytes preserves partial fragments through timeouts below.
+	// ReadSlice hands back what it has on a timeout, kept in partial. It also
+	// stops at the 64 KiB buffer (ErrBufferFull), so a line is never read
+	// further than its cap: the guest controls this feed.
 	var partial []byte
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-		line, err := reader.ReadBytes('\n')
-		partial = append(partial, line...)
-		if len(partial) > 128*1024 {
+		line, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			err = nil // a long line: keep reading it
+		}
+		if len(partial)+len(line) > maxGuestOutputFrame {
 			return fmt.Errorf("guest output frame too large")
 		}
+		partial = append(partial, line...)
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			var event guestEvent
 			if decodeErr := json.Unmarshal(partial, &event); decodeErr != nil {

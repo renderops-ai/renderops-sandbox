@@ -1,11 +1,41 @@
 package firecracker
 
 import (
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 )
+
+// Caps on what the host reads from the guest agent. The guest controls what
+// it sends, so a decode without a cap lets a misbehaving guest grow the
+// worker's memory until it dies (and takes every sandbox on the host with
+// it). Exec and execute answers carry command output; the largest the
+// platform asks for is a 2 MiB file or patch chunk (base64, in JSON), so 64
+// MiB leaves plenty of room. Control answers are a few bytes.
+const (
+	maxGuestExecResponse    = 64 << 20
+	maxGuestControlResponse = 64 << 10
+)
+
+// ErrGuestResponseTooLarge: the guest's answer was over its cap.
+var ErrGuestResponseTooLarge = errors.New("guest response too large")
+
+// decodeGuest decodes one JSON answer from the guest, reading at most limit
+// bytes of it.
+func decodeGuest(r io.Reader, limit int64, v any) error {
+	lr := &io.LimitedReader{R: r, N: limit}
+	if err := json.NewDecoder(lr).Decode(v); err != nil {
+		if lr.N <= 0 {
+			return fmt.Errorf("%w (over %d bytes)", ErrGuestResponseTooLarge, limit)
+		}
+		return err
+	}
+	return nil
+}
 
 // VsockClient handles communication with the guest agent via vsock
 type VsockClient struct {
@@ -96,11 +126,55 @@ func (v *VsockClient) ResetRuntimesOnConn(conn net.Conn) error {
 		return fmt.Errorf("set reset_runtimes deadline: %w", err)
 	}
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := decodeGuest(conn, maxGuestControlResponse, &resp); err != nil {
 		return fmt.Errorf("read reset_runtimes response: %w", err)
 	}
 	if !resp.Success {
 		return fmt.Errorf("reset_runtimes failed")
+	}
+	return nil
+}
+
+// guestReseedBytes is how much host entropy a restored guest gets.
+const guestReseedBytes = 64
+
+// ErrReseedUnsupported: the guest agent predates reseeding (it answers the
+// request as an unknown execute request).
+var ErrReseedUnsupported = errors.New("guest agent cannot reseed its RNG")
+
+// ReseedOnConn gives the guest fresh host entropy and has its kernel reseed
+// the RNG. Sandboxes restored from the same snapshot start with the same RNG
+// state, so without this their first "random" bytes (keys, tokens, UUIDs)
+// are identical across tenants; Firecracker v1.7 has no VMGenID to do it.
+func (v *VsockClient) ReseedOnConn(conn net.Conn) error {
+	seed := make([]byte, guestReseedBytes)
+	if _, err := rand.Read(seed); err != nil {
+		return fmt.Errorf("read host entropy: %w", err)
+	}
+	req := struct {
+		Type    string `json:"type"`
+		Entropy []byte `json:"entropy"`
+	}{Type: "reseed", Entropy: seed}
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return fmt.Errorf("send reseed: %w", err)
+	}
+	var resp struct {
+		Success  bool   `json:"success"`
+		Reseeded *bool  `json:"reseeded"`
+		Error    string `json:"error,omitempty"`
+	}
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return fmt.Errorf("set reseed deadline: %w", err)
+	}
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	if err := decodeGuest(conn, maxGuestControlResponse, &resp); err != nil {
+		return fmt.Errorf("read reseed response: %w", err)
+	}
+	if resp.Reseeded == nil {
+		return ErrReseedUnsupported
+	}
+	if !resp.Success {
+		return fmt.Errorf("reseed failed: %s", resp.Error)
 	}
 	return nil
 }
@@ -124,7 +198,7 @@ func (v *VsockClient) SetEnvOnConn(conn net.Conn, env map[string]string) error {
 		return fmt.Errorf("set set_env deadline: %w", err)
 	}
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := decodeGuest(conn, maxGuestControlResponse, &resp); err != nil {
 		return fmt.Errorf("read set_env response: %w", err)
 	}
 	if !resp.Success {
@@ -168,7 +242,7 @@ func (v *VsockClient) terminalRequest(conn net.Conn, request any, operation stri
 		return fmt.Errorf("set terminal %s deadline: %w", operation, err)
 	}
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
-	if err := json.NewDecoder(conn).Decode(&response); err != nil {
+	if err := decodeGuest(conn, maxGuestControlResponse, &response); err != nil {
 		return fmt.Errorf("read terminal %s response: %w", operation, err)
 	}
 	if !response.Success {
@@ -207,7 +281,7 @@ func (v *VsockClient) ExecOnConnWithOptions(conn net.Conn, command string, timeo
 
 	var resp ExecuteResponse
 	conn.SetDeadline(time.Now().Add(time.Duration(timeoutSec+10) * time.Second))
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := decodeGuest(conn, maxGuestExecResponse, &resp); err != nil {
 		return nil, fmt.Errorf("read exec response: %w", err)
 	}
 	conn.SetDeadline(time.Time{})
@@ -229,7 +303,7 @@ func (v *VsockClient) ExecuteOnConn(conn net.Conn, code, language, mode string, 
 
 	var resp ExecuteResponse
 	conn.SetDeadline(time.Now().Add(time.Duration(timeoutSec+10) * time.Second))
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := decodeGuest(conn, maxGuestExecResponse, &resp); err != nil {
 		return nil, fmt.Errorf("read execute response: %w", err)
 	}
 	conn.SetDeadline(time.Time{})
@@ -302,7 +376,10 @@ func (v *VsockClient) Execute(code, language, mode string, timeoutSec int) (*Exe
 	}
 
 	var resp ExecuteResponse
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(time.Duration(timeoutSec+10) * time.Second)); err != nil {
+		return nil, fmt.Errorf("set execute deadline: %w", err)
+	}
+	if err := decodeGuest(conn, maxGuestExecResponse, &resp); err != nil {
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 

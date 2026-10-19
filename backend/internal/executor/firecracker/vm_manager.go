@@ -354,7 +354,7 @@ func (f *FireCrackerManager) putJSON(client *http.Client, url string, payload in
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return fmt.Errorf("API call failed: %s - %s", resp.Status, body)
 	}
 	return nil
@@ -370,7 +370,7 @@ func (f *FireCrackerManager) patchJSON(client *http.Client, url string, payload 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return fmt.Errorf("PATCH failed: %s - %s", resp.Status, body)
 	}
 	return nil

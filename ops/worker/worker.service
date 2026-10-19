@@ -22,6 +22,17 @@ RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=6min
 LimitNOFILE=65536
+# Containment for the worker process itself (2026-10-19 audit). Sandboxes run
+# in their own cgroups (/sys/fs/cgroup/sandbox/tenant-*), so these don't
+# limit them. No MemoryMax: the worker writes multi-GB snapshot files, and
+# that page cache counts against the service's cgroup.
+# - the worker never uses /home or /root (state lives in /opt/renderops,
+#   /mnt/renderops-active and /dev/shm; fcvm has no home directory)
+ProtectHome=yes
+# - a runaway spawn loop stops here; the worker itself runs ~16 tasks
+TasksMax=8192
+# - Go heap soft limit: the runtime collects harder before growing past it
+Environment=GOMEMLIMIT=4GiB
 
 [Install]
 WantedBy=multi-user.target

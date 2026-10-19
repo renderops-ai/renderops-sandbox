@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/subtle"
 	"log/slog"
 	"strings"
 
@@ -101,11 +100,7 @@ func (s *TerminalGRPCServer) AttachTerminal(stream grpc.BidiStreamingServer[work
 
 func UnaryTokenAuth(token string) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if token == "" {
-			return handler(ctx, request)
-		}
-		values := metadata.ValueFromIncomingContext(ctx, workerTokenMetadata)
-		if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(token)) != 1 {
+		if !validWorkerToken(ctx, token) {
 			return nil, status.Error(codes.Unauthenticated, "invalid or missing worker token")
 		}
 		return handler(ctx, request)
@@ -114,16 +109,17 @@ func UnaryTokenAuth(token string) grpc.UnaryServerInterceptor {
 
 func StreamTokenAuth(token string) grpc.StreamServerInterceptor {
 	return func(service any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if token != "" && !validWorkerToken(stream.Context(), token) {
+		if !validWorkerToken(stream.Context(), token) {
 			return status.Error(codes.Unauthenticated, "invalid or missing worker token")
 		}
 		return handler(service, stream)
 	}
 }
 
+// validWorkerToken fails closed: with no token configured nothing is valid.
 func validWorkerToken(ctx context.Context, token string) bool {
 	values := metadata.ValueFromIncomingContext(ctx, workerTokenMetadata)
-	return len(values) == 1 && subtle.ConstantTimeCompare([]byte(values[0]), []byte(token)) == 1
+	return len(values) == 1 && tokenMatches(values[0], token)
 }
 
 type terminalGRPCStream struct {

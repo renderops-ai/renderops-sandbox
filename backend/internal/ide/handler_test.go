@@ -56,3 +56,16 @@ func TestWorkerHandlerRequiresInternalTokenAndStartsIDE(t *testing.T) {
 		t.Fatalf("instance=%+v", instance)
 	}
 }
+
+// With no worker token configured the IDE handler refuses everyone.
+func TestWorkerHandlerFailsClosedWithoutAToken(t *testing.T) {
+	manager := &fakeManager{}
+	mux := http.NewServeMux()
+	mux.Handle(plane.RouteSandboxIDE, NewWorkerHandler(manager, ""))
+	request := httptest.NewRequest(http.MethodPost, "/worker/sandbox/sandbox-1/ide", nil)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized || manager.started != "" {
+		t.Fatalf("status=%d started=%q", response.Code, manager.started)
+	}
+}

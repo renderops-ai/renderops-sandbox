@@ -49,9 +49,10 @@ func NewWorkerHandler(manager Manager, workerToken string) http.Handler {
 	})
 }
 
+// validWorkerToken fails closed: with no token configured nothing is valid.
 func validWorkerToken(provided, expected string) bool {
 	if expected == "" {
-		return true
+		return false
 	}
 	if len(provided) != len(expected) {
 		return false
