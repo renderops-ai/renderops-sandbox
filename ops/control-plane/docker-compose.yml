@@ -35,7 +35,9 @@ services:
     restart: unless-stopped
     environment:
       PORT: "8081"
-      DATABASE_URL: postgresql://renderops:${POSTGRES_PASSWORD}@postgres:5432/renderops?sslmode=disable
+      # Runtime services use the least-privilege app role (DML only, no DDL,
+      # not a superuser); only platform-migrate uses the owner role below.
+      DATABASE_URL: postgresql://${APP_DB_USER:-renderops_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@postgres:5432/renderops?sslmode=disable
       ORCHESTRATOR_URL: ${ORCHESTRATOR_URL:?ORCHESTRATOR_URL is required}
       ORCHESTRATOR_TOKEN: ${ORCHESTRATOR_TOKEN:?ORCHESTRATOR_TOKEN is required}
       WORKER_TOKEN: ${WORKER_TOKEN:?WORKER_TOKEN is required}
@@ -93,7 +95,7 @@ services:
     image: ghcr.io/renderops-ai/platform:latest
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://renderops:${POSTGRES_PASSWORD}@postgres:5432/renderops?sslmode=disable
+      DATABASE_URL: postgresql://${APP_DB_USER:-renderops_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@postgres:5432/renderops?sslmode=disable
       BACKEND_URL: http://control-plane:8081
       BACKEND_PUBLIC_URL: ${BACKEND_PUBLIC_URL:-https://dev-api.renderops.com}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET is required}
@@ -132,6 +134,7 @@ services:
     image: ghcr.io/renderops-ai/platform-migrate:latest
     profiles: ["tools"]
     environment:
+      # Migrations own the schema, so they keep the owner role.
       DATABASE_URL: postgresql://renderops:${POSTGRES_PASSWORD}@postgres:5432/renderops?sslmode=disable
     depends_on:
       postgres:
