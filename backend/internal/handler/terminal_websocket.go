@@ -137,6 +137,12 @@ func AttachTerminalHandler(placements TerminalPlacementResolver, workers Termina
 	}
 }
 
+// How often the bridge pings the client, and how long it waits for the pong.
+var (
+	terminalPingInterval = 25 * time.Second
+	terminalPongTimeout  = 5 * time.Second
+)
+
 // bridgeTerminalWebSocket copies frames both ways until the program exits,
 // the client closes, or either side fails, and says which.
 func bridgeTerminalWebSocket(ctx context.Context, connection *websocket.Conn, stream terminal.Stream) terminalEnd {
@@ -145,16 +151,28 @@ func bridgeTerminalWebSocket(ctx context.Context, connection *websocket.Conn, st
 	go receiveWorkerTerminalFrames(stream, workerFrames)
 	go receiveWebSocketTerminalFrames(ctx, connection, stream, webSocketFrames)
 
-	ping := time.NewTicker(25 * time.Second)
+	// A ping waits for its pong in its own goroutine, so output keeps flowing
+	// meanwhile; one ping at a time.
+	ping := time.NewTicker(terminalPingInterval)
 	defer ping.Stop()
+	pongs := make(chan error, 1)
+	pinging := false
 	for {
 		select {
 		case <-ctx.Done():
 			return terminalLost(websocket.StatusGoingAway, "request ended", ctx.Err())
 		case <-ping.C:
-			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := connection.Ping(pingCtx)
-			cancel()
+			if pinging {
+				continue
+			}
+			pinging = true
+			go func() {
+				pingCtx, cancel := context.WithTimeout(ctx, terminalPongTimeout)
+				defer cancel()
+				pongs <- connection.Ping(pingCtx)
+			}()
+		case err := <-pongs:
+			pinging = false
 			if err != nil {
 				return terminalLost(websocket.StatusGoingAway, "client did not answer ping", err)
 			}
@@ -240,8 +258,12 @@ func receiveWebSocketTerminalFrames(ctx context.Context, connection *websocket.C
 			results <- terminalStreamResult{err: fmt.Errorf("%w: %w", errTerminalWorker, err)}
 			return
 		}
-		results <- terminalStreamResult{frame: frame}
+		// Only the end is reported. A report per frame would block this
+		// reader whenever the bridge is busy (writing output, or waiting for a
+		// pong), and then nothing reads the client's pong: coder/websocket
+		// handles control frames inside Read.
 		if frame.Type == terminal.FrameClose {
+			results <- terminalStreamResult{frame: frame}
 			return
 		}
 	}

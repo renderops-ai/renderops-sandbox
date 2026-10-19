@@ -607,6 +607,10 @@ func (m *Manager) CloseTerminal(ctx context.Context, sessionID, terminalID strin
 	client := firecracker.NewVsockClient(sess.VM.VsockPath)
 	err := client.CloseTerminalOnConn(sess.VsockConn, terminalID)
 	delete(sess.Terminals, terminalID)
+	// An open terminal holds off the idle pause; once it closes (or drops),
+	// the sandbox gets its full idle timeout, not whatever was left of it
+	// when the terminal opened.
+	sess.LastUsed = time.Now()
 	return err
 }
 
