@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -106,6 +107,9 @@ func Init() (*Host, error) {
 		cfg.SocketDir, cfg.AssetsPath, cfg.FirecrackerBinary, writableDisks,
 		slotCount, maxProvisions, cfg.FCRunUID, cfg.FCRunGID,
 	)
+	if err := enableJail(vmManager, cfg.AssetsPath, writableDisks.Root()); err != nil {
+		return nil, err
+	}
 
 	return &Host{
 		Config:        cfg,
@@ -114,6 +118,35 @@ func Init() (*Host, error) {
 		SlotCount:     slotCount,
 		MaxProvisions: maxProvisions,
 	}, nil
+}
+
+// enableJail turns on per-VM jails from WORKER_JAILER: "on" jails every new VM,
+// "restore-only" only restores snapshots taken in a jail (for switching back off
+// while jailed sandboxes are still paused); unset or anything else leaves VMs as
+// they were. A requested jail that can't be set up stops startup rather than run
+// VMs without it.
+func enableJail(m *firecracker.FireCrackerManager, assetsPath, diskRoot string) error {
+	mode := strings.TrimSpace(os.Getenv("WORKER_JAILER"))
+	if mode != "on" && mode != "restore-only" {
+		return nil
+	}
+	cfg := firecracker.JailConfig{
+		JailerPath: envString("JAILER_PATH", filepath.Join(assetsPath, "jailer")),
+		BaseDir:    envString("JAIL_BASE_DIR", filepath.Join(diskRoot, "jail")),
+		AssetsDir:  envString("JAIL_ASSETS_DIR", filepath.Join(diskRoot, "jail-assets")),
+		UIDBase:    envInt("JAIL_UID_BASE", 100000),
+	}
+	if err := m.EnableJail(cfg, mode == "on"); err != nil {
+		return fmt.Errorf("WORKER_JAILER=%s: %w", mode, err)
+	}
+	return nil
+}
+
+func envString(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
 }
 
 func envInt(key string, def int) int {

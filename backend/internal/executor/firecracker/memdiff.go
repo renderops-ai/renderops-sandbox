@@ -53,6 +53,9 @@ func (f *FireCrackerManager) SnapshotMemory(ctx context.Context, vmID, snapPath,
 	if err := f.patchJSON(client, "http://localhost/vm", VMStateChange{State: "Paused"}); err != nil {
 		return fmt.Errorf("failed to pause VM: %w", err)
 	}
+	if vm.jail != nil {
+		return f.snapshotMemoryJailed(client, vm, snapPath, memPath)
+	}
 
 	if vm.MemBasePath != "" {
 		err := f.diffSnapshot(client, vm, snapPath, memPath)

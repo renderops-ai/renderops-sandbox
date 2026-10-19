@@ -90,6 +90,8 @@ type MicroVM struct {
 	exited   chan struct{}
 	exitInfo ExitInfo
 	stopping atomic.Bool
+
+	jail *vmJail // the VM's jail when it runs in one (jail.go); nil otherwise
 }
 
 type NetworkInterface struct {
@@ -197,6 +199,12 @@ type FireCrackerManager struct {
 	FCGid         int
 	writableDisks writabledisk.Store
 	memoryBases   memoryBaseCache // reflinkable copies of template memory, see memdiff.go
+
+	// Per-VM jails (jail_manager.go): nil unless EnableJail was called.
+	jailCfg     *JailConfig
+	jailAssets  *sharedAssets
+	jailNew     bool          // jail every VM started from now on
+	coldJailIdx atomic.Uint32 // uids for cold-booted jailed VMs
 
 	exitMu sync.RWMutex
 	onExit func(vmID string, info ExitInfo) // see SetExitHandler
@@ -482,7 +490,21 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 	// longer mount the rootfs here to write it — that runtime mount was the leak source.
 	tapName, hostIP, _, mac := f.allocateNetwork()
 
-	cmd := f.firecrackerCmd("", "--api-sock", vm.SocketPath)
+	// Paths Firecracker is given: the host's, or the files' places inside the VM's jail.
+	kernelPath, initrdPath, rootfsPath, writablePath, vsockPath := vm.Config.KernelPath, vm.Config.InitrdPath, vm.Config.RootfsPath, vm.WritableDiskPath, vm.VsockPath
+	var cmd *exec.Cmd
+	if f.jailNewVMs() && vm.Config.InitrdPath != "" {
+		j, err := f.prepareColdJail(vm)
+		if err != nil {
+			return fmt.Errorf("prepare jail: %w", err)
+		}
+		vm.jail = j
+		kernelPath, initrdPath, rootfsPath, writablePath, vsockPath = jailKernel, jailInitrd, jailRootfs, jailWritable, jailVsock
+		argv := j.argv("", "--api-sock", jailAPISocket)
+		cmd = exec.Command(argv[0], argv[1:]...)
+	} else {
+		cmd = f.firecrackerCmd("", "--api-sock", vm.SocketPath)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -509,9 +531,9 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 	}
 
 	if err := f.putJSON(client, "http://localhost/boot-source", BootSource{
-		KernelImagePath: vm.Config.KernelPath,
+		KernelImagePath: kernelPath,
 		BootArgs:        vm.Config.BootArgs,
-		InitrdPath:      vm.Config.InitrdPath,
+		InitrdPath:      initrdPath,
 	}); err != nil {
 		return fmt.Errorf("failed to set boot source: %w", err)
 	}
@@ -522,7 +544,7 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 		// attached first so the guest enumerates it as /dev/vda and writable as /dev/vdb.
 		if err := f.putJSON(client, "http://localhost/drives/lower", Drive{
 			DriveId:      "lower",
-			PathOnHost:   vm.Config.RootfsPath,
+			PathOnHost:   rootfsPath,
 			IsRootDevice: true,
 			IsReadOnly:   true,
 		}); err != nil {
@@ -530,7 +552,7 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 		}
 		if err := f.putJSON(client, "http://localhost/drives/writable", Drive{
 			DriveId:      "writable",
-			PathOnHost:   vm.WritableDiskPath,
+			PathOnHost:   writablePath,
 			IsRootDevice: false,
 			IsReadOnly:   false,
 		}); err != nil {
@@ -558,7 +580,7 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 	guestCID := int(f.nextCID.Add(1)) + 2 // CIDs 0,1,2 are reserved; start from 3
 	if err := f.putJSON(client, "http://localhost/vsock", VsockConfig{
 		GuestCID: guestCID,
-		UDSPath:  vm.VsockPath,
+		UDSPath:  vsockPath,
 	}); err != nil {
 		return fmt.Errorf("failed to set vsock: %w", err)
 	}
@@ -658,6 +680,9 @@ func (f *FireCrackerManager) teardown(ctx context.Context, vmID string, keepDisk
 	f.mu.Unlock()
 
 	stopProcess(vm)
+	if vm.jail != nil {
+		f.releaseJail(vm, keepDisk)
+	}
 
 	os.Remove(vm.SocketPath)
 	os.Remove(vm.VsockPath)
@@ -752,6 +777,12 @@ func (f *FireCrackerManager) ResumeFromSnapshot(ctx context.Context, cfg VMConfi
 // into a fresh per-VM disk (pool boot); cloneDisk=false attaches tmpl.WritableDiskPath
 // directly and never deletes it on cleanup (paused-session resume).
 func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmpl *SnapshotTemplate, cloneDisk bool) (*MicroVM, error) {
+	if tmpl.jailed() {
+		if f.jailCfg == nil {
+			return nil, fmt.Errorf("snapshot %s was taken in a jail; this worker has no jail configured", tmpl.SnapPath)
+		}
+		return f.loadSnapshotJailed(ctx, cfg, tmpl, cloneDisk)
+	}
 	t0 := time.Now()
 	lastPhase := t0
 	vmID := uuid.New().String()
@@ -778,6 +809,13 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	}
 	nsName := fmt.Sprintf("fc-ns-%d", slot)
 	tapSlotName := fmt.Sprintf("fc-tap-%d", slot)
+	// On a jail worker a jailed VM may have taken this slot's TAP for its own uid.
+	if f.jailCfg != nil && f.FCUid > 0 {
+		if err := ensureSlotTAPOwner(slot, f.FCUid, f.FCGid); err != nil {
+			f.slotPool.Release(slot)
+			return nil, err
+		}
+	}
 
 	// Run Firecracker inside the slot's network namespace so it sees the slot's TAP.
 	// Unix sockets (API socket, vsock UDS) are filesystem-based and work across netns.
@@ -1085,10 +1123,20 @@ func (f *FireCrackerManager) CreateTemplateWithProvision(ctx context.Context, cf
 		conn.Close()
 	}
 
-	// Take snapshot
+	// Take snapshot. A jailed build writes it inside its jail, then publishes it.
 	snapPath := filepath.Join(snapDir, "template.snap")
 	memPath := filepath.Join(snapDir, "template.mem")
-	if err := f.Snapshot(ctx, vm.ID, snapPath, memPath); err != nil {
+	if vm.jail != nil {
+		if err := f.Snapshot(ctx, vm.ID, jailTmplSnap, jailTmplMem); err != nil {
+			f.Destroy(ctx, vm.ID)
+			return nil, fmt.Errorf("snapshot failed: %w", err)
+		}
+		var perr error
+		if snapPath, memPath, perr = f.publishJailTemplate(vm); perr != nil {
+			f.Destroy(ctx, vm.ID)
+			return nil, fmt.Errorf("publish jailed template: %w", perr)
+		}
+	} else if err := f.Snapshot(ctx, vm.ID, snapPath, memPath); err != nil {
 		f.Destroy(ctx, vm.ID)
 		return nil, fmt.Errorf("snapshot failed: %w", err)
 	}
@@ -1106,6 +1154,13 @@ func (f *FireCrackerManager) CreateTemplateWithProvision(ctx context.Context, cf
 	stopProcess(vm)
 	os.Remove(vm.SocketPath)
 	os.Remove(vsockPath)
+	if vm.jail != nil {
+		// The snapshot records the in-jail vsock; restores bind it in their own jails.
+		vsockPath = jailVsock
+		if err := vm.jail.remove(); err != nil {
+			slog.Warn("jail: remove template build jail failed", "vm_id", vm.ID, "err", err)
+		}
+	}
 	if tapName != "" {
 		exec.Command("ip", "link", "delete", tapName).Run()
 	}
