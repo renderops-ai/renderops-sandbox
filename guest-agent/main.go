@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -568,6 +569,46 @@ func seedCRNG() {
 	log.Printf("seedCRNG: injected 512 bits into entropy pool")
 }
 
+// maxReseedBytes caps the host entropy one reseed takes.
+const maxReseedBytes = 256
+
+// randPoolInfo lays out struct rand_pool_info { int entropy_count; int
+// buf_size; __u32 buf[]; } for seed, crediting every bit (the host's
+// crypto/rand output).
+func randPoolInfo(seed []byte) []byte {
+	info := make([]byte, 8+len(seed))
+	binary.NativeEndian.PutUint32(info[0:4], uint32(len(seed)*8))
+	binary.NativeEndian.PutUint32(info[4:8], uint32(len(seed)))
+	copy(info[8:], seed)
+	return info
+}
+
+// reseedCRNG mixes host entropy into the kernel's pool and forces the CRNG
+// to reseed from it. A VM restored from a snapshot carries the snapshot's RNG
+// state, so clones of one template would otherwise hand out the same
+// "random" bytes until the kernel's next scheduled reseed. The host sends
+// this right after every restore.
+func reseedCRNG(seed []byte) error {
+	if len(seed) == 0 || len(seed) > maxReseedBytes {
+		return fmt.Errorf("reseed: want 1 to %d bytes of entropy, got %d", maxReseedBytes, len(seed))
+	}
+	f, err := os.OpenFile("/dev/random", os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("reseed: open /dev/random: %w", err)
+	}
+	defer f.Close()
+	info := randPoolInfo(seed)
+	const RNDADDENTROPY = 0x40085203 // _IOW('R', 0x03, int[2])
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), RNDADDENTROPY, uintptr(unsafe.Pointer(&info[0]))); errno != 0 {
+		return fmt.Errorf("reseed: RNDADDENTROPY: %v", errno)
+	}
+	const RNDRESEEDCRNG = 0x5207 // _IO('R', 0x07)
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), RNDRESEEDCRNG, 0); errno != 0 {
+		return fmt.Errorf("reseed: RNDRESEEDCRNG: %v", errno)
+	}
+	return nil
+}
+
 // ─── Vsock Listener ───────────────────────────────────────────────────────────
 
 // fdConn wraps a file descriptor to implement io.Reader/Writer
@@ -618,6 +659,8 @@ type incomingMessage struct {
 	// do not reach the sandbox's logs. The output is still returned. Absent
 	// means false: hosts that never send it get today's behavior.
 	Quiet bool `json:"quiet"`
+	// Entropy (reseed only): fresh host entropy for the RNG.
+	Entropy []byte `json:"entropy"`
 }
 
 var terminals = newTerminalManager(maxGuestTerminals)
@@ -1038,6 +1081,18 @@ func handleConnection(connFd int) {
 		}
 		if msg.Type == "exec" {
 			handleExec(conn, msg.Command, msg.Timeout, msg.Quiet)
+			continue
+		}
+		if msg.Type == "reseed" {
+			err := reseedCRNG(msg.Entropy)
+			if err != nil {
+				log.Printf("reseed: %v", err)
+			}
+			json.NewEncoder(conn).Encode(struct {
+				Success  bool   `json:"success"`
+				Reseeded bool   `json:"reseeded"`
+				Error    string `json:"error,omitempty"`
+			}{Success: err == nil, Reseeded: err == nil, Error: errorString(err)})
 			continue
 		}
 		if msg.Type == "logs_follow" {
