@@ -16,6 +16,9 @@
 #        KERNEL_FILE, KERNEL_SHA256, KERNEL_RELEASE (optional, all or none:
 #        activates a guest kernel from ops/worker/kernel.lock)
 #        WORKER_IMAGES (extra images from ops/worker/images.lock; empty removes them)
+#        JAILER_FILE, JAILER_SHA256, FIRECRACKER_SHA256, FIRECRACKER_RELEASE
+#        (optional, all or none: installs the jailer from ops/worker/firecracker.lock
+#        after checking the host's firecracker is the same release)
 set -euo pipefail
 
 BINARY="${1:?usage: install-worker.sh <binary>}"
@@ -55,6 +58,19 @@ if [ -n "${KERNEL_FILE:-}" ] || [ -n "${KERNEL_SHA256:-}" ] || [ -n "${KERNEL_RE
 		;;
 	esac
 	DEPLOY_KERNEL_RELEASE="$KERNEL_RELEASE"
+fi
+
+if [ -n "${JAILER_FILE:-}" ] || [ -n "${JAILER_SHA256:-}" ] || [ -n "${FIRECRACKER_SHA256:-}" ] || [ -n "${FIRECRACKER_RELEASE:-}" ]; then
+	: "${JAILER_FILE:?JAILER_FILE required when deploying the jailer}"
+	: "${JAILER_SHA256:?JAILER_SHA256 required when deploying the jailer}"
+	: "${FIRECRACKER_SHA256:?FIRECRACKER_SHA256 required when deploying the jailer}"
+	: "${FIRECRACKER_RELEASE:?FIRECRACKER_RELEASE required when deploying the jailer}"
+	test -f "$JAILER_FILE"
+	# All three are embedded in the remote command line below.
+	[[ "$FIRECRACKER_RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid FIRECRACKER_RELEASE" >&2; exit 1; }
+	for digest in "$JAILER_SHA256" "$FIRECRACKER_SHA256"; do
+		[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid jailer/firecracker sha256" >&2; exit 1; }
+	done
 fi
 
 # Embedded in the remote command line below.
@@ -100,10 +116,14 @@ if [ -n "$DEPLOY_KERNEL_RELEASE" ]; then
 	$SCP "$KERNEL_FILE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-vmlinux.new"
 	$SCP "$KERNEL_INSTALLER" "${SSH_USER}@${SSH_HOST}:/tmp/activate-kernel.sh.new"
 fi
+if [ -n "${JAILER_FILE:-}" ]; then
+	echo "==> uploading jailer ${FIRECRACKER_RELEASE}"
+	$SCP "$JAILER_FILE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-jailer.new"
+fi
 
 echo "==> installing (idempotent) and restarting"
 # shellcheck disable=SC2087
-$SSH "sudo WORKER_MAX_SESSIONS='${WORKER_MAX_SESSIONS:-}' WORKER_CPU_OVERCOMMIT_RATIO='${WORKER_CPU_OVERCOMMIT_RATIO:-}' WORKER_MEMORY_OVERCOMMIT_RATIO='${WORKER_MEMORY_OVERCOMMIT_RATIO:-}' WORKER_MAX_TERMINALS_PER_SANDBOX='${WORKER_MAX_TERMINALS_PER_SANDBOX:-}' CONTROL_PLANE_INTERNAL_URL='${CONTROL_PLANE_INTERNAL_URL:-}' BLOB_STORAGE_ACCOUNT='${BLOB_STORAGE_ACCOUNT:-}' BLOB_CONTAINER_NAME='${BLOB_CONTAINER_NAME:-}' BLOB_SECRET_KEY='${BLOB_SECRET_KEY:-}' ROOTFS_VERSION='${DEPLOY_ROOTFS_VERSION}' KERNEL_RELEASE='${DEPLOY_KERNEL_RELEASE}' KERNEL_SHA256='${KERNEL_SHA256:-}' WORKER_IMAGES='${WORKER_IMAGES:-}' bash -s" <<'REMOTE'
+$SSH "sudo WORKER_MAX_SESSIONS='${WORKER_MAX_SESSIONS:-}' WORKER_CPU_OVERCOMMIT_RATIO='${WORKER_CPU_OVERCOMMIT_RATIO:-}' WORKER_MEMORY_OVERCOMMIT_RATIO='${WORKER_MEMORY_OVERCOMMIT_RATIO:-}' WORKER_MAX_TERMINALS_PER_SANDBOX='${WORKER_MAX_TERMINALS_PER_SANDBOX:-}' CONTROL_PLANE_INTERNAL_URL='${CONTROL_PLANE_INTERNAL_URL:-}' BLOB_STORAGE_ACCOUNT='${BLOB_STORAGE_ACCOUNT:-}' BLOB_CONTAINER_NAME='${BLOB_CONTAINER_NAME:-}' BLOB_SECRET_KEY='${BLOB_SECRET_KEY:-}' ROOTFS_VERSION='${DEPLOY_ROOTFS_VERSION}' KERNEL_RELEASE='${DEPLOY_KERNEL_RELEASE}' KERNEL_SHA256='${KERNEL_SHA256:-}' WORKER_IMAGES='${WORKER_IMAGES:-}' JAILER_SHA256='${JAILER_SHA256:-}' FIRECRACKER_SHA256='${FIRECRACKER_SHA256:-}' FIRECRACKER_RELEASE='${FIRECRACKER_RELEASE:-}' bash -s" <<'REMOTE'
 set -euo pipefail
 # Preconditions from the one-time host setup — fail clearly if missing.
 if [ ! -f /etc/renderops/worker.env ]; then
@@ -160,9 +180,36 @@ if [ -n "${KERNEL_RELEASE:-}" ]; then
   ROOT_DIRECTORY=/opt/renderops/worker /tmp/activate-kernel.sh.new \
     /tmp/renderops-vmlinux.new "$KERNEL_SHA256" "$KERNEL_RELEASE"
 fi
+if [ -n "${JAILER_SHA256:-}" ]; then
+  # Sandboxes run inside the jailer by default, and it must come from the same
+  # Firecracker release as the firecracker binary (from the asset bundle, which a
+  # new host may not have unpacked yet).
+  assets=/opt/renderops/worker/assets
+  bundle=/opt/renderops/worker/renderops-assets.tar.gz
+  fc_sum=""
+  if [ -f "$assets/firecracker" ]; then
+    fc_sum="$(sha256sum "$assets/firecracker" | awk '{ print $1 }')"
+  elif [ -f "$bundle" ]; then
+    # No early exit from the pipe (pipefail): read the whole listing, keep the first match.
+    entry="$(tar -tzf "$bundle" | grep -E '^(\./)?firecracker$' || true)"
+    entry="${entry%%$'\n'*}"
+    [ -n "$entry" ] && fc_sum="$(tar -xzOf "$bundle" "$entry" | sha256sum | awk '{ print $1 }')"
+  fi
+  if [ "$fc_sum" != "$FIRECRACKER_SHA256" ]; then
+    echo "ERROR: this host's firecracker (sha256 $fc_sum) is not Firecracker ${FIRECRACKER_RELEASE} from ops/worker/firecracker.lock." >&2
+    exit 1
+  fi
+  echo "$JAILER_SHA256  /tmp/renderops-jailer.new" | sha256sum -c --quiet -
+  if [ "$(sha256sum "$assets/jailer" 2>/dev/null | awk '{ print $1 }')" != "$JAILER_SHA256" ]; then
+    # Replace by rename: the running worker may be starting a jailer right now.
+    install -D -o root -g root -m 0755 /tmp/renderops-jailer.new "$assets/jailer.new"
+    mv -f "$assets/jailer.new" "$assets/jailer"
+    echo "installed jailer ${FIRECRACKER_RELEASE}"
+  fi
+fi
 rm -f /tmp/renderops-worker.new /tmp/renderops-worker.service.new \
   /tmp/activate-rootfs.sh.new /tmp/renderops-rootfs.tar.gz.new /tmp/renderops-rootfs.sha256.new \
-  /tmp/activate-kernel.sh.new /tmp/renderops-vmlinux.new
+  /tmp/activate-kernel.sh.new /tmp/renderops-vmlinux.new /tmp/renderops-jailer.new
 systemctl daemon-reload
 systemctl enable renderops-worker >/dev/null 2>&1 || true
 systemctl restart renderops-worker

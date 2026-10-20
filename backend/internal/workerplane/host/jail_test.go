@@ -19,26 +19,37 @@ func testManager(t *testing.T) (*firecracker.FireCrackerManager, string) {
 	return firecracker.NewFirecrackerManager(root, root, "/fc", disks, 1, 1, 0, 0), root
 }
 
-// Unset (or any other value), the jail stays off and nothing is touched.
-func TestJailIsOffUnlessAskedFor(t *testing.T) {
-	for _, mode := range []string{"", "off", "yes"} {
-		t.Setenv("WORKER_JAILER", mode)
-		m, root := testManager(t)
-		if err := enableJail(m, root, root); err != nil {
-			t.Fatalf("WORKER_JAILER=%q: %v", mode, err)
-		}
+// Only an explicit "off" runs VMs unjailed, and then nothing is touched.
+func TestJailIsOnUnlessSwitchedOff(t *testing.T) {
+	t.Setenv("WORKER_JAILER", "off")
+	m, root := testManager(t)
+	t.Setenv("JAILER_PATH", filepath.Join(root, "missing-jailer"))
+	if err := enableJail(m, root, root); err != nil {
+		t.Fatalf("WORKER_JAILER=off: %v", err)
 	}
 }
 
-// Asked for, a jail that can't be set up stops startup.
-func TestRequestedJailFailsClosed(t *testing.T) {
-	for _, mode := range []string{"on", "restore-only"} {
+// The jail is on by default (unset), and a jail that can't be set up stops
+// startup instead of running VMs without it.
+func TestJailFailsClosed(t *testing.T) {
+	for mode, want := range map[string]string{"": "WORKER_JAILER=on", "on": "WORKER_JAILER=on", "restore-only": "WORKER_JAILER=restore-only"} {
 		t.Setenv("WORKER_JAILER", mode)
 		m, root := testManager(t)
 		t.Setenv("JAILER_PATH", filepath.Join(root, "missing-jailer"))
 		err := enableJail(m, root, root)
-		if err == nil || !strings.Contains(err.Error(), "WORKER_JAILER="+mode) {
-			t.Fatalf("mode %s: err = %v", mode, err)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("WORKER_JAILER=%q: err = %v", mode, err)
+		}
+	}
+}
+
+// A mistyped value must not quietly turn the jail off.
+func TestUnknownJailSettingStopsStartup(t *testing.T) {
+	for _, mode := range []string{"yes", "true", "0", "ON"} {
+		t.Setenv("WORKER_JAILER", mode)
+		m, root := testManager(t)
+		if err := enableJail(m, root, root); err == nil {
+			t.Fatalf("WORKER_JAILER=%q accepted", mode)
 		}
 	}
 }

@@ -120,15 +120,23 @@ func Init() (*Host, error) {
 	}, nil
 }
 
-// enableJail turns on per-VM jails from WORKER_JAILER: "on" jails every new VM,
-// "restore-only" only restores snapshots taken in a jail (for switching back off
-// while jailed sandboxes are still paused); unset or anything else leaves VMs as
-// they were. A requested jail that can't be set up stops startup rather than run
-// VMs without it.
+// enableJail sets up per-VM jails from WORKER_JAILER. Every VM is jailed by
+// default (unset or "on"), so a new worker isolates sandboxes without any
+// configuration. "restore-only" jails nothing new but still restores snapshots
+// taken in a jail (for switching off while jailed sandboxes are paused); "off"
+// runs VMs unjailed. Any other value, or a jail that can't be set up, stops
+// startup rather than run VMs without the isolation that was expected.
 func enableJail(m *firecracker.FireCrackerManager, assetsPath, diskRoot string) error {
 	mode := strings.TrimSpace(os.Getenv("WORKER_JAILER"))
-	if mode != "on" && mode != "restore-only" {
+	switch mode {
+	case "":
+		mode = "on"
+	case "on", "restore-only":
+	case "off":
+		slog.Warn("per-VM jail is switched off: sandboxes run unjailed", "component", "worker", "env", "WORKER_JAILER=off")
 		return nil
+	default:
+		return fmt.Errorf("WORKER_JAILER=%q: want on (the default), restore-only or off", mode)
 	}
 	cfg := firecracker.JailConfig{
 		JailerPath: envString("JAILER_PATH", filepath.Join(assetsPath, "jailer")),

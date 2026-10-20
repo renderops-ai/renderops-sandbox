@@ -410,6 +410,8 @@ jobs:
           AZURE_STORAGE_KEY: ${{ secrets.BLOB_SECRET_KEY }}
           BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
         run: bash ops/worker/fetch-kernel.sh /tmp/renderops-kernel-artifact
+      - name: Download pinned jailer
+        run: bash ops/worker/fetch-firecracker.sh /tmp/renderops-jailer-artifact
       - name: Deploy worker 1
         run: |
           args=()
@@ -424,6 +426,10 @@ jobs:
             export KERNEL_RELEASE="$(sed -n 's/^KERNEL_RELEASE=//p' ops/worker/kernel.lock)"
             export KERNEL_SHA256="$(sed -n 's/^KERNEL_SHA256=//p' ops/worker/kernel.lock)"
           fi
+          export JAILER_FILE=/tmp/renderops-jailer-artifact/jailer
+          export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
+          export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"
+          export JAILER_SHA256="$(sed -n 's/^JAILER_SHA256=//p' ops/worker/firecracker.lock)"
           WORKER_IMAGES="$(awk '!/^#/ && NF == 3 { printf "%s%s=%s@%s", sep, $1, $2, $3; sep = "," }' ops/worker/images.lock)"
           export WORKER_IMAGES
           bash ops/worker/install.sh /tmp/renderops-worker-artifact/renderops-worker "${args[@]}"
@@ -477,6 +483,8 @@ jobs:
           AZURE_STORAGE_KEY: ${{ secrets.BLOB_SECRET_KEY }}
           BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
         run: bash ops/worker/fetch-kernel.sh /tmp/renderops-kernel-artifact
+      - name: Download pinned jailer
+        run: bash ops/worker/fetch-firecracker.sh /tmp/renderops-jailer-artifact
       - name: Deploy worker 2
         run: |
           args=()
@@ -491,6 +499,10 @@ jobs:
             export KERNEL_RELEASE="$(sed -n 's/^KERNEL_RELEASE=//p' ops/worker/kernel.lock)"
             export KERNEL_SHA256="$(sed -n 's/^KERNEL_SHA256=//p' ops/worker/kernel.lock)"
           fi
+          export JAILER_FILE=/tmp/renderops-jailer-artifact/jailer
+          export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
+          export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"
+          export JAILER_SHA256="$(sed -n 's/^JAILER_SHA256=//p' ops/worker/firecracker.lock)"
           WORKER_IMAGES="$(awk '!/^#/ && NF == 3 { printf "%s%s=%s@%s", sep, $1, $2, $3; sep = "," }' ops/worker/images.lock)"
           export WORKER_IMAGES
           bash ops/worker/install.sh /tmp/renderops-worker-artifact/renderops-worker "${args[@]}"
