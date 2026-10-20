@@ -86,6 +86,28 @@ func (f *FireCrackerManager) EnableJail(cfg JailConfig, newVMs bool) error {
 
 func (f *FireCrackerManager) jailNewVMs() bool { return f.jailCfg != nil && f.jailNew }
 
+// PrepareJailSlots hands every network slot's TAP to the jail user that slot's VMs
+// run as, so the first jailed VM on a slot does not pay for recreating it (~30 ms on
+// a user's create). Slots already owned are skipped, and owners survive worker
+// restarts, so this costs only on a new or rebooted host. A slot that can't be
+// prepared is left for the restore that uses it to retry. Call at startup, before
+// any VM runs.
+func (f *FireCrackerManager) PrepareJailSlots() {
+	if !f.jailNewVMs() {
+		return
+	}
+	start := time.Now()
+	slots, failed := cap(f.slotPool.slots), 0
+	for slot := 0; slot < slots; slot++ {
+		uid := f.jailCfg.jailUID(slot, 0)
+		if err := ensureSlotTAPOwner(slot, uid, uid); err != nil {
+			failed++
+			slog.Warn("jail: slot TAP not prepared", "slot", slot, "err", err)
+		}
+	}
+	slog.Info("jail: slot TAPs prepared", "slots", slots, "failed", failed, "ms", time.Since(start).Milliseconds())
+}
+
 // prepareColdJail builds the jail a cold-booted VM (a template build) runs in and
 // points the VM's sockets at their places inside it.
 func (f *FireCrackerManager) prepareColdJail(vm *MicroVM) (*vmJail, error) {

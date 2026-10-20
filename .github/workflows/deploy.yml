@@ -446,6 +446,9 @@ jobs:
           BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
           BLOB_SECRET_KEY: ${{ secrets.BLOB_SECRET_KEY }}
           ROOTFS_VERSION: ${{ github.sha }}
+          # A worker rebuilds its snapshot templates on start (up to 32 GB of memory
+          # each); worker-2's seven take ~7 minutes. Wait up to 15 (2 s per attempt).
+          WORKER_HEALTH_ATTEMPTS: '450'
 
   # Wait for worker 1's health check before touching worker 2. A manual
   # worker-2-only dispatch is allowed to bypass the intentionally skipped first job.
@@ -519,3 +522,6 @@ jobs:
           BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
           BLOB_SECRET_KEY: ${{ secrets.BLOB_SECRET_KEY }}
           ROOTFS_VERSION: ${{ github.sha }}
+          # A worker rebuilds its snapshot templates on start (up to 32 GB of memory
+          # each); worker-2's seven take ~7 minutes. Wait up to 15 (2 s per attempt).
+          WORKER_HEALTH_ATTEMPTS: '450'
