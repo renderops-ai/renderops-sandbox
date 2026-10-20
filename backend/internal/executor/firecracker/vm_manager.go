@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"backend/internal/cgroup"
 	"backend/internal/writabledisk"
 
 	"github.com/google/uuid"
@@ -50,6 +51,9 @@ type VMConfig struct {
 	RootfsPath string
 	InitrdPath string // initramfs for OverlayFS setup; empty = no initramfs
 	BootArgs   string
+	// Cgroup, when set, has a restored VM's process start inside a new cgroup with
+	// these limits (MicroVM.Cgroup). Otherwise the caller places the process.
+	Cgroup *cgroup.Config
 }
 
 type VsockConfig struct {
@@ -92,6 +96,10 @@ type MicroVM struct {
 	stopping atomic.Bool
 
 	jail *vmJail // the VM's jail when it runs in one (jail.go); nil otherwise
+
+	// Cgroup is the cgroup the VM's process was started in (VMConfig.Cgroup); nil
+	// when the caller has to place the process. The caller owns and destroys it.
+	Cgroup *cgroup.Cgroup
 }
 
 type NetworkInterface struct {
@@ -316,6 +324,45 @@ func (f *FireCrackerManager) SetSlotEgress(slot int, allow bool) error {
 	return nil
 }
 
+// newVMCgroup makes the cgroup a restored VM's process starts in, when cfg asks for
+// one. A failure is not fatal: the process starts outside it and the caller places
+// it afterwards, as before.
+func newVMCgroup(cfg VMConfig, vmID string) (*cgroup.Cgroup, *os.File) {
+	if cfg.Cgroup == nil {
+		return nil, nil
+	}
+	cg, err := cgroup.New("default", vmID, *cfg.Cgroup)
+	if err != nil {
+		slog.Warn("cgroup for new VM failed; it will be placed after start", "vm_id", vmID, "err", err)
+		return nil, nil
+	}
+	dir, err := cg.OpenDir()
+	if err != nil {
+		cg.Destroy()
+		slog.Warn("cgroup for new VM failed; it will be placed after start", "vm_id", vmID, "err", err)
+		return nil, nil
+	}
+	return cg, dir
+}
+
+// startVMProcess starts cmd, inside cg when there is one and the platform can
+// start a process directly in a cgroup. It returns the cgroup the process is in,
+// or nil when the caller has to place it.
+func startVMProcess(cmd *exec.Cmd, cg *cgroup.Cgroup, dir *os.File) (*cgroup.Cgroup, error) {
+	if dir != nil {
+		defer dir.Close()
+		if startInCgroup(cmd, dir) {
+			if err := cmd.Start(); err != nil {
+				cg.Destroy()
+				return nil, err
+			}
+			return cg, nil
+		}
+		cg.Destroy()
+	}
+	return nil, cmd.Start()
+}
+
 // firecrackerCmd builds the command that launches Firecracker, optionally entering a
 // network namespace and optionally dropping root to a non-root uid/gid via setpriv
 // (when FCUid > 0). The backend stays root — only the VMM child is unprivileged, so an
@@ -513,13 +560,9 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 		return fmt.Errorf("failed to start firecracker: %w", err)
 	}
 
-	// Wait up to 5 seconds for socket
-	for range 250 {
-		_, err := os.Stat(vm.SocketPath)
-		if err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond) // tight poll: notice readiness fast (250×20ms = 5s max)
+	// Wait up to 5 seconds for the API socket.
+	if err := waitForPath(ctx, vm.SocketPath, 5*time.Second); err != nil {
+		return fmt.Errorf("firecracker API socket: %w", err)
 	}
 
 	client := &http.Client{
@@ -819,21 +862,31 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 
 	// Run Firecracker inside the slot's network namespace so it sees the slot's TAP.
 	// Unix sockets (API socket, vsock UDS) are filesystem-based and work across netns.
+	// It starts inside its cgroup when cfg asks for one, so it is never moved.
 	var stdout, stderr bytes.Buffer
 	cmd := f.firecrackerCmd(nsName, "--api-sock", socketPath)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	cg, cgDir := newVMCgroup(cfg, vmID)
+	cg, err = startVMProcess(cmd, cg, cgDir)
+	if err != nil {
 		f.slotPool.Release(slot)
 		return nil, fmt.Errorf("failed to start firecracker: %w", err)
 	}
+	// Run after the process is gone: a cgroup with a live process can't be removed.
+	dropCgroup := func() {
+		if cg != nil {
+			cg.Destroy()
+		}
+	}
 
 	// Wait for API socket (up to 5s) — per-VM socket, no lock needed
-	for range 250 {
-		if _, err := os.Stat(socketPath); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond) // tight poll: notice readiness fast (250×20ms = 5s max)
+	if err := waitForPath(ctx, socketPath, 5*time.Second); err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		dropCgroup()
+		f.slotPool.Release(slot)
+		return nil, fmt.Errorf("firecracker API socket: %w", err)
 	}
 	socketReadyMs := time.Since(lastPhase).Milliseconds()
 	lastPhase = time.Now()
@@ -855,6 +908,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 			"ip", "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
 			cmd.Process.Kill()
 			cmd.Wait()
+			dropCgroup()
 			f.slotPool.Release(slot)
 			return nil, fmt.Errorf("TAP pre-rename failed in %s: %w: %s", nsName, err, out)
 		}
@@ -874,6 +928,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 		f.restoreMu.Unlock()
 		cmd.Process.Kill()
 		cmd.Wait()
+		dropCgroup()
 		// Rename TAP back so the slot is reusable
 		exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 		f.slotPool.Release(slot)
@@ -985,6 +1040,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 
 		SnapshotVsockPath: tmpl.VsockPath,
 		SnapshotTapName:   tmpl.TapName,
+		Cgroup:            cg,
 	}
 	// Record the rootfs this VM actually runs on. On resume cfg is the manager's
 	// default config, and pause saves Config.RootfsPath for the next resume, so a
@@ -1014,24 +1070,38 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	return vm, nil
 }
 
+// Backoff for readiness checks: the first wait is readyPollMin and each wait
+// doubles, up to readyPollMax. Firecracker's sockets usually appear within a few
+// milliseconds, so short first waits notice them almost at once, while a slow host
+// is still checked only every readyPollMax.
+const (
+	readyPollMin = time.Millisecond
+	readyPollMax = 50 * time.Millisecond
+)
+
+// waitForPath waits until path exists, checking with exponential backoff (1, 2, 4,
+// 8, 16, 32 ms, then every 50 ms) until timeout.
 func waitForPath(ctx context.Context, path string, timeout time.Duration) error {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
+	wait := readyPollMin
 	for {
 		if _, err := os.Stat(path); err == nil {
 			return nil
 		} else if !os.IsNotExist(err) {
 			return err
 		}
+		pause := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			pause.Stop()
 			return ctx.Err()
 		case <-deadline.C:
+			pause.Stop()
 			return fmt.Errorf("timed out waiting for %s", path)
-		case <-ticker.C:
+		case <-pause.C:
 		}
+		wait = min(wait*2, readyPollMax)
 	}
 }
 

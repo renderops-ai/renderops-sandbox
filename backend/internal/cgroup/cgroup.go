@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,19 +37,26 @@ func Init() error {
 	return nil
 }
 
+// tenantsReady holds the tenant cgroups whose cpu and memory controllers are
+// already enabled for their children; that needs doing once, not on every VM.
+var tenantsReady sync.Map
+
 func New(tenantID, vmID string, cfg Config) (*Cgroup, error) {
 	tenantPath := filepath.Join(cgroupRoot, "tenant-"+tenantID)
 	vmPath := filepath.Join(tenantPath, "vm-"+vmID)
 
-	if err := os.MkdirAll(tenantPath, 0755); err != nil {
-		return nil, fmt.Errorf("cgroup: create tenant dir: %w", err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(tenantPath, "cgroup.subtree_control"),
-		[]byte("+cpu +memory"),
-		0644,
-	); err != nil {
-		return nil, fmt.Errorf("cgroup, enable tenant controllers: %w", err)
+	if _, ready := tenantsReady.Load(tenantPath); !ready {
+		if err := os.MkdirAll(tenantPath, 0755); err != nil {
+			return nil, fmt.Errorf("cgroup: create tenant dir: %w", err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(tenantPath, "cgroup.subtree_control"),
+			[]byte("+cpu +memory"),
+			0644,
+		); err != nil {
+			return nil, fmt.Errorf("cgroup, enable tenant controllers: %w", err)
+		}
+		tenantsReady.Store(tenantPath, true)
 	}
 
 	if err := os.MkdirAll(vmPath, 0755); err != nil {
@@ -98,6 +106,17 @@ func (c *Cgroup) setMemory(cfg Config) error {
 		return fmt.Errorf("cgroup: set memory.max: %w", err)
 	}
 	return nil
+}
+
+// OpenDir opens the cgroup's directory, for starting a process directly inside
+// it (clone3 CLONE_INTO_CGROUP): a process born in its cgroup is never moved,
+// and moving a running, multi-threaded process between cgroups is slow.
+func (c *Cgroup) OpenDir() (*os.File, error) {
+	dir, err := os.Open(c.path)
+	if err != nil {
+		return nil, fmt.Errorf("cgroup: open %s: %w", c.path, err)
+	}
+	return dir, nil
 }
 
 func (c *Cgroup) AddPID(pid int) error {

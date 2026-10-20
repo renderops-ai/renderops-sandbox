@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -122,5 +123,41 @@ func TestWaitForPathTimesOut(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.sock")
 	if err := waitForPath(context.Background(), path, 20*time.Millisecond); err == nil {
 		t.Fatal("waitForPath unexpectedly succeeded")
+	}
+}
+
+// waitForPath notices a path soon after it appears: the first checks come 1, 2, 4
+// ms apart, not a fixed 10-20 ms.
+func TestWaitForPathNoticesQuickly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "api.sock")
+	go func() {
+		time.Sleep(4 * time.Millisecond)
+		_ = os.WriteFile(path, nil, 0o600)
+	}()
+	start := time.Now()
+	if err := waitForPath(context.Background(), path, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// Ready at ~4 ms; with 1+2+4 ms waits it is seen by ~7 ms. Allow scheduling slack.
+	if took := time.Since(start); took > 15*time.Millisecond {
+		t.Fatalf("noticed after %v, want well under the old 20 ms poll", took)
+	}
+}
+
+// Without a cgroup asked for, a VM process starts exactly as before.
+func TestStartVMProcessWithoutCgroup(t *testing.T) {
+	if cg, dir := newVMCgroup(VMConfig{}, "vm-1"); cg != nil || dir != nil {
+		t.Fatalf("cgroup made without being asked for: %v %v", cg, dir)
+	}
+	cmd := exec.Command("true")
+	cg, err := startVMProcess(cmd, nil, nil)
+	if err != nil || cg != nil {
+		t.Fatalf("startVMProcess = %v, %v", cg, err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if cmd.SysProcAttr != nil {
+		t.Fatal("changed how the process starts without a cgroup")
 	}
 }

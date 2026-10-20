@@ -21,6 +21,8 @@ import (
 	"strings"
 	"time"
 
+	"backend/internal/cgroup"
+
 	"github.com/google/uuid"
 )
 
@@ -241,11 +243,15 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	writableDiskPath := tmpl.WritableDiskPath
 	var j *vmJail
 	var cmd *exec.Cmd
+	var cg *cgroup.Cgroup
 	tapRenamed := false
 	cleanup := func() {
 		if cmd != nil && cmd.Process != nil {
 			cmd.Process.Kill()
 			cmd.Wait()
+		}
+		if cg != nil {
+			cg.Destroy()
 		}
 		if tapRenamed {
 			exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
@@ -306,7 +312,9 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	argv := j.argv(nsName, "--api-sock", jailAPISocket)
 	cmd = exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Start(); err != nil {
+	// The jailer starts inside the VM's cgroup and becomes Firecracker there.
+	newCg, cgDir := newVMCgroup(cfg, vmID)
+	if cg, err = startVMProcess(cmd, newCg, cgDir); err != nil {
 		cmd = nil
 		return fail("failed to start jailed firecracker: %w", err)
 	}
@@ -360,6 +368,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	vm.SnapshotTapName = tmpl.TapName
 	vm.MemBasePath, vm.memBaseShared, vm.trackDirty = tmpl.MemPath, cloneDisk, true
 	vm.jail = j
+	vm.Cgroup = cg
 
 	f.mu.Lock()
 	f.Vms[vmID] = vm

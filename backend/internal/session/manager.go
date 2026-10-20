@@ -1123,7 +1123,16 @@ func (m *Manager) Resume(ctx context.Context, sessionID string) error {
 		TapName:          sess.TapNameAtPause,
 	}
 
+	// The resumed VM's cgroup, sized from the session's own resources (matches the
+	// pool's per-size cgroup on the original create). Its process starts inside it.
+	sz := vmsize.Size{VCPUs: sess.VCPUs, MemoryMB: sess.MemoryMB, DiskGB: sess.DiskGB}
+	cgCfg := cgroup.Config{
+		CPUQuotaUS:  sz.CgroupCPUQuotaUS(),
+		CPUPeriodUS: vmsize.CgroupCPUPeriodUS,
+		MemMaxBytes: sz.CgroupMemMaxBytes(),
+	}
 	cfg := m.vmConfig
+	cfg.Cgroup = &cgCfg
 
 	vm, err := m.vmManager.ResumeFromSnapshot(ctx, cfg, tmpl)
 	if err != nil {
@@ -1138,16 +1147,9 @@ func (m *Manager) Resume(ctx context.Context, sessionID string) error {
 		return fmt.Errorf("re-apply network policy on resume: %w", err)
 	}
 
-	// Recreate the cgroup for the new VM process, sized from the session's own resources
-	// (matches the pool's per-size session cgroup on the original create).
-	sz := vmsize.Size{VCPUs: sess.VCPUs, MemoryMB: sess.MemoryMB, DiskGB: sess.DiskGB}
-	cgCfg := cgroup.Config{
-		CPUQuotaUS:  sz.CgroupCPUQuotaUS(),
-		CPUPeriodUS: vmsize.CgroupCPUPeriodUS,
-		MemMaxBytes: sz.CgroupMemMaxBytes(),
-	}
-	var cg *cgroup.Cgroup
-	if vm.Process != nil && vm.Process.Process != nil {
+	// Place the process now only when it couldn't start inside its cgroup.
+	cg := vm.Cgroup
+	if cg == nil && vm.Process != nil && vm.Process.Process != nil {
 		cg, err = cgroup.New("default", vm.ID, cgCfg)
 		if err != nil {
 			slog.Warn("failed to create cgroup on resume", "vm_id", vm.ID, "err", err)

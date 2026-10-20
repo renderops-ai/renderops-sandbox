@@ -84,7 +84,9 @@ func (p *VMPool) addVM() error {
 	restoreMode := "cold_boot"
 	if p.template != nil {
 		restoreMode = "snapshot_restore"
-		vm, err = p.manager.LoadFromSnapshot(ctx, p.config, p.template)
+		cfg := p.config
+		cfg.Cgroup = &p.cgroupConfig // start inside its cgroup, not moved in later
+		vm, err = p.manager.LoadFromSnapshot(ctx, cfg, p.template)
 		if err != nil {
 			slog.Warn("snapshot restore failed, falling back to cold boot", "err", err)
 			restoreMode = "snapshot_fallback_cold_boot"
@@ -147,8 +149,8 @@ func (p *VMPool) addVM() error {
 	}
 	lastPhase = time.Now()
 
-	var cg *cgroup.Cgroup
-	if vm.Process != nil && vm.Process.Process != nil {
+	cg := vm.Cgroup
+	if cg == nil && vm.Process != nil && vm.Process.Process != nil {
 		cg, err = cgroup.New("default", vm.ID, p.cgroupConfig)
 		if err != nil {
 			slog.Warn("failed to create cgroup", "vm_id", vm.ID, "err", err)
