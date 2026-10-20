@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +41,10 @@ type PooledVM struct {
 	LastUsed     time.Time
 	InUse        bool
 	Cgroup       *cgroup.Cgroup
+	// Conn is the VM's vsock connection, opened by the pool to check the guest agent
+	// is up. A restored VM accepts exactly one connection, so the session that takes
+	// the VM takes this one (and sets Conn to nil); the pool closes it otherwise.
+	Conn net.Conn
 }
 
 func NewVMPoolWithSnapshot(minSize, maxSize int, cfg VMConfig, mgr VMManager, cgroupConfig cgroup.Config, tmpl *SnapshotTemplate,
@@ -112,41 +117,23 @@ func (p *VMPool) addVM() error {
 	restoreAcquireMs := time.Since(lastPhase).Milliseconds()
 	lastPhase = time.Now()
 
-	// Poll until the vsock handshake actually succeeds.
-	// Checking file existence is not enough — for snapshot-restored VMs the
-	// file appears immediately after rename but the guest agent's vsock socket
-	// may not be ready yet (virtio-vsock transport resets on snapshot restore,
-	// and the guest agent needs to reinitialize its listener).
-	vsockReady := false
-	vsockAttempts := 0
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		vsockAttempts++
-		ok, stage, pingElapsed := NewVsockClient(vm.VsockPath).Ping()
-		if ok {
-			vsockReady = true
-			break
+	// Open the VM's vsock connection: its handshake is the proof the guest agent is up
+	// (the socket file alone is not: virtio-vsock resets on snapshot restore and the
+	// agent rebuilds its listener). It is kept for the session that takes this VM. A
+	// restored VM accepts exactly one connection; a separate readiness check that closed
+	// its own would leave the session's connect waiting for the guest's listener to
+	// recover (1.5-2.5 s).
+	conn, err := NewVsockClient(vm.VsockPath).Connect()
+	if err != nil {
+		if derr := p.manager.Destroy(ctx, vm.ID); derr != nil {
+			slog.Warn("destroy VM whose guest agent never answered", "vm_id", vm.ID, "err", derr)
 		}
-		// The first handful of misses are expected (virtio-vsock device is still
-		// coming back after resume). Only warn if it's taking abnormally long.
-		if time.Since(lastPhase) > 200*time.Millisecond {
-			slog.Warn("vsock ping still failing",
-				"vm_id", vm.ID,
-				"attempt", vsockAttempts,
-				"failed_at", stage,
-				"ping_ms", pingElapsed.Milliseconds(),
-				"elapsed_ms", time.Since(lastPhase).Milliseconds(),
-			)
+		if vm.Cgroup != nil {
+			vm.Cgroup.Destroy()
 		}
-		time.Sleep(5 * time.Millisecond) // tight poll: catch vsock readiness ~asap after resume (floor is the virtio-vsock device coming back)
-	}
-	if !vsockReady {
-		return fmt.Errorf("vsock never became ready for VM %s", vm.ID)
+		return fmt.Errorf("vsock never became ready for VM %s: %w", vm.ID, err)
 	}
 	postRestoreVsockMs := time.Since(lastPhase).Milliseconds()
-	if vsockAttempts > 1 {
-		slog.Warn("vsock took multiple attempts to become ready", "vm_id", vm.ID, "attempts", vsockAttempts, "ms", postRestoreVsockMs)
-	}
 	lastPhase = time.Now()
 
 	cg := vm.Cgroup
@@ -169,6 +156,7 @@ func (p *VMPool) addVM() error {
 		LastUsed:     time.Now(),
 		InUse:        false,
 		Cgroup:       cg,
+		Conn:         conn,
 	}
 
 	p.mu.Lock()
@@ -263,6 +251,7 @@ func (p *VMPool) Release(vm *PooledVM) {
 	delete(p.vmMap, vm.VM.ID)
 	remaining := len(p.vmMap)
 	p.mu.Unlock()
+	vm.closeConn()
 
 	if err := p.manager.Destroy(ctx, vm.VM.ID); err != nil {
 		slog.Error("failed to destroy VM", "vm_id", vm.VM.ID, "err", err)
@@ -346,11 +335,20 @@ func (p *VMPool) reapIdle() {
 
 // destroyPooled tears a VM fully down: remove from the map, destroy the VM (releases
 // its network slot), and destroy its cgroup. Used by the reaper and Shutdown.
+// closeConn closes the VM's vsock connection when no session took it.
+func (vm *PooledVM) closeConn() {
+	if vm.Conn != nil {
+		vm.Conn.Close()
+		vm.Conn = nil
+	}
+}
+
 func (p *VMPool) destroyPooled(vm *PooledVM) {
 	ctx := context.Background()
 	p.mu.Lock()
 	delete(p.vmMap, vm.VM.ID)
 	p.mu.Unlock()
+	vm.closeConn()
 	if err := p.manager.Destroy(ctx, vm.VM.ID); err != nil {
 		slog.Error("reaper: failed to destroy idle VM", "vm_id", vm.VM.ID, "err", err)
 	}
@@ -373,6 +371,7 @@ func (p *VMPool) Shutdown() {
 	p.mu.Unlock()
 
 	for _, vm := range vms {
+		vm.closeConn()
 		if err := p.manager.Destroy(ctx, vm.VM.ID); err != nil {
 			slog.Error("shutdown: failed to destroy VM", "vm_id", vm.VM.ID, "err", err)
 		}

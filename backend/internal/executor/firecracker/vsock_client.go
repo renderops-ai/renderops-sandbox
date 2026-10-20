@@ -311,20 +311,32 @@ func (v *VsockClient) ExecuteOnConn(conn net.Conn, code, language, mode string, 
 }
 
 // dial performs the vsock handshake and returns a ready connection.
+// How long one connect attempt waits for the guest's "OK": dialAttemptMin at first,
+// doubling per attempt up to dialAttemptMax.
+const (
+	dialAttemptMin = 25 * time.Millisecond
+	dialAttemptMax = 3 * time.Second
+)
+
 func (v *VsockClient) dial() (net.Conn, error) {
 	buf := make([]byte, 32)
-	// v.timeout is the overall ceiling. We poll with a SHORT per-attempt read deadline so a
-	// not-yet-ready guest listener (e.g. still rebuilding after a snapshot restore) fails fast
-	// and we retry — instead of blocking on one long read (which caused ~60s resume stalls).
+	// v.timeout is the overall ceiling. Each attempt waits only briefly for the guest's
+	// "OK": a guest listener still rebuilding after a snapshot restore leaves the request
+	// pending, and a short wait abandons it fast instead of blocking on one long read (a
+	// 3 s wait made resumes stall). The wait doubles per attempt, up to dialAttemptMax, so a
+	// guest that is merely slow still gets through, and retries back off 1, 2, 4 ... 50 ms.
 	// Safety: we only ever return a connection that got "OK" (the guest accepted it); attempts
 	// that time out without OK were never accepted, so closing+retrying them does not consume
 	// the one-vsock-connection-per-restore budget.
-	const perAttemptRead = 3 * time.Second
+	perAttemptRead := dialAttemptMin
+	pause := readyPollMin
 	deadline := time.Now().Add(v.timeout)
 	var lastErr error
 	for attempt := 0; time.Now().Before(deadline); attempt++ {
 		if attempt > 0 {
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(pause)
+			pause = min(pause*2, readyPollMax)
+			perAttemptRead = min(perAttemptRead*2, dialAttemptMax)
 		}
 		conn, err := net.DialTimeout("unix", v.socketPath, 5*time.Second)
 		if err != nil {

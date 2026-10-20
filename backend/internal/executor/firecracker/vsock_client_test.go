@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -84,5 +86,44 @@ func TestResetRuntimesClearsDeadlineAfterReadFailure(t *testing.T) {
 	}
 	if deadline := conn.currentDeadline(); !deadline.IsZero() {
 		t.Fatalf("connection deadline was not cleared: %v", deadline)
+	}
+}
+
+// A guest listener still rebuilding after a restore leaves the first CONNECT
+// unanswered; dial abandons that attempt within ms and the next one gets in,
+// instead of waiting out a 3 s read.
+func TestDialRecoversQuicklyFromAnUnansweredConnect(t *testing.T) {
+	sock := filepath.Join(os.TempDir(), "vsock-dial-test.sock")
+	os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	defer os.Remove(sock)
+	go func() {
+		first := true
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if first { // pending: read the CONNECT, never answer
+				first = false
+				go func() { buf := make([]byte, 64); c.Read(buf); time.Sleep(5 * time.Second); c.Close() }()
+				continue
+			}
+			go func() { buf := make([]byte, 64); c.Read(buf); c.Write([]byte("OK 1073741824\n")) }()
+		}
+	}()
+	v := &VsockClient{socketPath: sock, timeout: 10 * time.Second}
+	start := time.Now()
+	conn, err := v.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Fatalf("connected after %v; an unanswered attempt should be dropped in ~25 ms", took)
 	}
 }

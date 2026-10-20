@@ -512,13 +512,18 @@ func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingMo
 	// A snapshot-restored VM accepts exactly one vsock connection, so per-connection execs
 	// don't work — the persistent connection is the correct (and only) model. Pause closes
 	// it (agent returns to accept, snapshot captures that state); resume opens a fresh one.
+	// The pool opened it to check the guest agent is up; a restored VM accepts only
+	// one, so the session takes that one instead of opening its own.
 	vsockClient := firecracker.NewVsockClient(pvm.VM.VsockPath)
-	conn, err := vsockClient.Connect()
-	if err != nil {
-		m.unbindVM(pvm.VM.ID)
-		pool.Release(pvm)
-		m.store.Delete(sess.ID)
-		return nil, fmt.Errorf("vsock connect failed: %w", err)
+	conn := pvm.Conn
+	pvm.Conn = nil
+	if conn == nil {
+		if conn, err = vsockClient.Connect(); err != nil {
+			m.unbindVM(pvm.VM.ID)
+			pool.Release(pvm)
+			m.store.Delete(sess.ID)
+			return nil, fmt.Errorf("vsock connect failed: %w", err)
+		}
 	}
 	sess.VsockConn = conn
 	reseedGuest(vsockClient, conn, sess.ID, pvm.VM.ID)
@@ -1159,9 +1164,9 @@ func (m *Manager) Resume(ctx context.Context, sessionID string) error {
 			cg = nil
 		}
 	}
-	// Let the guest agent re-initialize its vsock listener after the restore (accept()
-	// breaks on restore → the agent rebuilds its listener) before we open the connection.
-	time.Sleep(500 * time.Millisecond)
+	// No fixed wait for the guest agent to rebuild its vsock listener after the restore
+	// (accept() breaks on restore): Connect's attempts are short and back off, so one
+	// that lands before the listener is back is abandoned and retried within ms.
 	msPreConnect := time.Since(t0).Milliseconds()
 
 	// Open a fresh persistent connection — this is the ONE vsock connection the restored VM
