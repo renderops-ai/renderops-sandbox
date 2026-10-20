@@ -1193,6 +1193,12 @@ func (f *FireCrackerManager) CreateTemplateWithProvision(ctx context.Context, cf
 		conn.Close()
 	}
 
+	// Let the guest agent settle back into accept() before freezing, as pause does. Every
+	// sandbox restored from this template starts in the state captured here; frozen just
+	// after the last warm-up connection closed, the agent left the first request after
+	// each restore waiting ~1.6-2 s (guest idle) before handling it.
+	time.Sleep(400 * time.Millisecond)
+
 	// Take snapshot. A jailed build writes it inside its jail, then publishes it.
 	snapPath := filepath.Join(snapDir, "template.snap")
 	memPath := filepath.Join(snapDir, "template.mem")
