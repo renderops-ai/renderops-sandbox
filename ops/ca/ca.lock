@@ -7,3 +7,7 @@ STEP_CA_SHA256_AMD64=1726ee7b6a24c67abb8c9e96ad671623b29b3d34f6a712f7087495f3133
 STEP_CLI_VERSION=v0.31.0
 STEP_CLI_SHA256_ARM64=3252032aded050abe93a642681995d3e36c66eaf1979da1980bf71b5e8973516
 STEP_CLI_SHA256_AMD64=2bc654b26ca467848edb764620d6f17febea9d7d3629368b76dd20ce40c6ef32
+# Where servers find the CA, and the root they accept: the root is fetched from the
+# CA and trusted only if its sha256 fingerprint matches this pin.
+CA_URL=https://10.0.0.8:9000
+CA_ROOT_FINGERPRINT=b1b7b925d9ee05f68725087e2e6972c6f917b6a555ab3a3838c7eabcd8a1dde4

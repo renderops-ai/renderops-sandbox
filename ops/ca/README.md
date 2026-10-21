@@ -55,6 +55,30 @@ vTPM. Sandboxes cannot reach it (worker firewall drops sandbox traffic to
 Checks: `curl --cacert root_ca.crt https://10.0.0.8:9000/health` from a server
 returns `{"status":"ok"}`; the same from inside a sandbox must fail.
 
+## Enrolling a server
+
+Requires a system-assigned managed identity on the VM (no role assignments).
+Copy `ca.lock`, `install.sh`, `enroll.sh` and `step-rekey.service` to the server
+and run `enroll.sh` as root. It:
+
+1. installs the pinned `step` CLI;
+2. fetches the root from the CA and keeps it only if it matches
+   `CA_ROOT_FINGERPRINT` in `ca.lock`;
+3. gets the VM's first certificate from the `azure-vms` provisioner, named after
+   the VM (the CA allows no other name), into `/etc/renderops/tls/server.crt` +
+   `server.key` (`0600`);
+4. starts `step-rekey.service`, which replaces the certificate **and key** every
+   16 h (`step ca rekey --daemon`).
+
+A VM's identity yields one certificate (trust on first use); afterwards only
+renewal works. If a server's certificate expires (e.g. it was off for more than
+a day) or a VM is rebuilt with the same name, renewal and re-enrollment both
+fail until its trust-on-first-use record is reset on the CA (or it is issued a
+certificate with the break-glass provisioner).
+
+Enrolled 2026-10-22: `vmrenderopsnp01`, `vm-renderops-sandbox-testing-machine-nonprod-01`,
+`vm-renderops-api-scheduler-nonprod-01`, `vm-renderops-sandbox-orchestration-machine-nonprod-01`.
+
 ## Operations
 
 - **Trusting the CA** (clients): pin the root fingerprint, never fetch the root

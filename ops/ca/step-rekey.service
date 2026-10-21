@@ -1,0 +1,45 @@
+[Unit]
+Description=Renew this server's internal TLS certificate with a new key (step ca rekey)
+After=network-online.target
+Wants=network-online.target
+ConditionFileNotEmpty=/etc/renderops/tls/server.crt
+
+[Service]
+Type=simple
+# Renews once two thirds of the certificate's lifetime has passed (16 h of 24 h),
+# generating a new private key each time.
+ExecStart=/usr/local/bin/step ca rekey --daemon --force \
+	--ca-url https://10.0.0.8:9000 --root /etc/renderops/tls/root_ca.crt \
+	/etc/renderops/tls/server.crt /etc/renderops/tls/server.key
+Restart=always
+RestartSec=30
+Environment=STEPPATH=/var/lib/step-rekey
+StateDirectory=step-rekey
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/etc/renderops/tls
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
