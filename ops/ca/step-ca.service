@@ -1,0 +1,49 @@
+[Unit]
+Description=RenderOps internal certificate authority (step-ca)
+Documentation=https://smallstep.com/docs/step-ca
+After=network-online.target
+Wants=network-online.target
+ConditionFileNotEmpty=/etc/step-ca/config/ca.json
+
+[Service]
+Type=simple
+User=step
+Group=step
+Environment=STEPPATH=/var/lib/step-ca
+# The issuing key's password is sealed to this VM's TPM (and host key); systemd
+# unseals it into the service's private credentials directory (%d) at start.
+LoadCredentialEncrypted=intermediate-password:/etc/step-ca/secrets/intermediate-password.cred
+ExecStart=/usr/local/bin/step-ca /etc/step-ca/config/ca.json --password-file=%d/intermediate-password
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/step-ca
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
