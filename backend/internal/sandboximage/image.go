@@ -30,11 +30,14 @@ func PoolKey(image, sizeKey string) string {
 	return image + ":" + sizeKey
 }
 
-// sizesByImage lists the size names each known image may run at. The standard
-// Alpine image keeps the original menu; the agents image (Claude Code, Codex)
-// needs at least 4 GB, so it runs at the agent sizes (vmsize.AgentSizes).
+// sizesByImage lists the size names each known image may run at. The base
+// images (Alpine, Debian, Ubuntu) keep the original menu; the agents image
+// (Claude Code, Codex) needs at least 4 GB, so it runs at the agent sizes
+// (vmsize.AgentSizes).
 var sizesByImage = map[string][]string{
 	Default:  {"nano", "small", "medium"},
+	"debian": {"nano", "small", "medium"},
+	"ubuntu": {"nano", "small", "medium"},
 	"agents": {"2cpu-4gb", "2cpu-8gb", "4cpu-16gb", "8cpu-32gb"},
 }
 
@@ -82,6 +85,18 @@ var catalog = []OS{{
 	Templates: []Template{
 		{ID: "base", Name: "Base", Description: "Python 3.12, Node 22, git", Image: Default},
 		{ID: "agents", Name: "Agents", Description: "Base plus Claude Code and Codex", Image: "agents"},
+	},
+}, {
+	ID:   "debian",
+	Name: "Debian 13",
+	Templates: []Template{
+		{ID: "base", Name: "Base", Description: "Python 3.13, Node 22, git", Image: "debian"},
+	},
+}, {
+	ID:   "ubuntu",
+	Name: "Ubuntu 24.04",
+	Templates: []Template{
+		{ID: "base", Name: "Base", Description: "Python 3.12, Node 22, git", Image: "ubuntu"},
 	},
 }}
 

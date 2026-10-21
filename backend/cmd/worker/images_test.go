@@ -70,4 +70,9 @@ func TestImageSizesServedByThisWorker(t *testing.T) {
 	if got := names(imageSizes(sandboximage.Default, map[string]bool{})); strings.Join(got, ",") != "nano,small,medium" {
 		t.Errorf("the default image keeps the standard menu: %v", got)
 	}
+	for _, image := range []string{"debian", "ubuntu"} {
+		if got := names(imageSizes(image, agentSizesFromEnv())); strings.Join(got, ",") != "nano,small,medium" {
+			t.Errorf("WORKER_AGENT_SIZES must not filter %s's standard sizes: %v", image, got)
+		}
+	}
 }

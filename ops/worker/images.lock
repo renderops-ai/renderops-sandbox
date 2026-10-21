@@ -1,5 +1,7 @@
 # Images workers serve next to alpine: <image> <version> <sha256 of rootfs.ext4>
 # Built and uploaded to Azure Blob (rootfs-release/<image>/<version>/) by the
-# "Agents image" workflow, which prints the line to add here. The deploy passes
+# "Sandbox image" workflow, which prints the line to add here. The deploy passes
 # these to workers as WORKER_IMAGES. No lines = workers serve alpine only.
 agents agents-202610191009-c9b2590 c24858b39056f19be3798fd16e3476d34971bd34ec3d48c6159dc25048cb4f24
+debian debian-202610212050-35e7470 1657a195bb8a96c9617b1a201d779b3afef2bd52d139e510fa9332e2a5c0194a
+ubuntu ubuntu-202610212049-35e7470 8cc4aaa7c104b43f426162ae421fbe0f8caf48c9991bff3052f8116ef72bb5ec

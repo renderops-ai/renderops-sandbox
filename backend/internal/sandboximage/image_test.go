@@ -52,6 +52,8 @@ func TestSizeAllowed(t *testing.T) {
 		{"agents", "8cpu-32gb", true},
 		{"agents", "nano", false},
 		{Default, "2cpu-8gb", false},
+		{"debian", "small", true},
+		{"ubuntu", "2cpu-8gb", false},
 		{"custom-image", "large", true}, // unknown images are left to worker routing
 	}
 	for _, c := range cases {
@@ -74,8 +76,11 @@ func TestResolve(t *testing.T) {
 		{"alpine", "", "", Default, false},        // template defaults to base
 		{"alpine", "agents", "agents", "agents", false},
 		{"alpine", "agents", "alpine", "", true}, // image conflicts with template
-		{"debian", "base", "", "", true},         // unknown os
-		{"alpine", "aws-cli", "", "", true},      // unknown template
+		{"debian", "", "", "debian", false},      // template defaults to base
+		{"ubuntu", "base", "", "ubuntu", false},
+		{"ubuntu", "agents", "", "", true},  // no agents template on ubuntu
+		{"fedora", "base", "", "", true},    // unknown os
+		{"alpine", "aws-cli", "", "", true}, // unknown template
 	}
 	for _, c := range cases {
 		got, err := Resolve(c.os, c.template, c.image)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"backend/internal/executor/firecracker"
@@ -81,8 +82,9 @@ func agentSizesFromEnv() map[string]bool {
 }
 
 // imageSizes returns the sizes an image is served at on this worker: the
-// standard menu for the default image, else the image's sizes (sandboximage)
-// that this worker serves (served; nil serves them all).
+// standard menu for the default image, else the image's sizes (sandboximage).
+// served (WORKER_AGENT_SIZES; nil serves them all) limits only the agent
+// sizes, whose templates are large; standard sizes are always served.
 func imageSizes(image string, served map[string]bool) []vmsize.Size {
 	if image == sandboximage.Default {
 		return vmsize.Sizes
@@ -90,12 +92,16 @@ func imageSizes(image string, served map[string]bool) []vmsize.Size {
 	var sizes []vmsize.Size
 	for _, name := range sandboximage.Sizes(image) {
 		sz, err := vmsize.ByName(name)
-		if err != nil || (served != nil && !served[sz.Name]) {
+		if err != nil || (served != nil && isAgentSize(sz) && !served[sz.Name]) {
 			continue
 		}
 		sizes = append(sizes, sz)
 	}
 	return sizes
+}
+
+func isAgentSize(sz vmsize.Size) bool {
+	return slices.ContainsFunc(vmsize.AgentSizes, func(a vmsize.Size) bool { return a.Name == sz.Name })
 }
 
 // addExtraImages fetches each pinned image's rootfs, builds its templates and adds
