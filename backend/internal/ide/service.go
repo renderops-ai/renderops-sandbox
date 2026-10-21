@@ -137,11 +137,21 @@ func (s *Service) startCommand() string {
 			" --telemetry-level off" +
 			" >\"$log_file\" 2>&1 </dev/null & pid=$!",
 		"printf '%s\\n' \"$pid\" >\"$pid_file\"",
-		"i=0; while [ \"$i\" -lt 30 ]; do wget -q -O /dev/null http://127.0.0.1:" + port + "/ && exit 0; kill -0 \"$pid\" 2>/dev/null || break; i=$((i + 1)); sleep 1; done",
+		readyProbe(port),
+		"i=0; while [ \"$i\" -lt 30 ]; do ready && exit 0; kill -0 \"$pid\" 2>/dev/null || break; i=$((i + 1)); sleep 1; done",
 		"tail -n 20 \"$log_file\" >&2 || true",
 		"exit 1",
 	}, "; ")
 	return "( " + command + " )"
+}
+
+// readyProbe defines a shell function, ready, that succeeds once the server
+// answers on port. It uses curl when present and wget otherwise: Alpine has
+// busybox wget, while the Debian and Ubuntu images have curl but no wget.
+func readyProbe(port string) string {
+	url := "http://127.0.0.1:" + port + "/"
+	return "ready() { if command -v curl >/dev/null 2>&1; then curl -fs -o /dev/null --max-time 2 " + url +
+		"; else wget -q -T 2 -O /dev/null " + url + "; fi; }"
 }
 
 // machineSettingsCommands set data_dir to OpenVSCode's server data directory

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +75,7 @@ func TestServiceStartsOpenVSCodeWithoutApplicationAuthentication(t *testing.T) {
 		"--disable-workspace-trust",
 		"--telemetry-level off",
 		strings.Join(machineSettingsCommands(), "; "),
+		readyProbe("3001"),
 	} {
 		if !strings.Contains(command, expected) {
 			t.Fatalf("start command missing %q: %s", expected, command)
@@ -81,6 +84,34 @@ func TestServiceStartsOpenVSCodeWithoutApplicationAuthentication(t *testing.T) {
 	// The settings must be in place before the server starts.
 	if strings.Index(command, "settings_file") > strings.Index(command, "nohup") {
 		t.Fatalf("settings are written after the server starts: %s", command)
+	}
+}
+
+// The Debian and Ubuntu images have curl but no wget: the readiness check
+// must still see a running server, and must not report a stopped one.
+func TestReadyProbeWorksWithCurlOnly(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skip("curl not installed")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
+	bin := t.TempDir() // the only directory on PATH: curl, no wget
+	if err := os.Symlink(curl, filepath.Join(bin, "curl")); err != nil {
+		t.Fatal(err)
+	}
+	ready := func() error {
+		cmd := exec.Command("/bin/sh", "-c", readyProbe(port)+"; ready")
+		cmd.Env = []string{"PATH=" + bin}
+		return cmd.Run()
+	}
+	if err := ready(); err != nil {
+		t.Fatalf("probe did not see the running server: %v", err)
+	}
+	srv.Close()
+	if err := ready(); err == nil {
+		t.Fatal("probe reported a stopped server as ready")
 	}
 }
 
