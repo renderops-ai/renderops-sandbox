@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -123,8 +124,12 @@ func Provision(p ProvisionParams) (uid, gid int, err error) {
 }
 
 // alreadyProvisioned reports whether the fcvm user, the nftables `inet fc`
-// table, and exactly slotCount fc-ns-* namespaces already exist — the signal
-// that a prior run provisioned this host, so we skip the destructive re-run.
+// table, exactly slotCount fc-ns-* namespaces and every slot's host veth
+// already exist — the signal that a prior run provisioned this host, so we skip
+// the destructive re-run. Counting namespace files alone is not enough: a file
+// outlives its namespace (one mounted only in a previous worker's private mount
+// namespace dies with that worker), but veth-fc-N lives only as long as slot
+// N's namespace does.
 func alreadyProvisioned(slotCount int) (uid, gid int, ok bool) {
 	u, g, err := fcvmIDs()
 	if err != nil {
@@ -146,7 +151,32 @@ func alreadyProvisioned(slotCount int) (uid, gid int, ok bool) {
 	if n != slotCount {
 		return 0, 0, false
 	}
+	links, err := exec.Command("ip", "-o", "link", "show").Output()
+	if err != nil || !slotVethsPresent(string(links), slotCount) {
+		return 0, 0, false
+	}
 	return u, g, true
+}
+
+// slotVethPattern matches a slot's host veth in `ip -o link show` output,
+// e.g. "7: veth-fc-3@if2: <BROADCAST,...".
+var slotVethPattern = regexp.MustCompile(`(?m)^\d+: veth-fc-(\d+)[@:]`)
+
+// slotVethsPresent reports whether links (`ip -o link show` output) lists the
+// host veth of every slot 0..slotCount-1.
+func slotVethsPresent(links string, slotCount int) bool {
+	present := make(map[int]bool, slotCount)
+	for _, m := range slotVethPattern.FindAllStringSubmatch(links, -1) {
+		if i, err := strconv.Atoi(m[1]); err == nil {
+			present[i] = true
+		}
+	}
+	for i := 0; i < slotCount; i++ {
+		if !present[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func fcvmIDs() (uid, gid int, err error) {

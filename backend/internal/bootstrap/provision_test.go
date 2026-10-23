@@ -89,3 +89,21 @@ func TestApplySandboxFirewallRunsTheScript(t *testing.T) {
 		t.Fatalf("a failed apply must be an error that says what failed, got %v", err)
 	}
 }
+
+func TestSlotVethsPresentNeedsEverySlot(t *testing.T) {
+	links := "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN\n" +
+		"2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP\n" +
+		"201: veth-fc-0@if200: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP\n" +
+		"191: veth-fc-1@if190: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP\n" +
+		"193: veth-fc-12@if192: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP\n"
+	if !slotVethsPresent(links, 2) {
+		t.Fatal("slots 0 and 1 both have a veth: want present")
+	}
+	// Namespace files can outlive their namespaces; a missing veth must force a rebuild.
+	if slotVethsPresent(links, 3) {
+		t.Fatal("slot 2 has no veth (veth-fc-12 is not veth-fc-2): want missing")
+	}
+	if slotVethsPresent("", 1) {
+		t.Fatal("no links: want missing")
+	}
+}
