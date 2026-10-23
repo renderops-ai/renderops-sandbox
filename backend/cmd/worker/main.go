@@ -359,6 +359,7 @@ func main() {
 		cfg.ActiveDiskDir,
 		envInt("WORKER_DISK_CAP_GB", 0),
 		envInt("WORKER_DISK_RESERVE_GB", 0),
+		envFloat("WORKER_DISK_OVERCOMMIT_RATIO", 1),
 	)
 	admission.SetDiskCapacityProvider(diskCapacity.CapacityGB)
 	initialCapacity := admission.Capacity()
