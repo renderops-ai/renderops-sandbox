@@ -108,6 +108,28 @@ func (c *Cgroup) setMemory(cfg Config) error {
 	return nil
 }
 
+// MemoryMax returns the cgroup's memory.max in bytes, or 0 when it has no limit.
+func (c *Cgroup) MemoryMax() (int64, error) {
+	raw, err := os.ReadFile(filepath.Join(c.path, "memory.max"))
+	if err != nil {
+		return 0, fmt.Errorf("cgroup: read memory.max: %w", err)
+	}
+	val := strings.TrimSpace(string(raw))
+	if val == "max" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("cgroup: parse memory.max %q: %w", val, err)
+	}
+	return n, nil
+}
+
+// SetMemoryMax sets memory.max to bytes; 0 removes the limit.
+func (c *Cgroup) SetMemoryMax(bytes int64) error {
+	return c.setMemory(Config{MemMaxBytes: bytes})
+}
+
 // OpenDir opens the cgroup's directory, for starting a process directly inside
 // it (clone3 CLONE_INTO_CGROUP): a process born in its cgroup is never moved,
 // and moving a running, multi-threaded process between cgroups is slow.

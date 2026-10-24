@@ -45,3 +45,29 @@ func TestCgroupOOMKillsReadsItsMemoryEvents(t *testing.T) {
 		t.Fatalf("OOMKills() = %d, %v", got, err)
 	}
 }
+
+func TestMemoryMaxReadsAndSetsTheLimit(t *testing.T) {
+	dir := t.TempDir()
+	c := &Cgroup{path: dir}
+	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte("9395240960\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.MemoryMax(); err != nil || got != 9395240960 {
+		t.Fatalf("MemoryMax = %d, %v; want 9395240960", got, err)
+	}
+	if err := c.SetMemoryMax(9395240960 + 8<<30); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := c.MemoryMax(); got != 9395240960+8<<30 {
+		t.Fatalf("after raising: %d", got)
+	}
+	if err := c.SetMemoryMax(0); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, "memory.max")); string(raw) != "max" {
+		t.Fatalf("SetMemoryMax(0) wrote %q, want max", raw)
+	}
+	if got, err := c.MemoryMax(); err != nil || got != 0 {
+		t.Fatalf("no limit: MemoryMax = %d, %v; want 0", got, err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net"
@@ -994,6 +995,7 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 
 	// Snapshot: pauses the vCPUs and writes VM state + the full RAM file to disk (NOT
 	// /dev/shm), writing only the memory that changed since the VM's base memory file.
+	defer m.widenMemoryForSnapshot(sess)()
 	previousMem := sess.VM.MemBasePath
 	snapshotStart := time.Now()
 	if err := m.vmManager.SnapshotMemory(ctx, vmID, snapPath, memPath); err != nil {
@@ -1317,6 +1319,41 @@ func (m *Manager) ensureActive(ctx context.Context, sessionID string) error {
 }
 
 // cleanupPausedFiles deletes a paused session's on-disk artifacts (snapshot + writable disk).
+// widenMemoryForSnapshot raises the VM's memory limit by its guest RAM for a
+// pause snapshot and returns a func that puts the limit back. Firecracker writes
+// the snapshot through the page cache, which is charged to the VM's own cgroup: a
+// guest using all its RAM left the write only the cgroup's small overhead, and on
+// 2026-10-22 an 8 GB agent was OOM-killed mid-pause (usage 9,175,036 kB of
+// 9,175,040 kB). The VM is frozen while it snapshots, so only the write can use
+// the extra. After a pause the cgroup is gone and putting the limit back is a
+// no-op; it matters when the pause fails and the VM keeps running.
+func (m *Manager) widenMemoryForSnapshot(sess *Session) func() {
+	cg := sess.Cgroup
+	if cg == nil || sess.VM == nil {
+		return func() {}
+	}
+	limit, err := cg.MemoryMax()
+	if err != nil || limit == 0 {
+		if err != nil {
+			slog.Warn("pause: cannot read the VM's memory limit", "session_id", sess.ID, "err", err)
+		}
+		return func() {}
+	}
+	extra := int64(sess.VM.Config.MemSizeMiB) << 20
+	if extra <= 0 {
+		extra = limit
+	}
+	if err := cg.SetMemoryMax(limit + extra); err != nil {
+		slog.Warn("pause: cannot raise the VM's memory limit for the snapshot", "session_id", sess.ID, "err", err)
+		return func() {}
+	}
+	return func() {
+		if err := cg.SetMemoryMax(limit); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("pause: cannot restore the VM's memory limit", "session_id", sess.ID, "err", err)
+		}
+	}
+}
+
 // purgeCheckpoints deletes a destroyed sandbox's durable checkpoints in the
 // background, retrying transient object-storage errors, so Destroy never waits
 // on Blob. A failure that outlasts the retries is logged for cleanup.
