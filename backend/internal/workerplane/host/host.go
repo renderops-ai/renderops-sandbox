@@ -147,6 +147,7 @@ func enableJail(m *firecracker.FireCrackerManager, assetsPath, diskRoot string) 
 	if err := m.EnableJail(cfg, mode == "on"); err != nil {
 		return fmt.Errorf("WORKER_JAILER=%s: %w", mode, err)
 	}
+	m.PrepareJailerMountNS()
 	m.PrepareJailSlots()
 	return nil
 }

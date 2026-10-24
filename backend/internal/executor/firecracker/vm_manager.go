@@ -215,6 +215,10 @@ type FireCrackerManager struct {
 	jailAssets  *sharedAssets
 	jailNew     bool          // jail every VM started from now on
 	coldJailIdx atomic.Uint32 // uids for cold-booted jailed VMs
+	// Mount namespace jailed restores start in, see jail_mountns.go: "" is the
+	// worker's own; jailerNS keeps it open.
+	jailerNS     *os.File
+	jailerNSPath string
 
 	exitMu sync.RWMutex
 	onExit func(vmID string, info ExitInfo) // see SetExitHandler

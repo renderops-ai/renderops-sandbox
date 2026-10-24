@@ -391,7 +391,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	}
 
 	var stdout, stderr bytes.Buffer
-	argv := j.argv(nsName, "--api-sock", jailAPISocket)
+	argv := j.argvIn(f.jailerNSPath, nsName, "--api-sock", jailAPISocket)
 	cmd = exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// The jailer starts inside the VM's cgroup and becomes Firecracker there.

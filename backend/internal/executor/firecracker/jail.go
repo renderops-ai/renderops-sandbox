@@ -5,10 +5,12 @@ package firecracker
 // so one VMM can neither see nor open another VM's disk, memory or sockets. Without
 // a JailConfig (the default) VMs start exactly as before.
 //
-// Files get into a jail as hard links, never as mounts: the jailer's mount namespace
-// is a slave of the host's, so unmounting a host-side bind mount would take it away
-// from the jail too. Hard links need the jail, the per-VM files and the shared
-// read-only copies on one filesystem.
+// Files get into a jail as hard links, never as mounts: jailed restores start in a
+// copy of the worker's mount namespace taken at startup (jail_mountns.go), which
+// sees no later mount, and otherwise the jailer's mount namespace is a slave of the
+// host's, so unmounting a host-side bind mount would take it away from the jail
+// too. Hard links need the jail, the per-VM files and the shared read-only copies
+// on one filesystem.
 
 import (
 	"bytes"
@@ -106,6 +108,22 @@ func (j *vmJail) argv(netns string, firecrackerArgs ...string) []string {
 	}
 	argv = append(argv, "--")
 	return append(argv, firecrackerArgs...)
+}
+
+// argvIn is argv started by nsenter in mountNS, a mount namespace file (see
+// jail_mountns.go); "" means the caller's namespace, and then it is just argv. The
+// jailer would open its --netns path inside mountNS, which has no /var/run/netns,
+// so nsenter joins netns instead: it opens both before entering either.
+func (j *vmJail) argvIn(mountNS, netns string, firecrackerArgs ...string) []string {
+	if mountNS == "" {
+		return j.argv(netns, firecrackerArgs...)
+	}
+	argv := []string{"nsenter", "--mount=" + mountNS}
+	if netns != "" {
+		argv = append(argv, "--net="+filepath.Join("/var/run/netns", netns))
+	}
+	argv = append(argv, "--")
+	return append(argv, j.argv("", firecrackerArgs...)...)
 }
 
 // prepare creates the chroot, owned by the VM's uid and closed to everyone else.
