@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"backend/internal/cgroup"
+	"backend/internal/checkpoint"
 	"backend/internal/executor/firecracker"
 	"backend/internal/plane"
 	"backend/internal/writabledisk"
@@ -287,5 +289,32 @@ func TestInventoryIncompleteAfterFailedRecovery(t *testing.T) {
 	m := &Manager{store: NewStore(10), recoveryErr: errors.New("unmarshal manifest")}
 	if _, _, complete := m.Inventory(); complete {
 		t.Fatal("inventory complete although paused sessions were not recovered")
+	}
+}
+
+// countingCheckpoints is a checkpoint writer that counts deletes.
+type countingCheckpoints struct{ deletes atomic.Int32 }
+
+func (c *countingCheckpoints) Save(context.Context, checkpoint.Input) (string, error) { return "", nil }
+
+func (c *countingCheckpoints) DeleteSandbox(context.Context, string) (int, error) {
+	c.deletes.Add(1)
+	return 1, nil
+}
+
+func TestLostSandboxKeepsItsCheckpoint(t *testing.T) {
+	m, sess, _ := newLostTestManager(t, writeMemoryEvents(t, "1"))
+	ckpt := &countingCheckpoints{}
+	m.SetCheckpointWriter(ckpt)
+	sess.CheckpointRef = "sandbox-checkpoints/" + sess.ID + "/generations/g1/manifest.json"
+
+	m.handleVMExit(lostVMID, firecracker.ExitInfo{Status: "signal: killed", ExitCode: -1, Signaled: true})
+
+	time.Sleep(100 * time.Millisecond) // a purge would start at once, in a goroutine
+	if n := ckpt.deletes.Load(); n != 0 {
+		t.Fatalf("checkpoint deleted %d times; a lost sandbox's last checkpoint must be kept", n)
+	}
+	if sess.State != StateLost {
+		t.Fatalf("state = %s, want lost", sess.State)
 	}
 }

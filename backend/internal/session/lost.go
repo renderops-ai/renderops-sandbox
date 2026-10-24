@@ -325,10 +325,16 @@ func (m *Manager) loseLocked(sess *Session, reason string) {
 		m.unbindVM(vmID)
 	}
 	sess.VM, sess.PooledVM, sess.Pool, sess.Cgroup = nil, nil, nil, nil
-	// Nothing can resume a lost sandbox, and its row leaves this worker, so a
-	// later destroy would not reach here: drop its pause files and checkpoints now.
+	// Nothing on this worker resumes a lost sandbox, and its row leaves this worker,
+	// so drop its local pause files now. Keep its durable checkpoint: it is the
+	// user's last good state (on 2026-10-22 an OOM-killed sandbox's only copy was
+	// deleted a second after the loss). A later destroy does not reach this worker,
+	// so it is recovered or removed by hand, or by an object-storage lifecycle rule.
 	m.removePauseDirs(sess.ID)
-	m.purgeCheckpoints(sess.ID)
+	if sess.CheckpointRef != "" {
+		slog.Warn("lost sandbox's checkpoint kept for recovery",
+			"session_id", sess.ID, "user_id", sess.UserID, "checkpoint", sess.CheckpointRef)
+	}
 }
 
 // LoseUnpaused marks every session still active as lost and reports it. The
