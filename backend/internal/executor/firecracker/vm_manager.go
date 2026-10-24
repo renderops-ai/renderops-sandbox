@@ -196,6 +196,7 @@ type FireCrackerManager struct {
 	nextNetIdx atomic.Uint32 // for TAP subnet allocation used by cold-boot VMs
 	restoreMu  sync.Mutex    // serializes snapshot restores — prevents vsock path conflicts
 	slotPool   *SlotPool     // pre-created network slots from server.sh
+	egress     slotEgress    // which slots are in blocked_veths, see SetSlotEgress
 	// Provisioning admission gate. There is one host-level budget because all pools share
 	// one physical CPU; provisioning (Firecracker spawn + memory page-in + vCPU resume)
 	// is CPU-heavy, and too many in parallel saturate the host and push the API-socket
@@ -304,23 +305,30 @@ func (f *FireCrackerManager) getSocketPath(vmID string) string {
 // nftables `blocked_veths` set (defined in renderops-start.sh). Present = egress blocked
 // (the forward chain drops it in both directions); absent = allowed. vsock host↔guest
 // control is unaffected (it's not IP). Atomic, O(1). Idempotent: deleting an absent element
-// or adding a present one is fine. No-op for cold-boot VMs (slot < 0, no slot).
+// or adding a present one is fine. No-op for cold-boot VMs (slot < 0, no slot), and no nft
+// at all when the slot is already in that state (see slotEgress).
 func (f *FireCrackerManager) SetSlotEgress(slot int, allow bool) error {
 	if slot < 0 {
+		return nil
+	}
+	f.egress.load()
+	if blocked, known := f.egress.state(slot); known && blocked == !allow {
 		return nil
 	}
 	elem := fmt.Sprintf("{ \"veth-fc-%d\" }", slot)
 	if allow {
 		// remove from blocked_veths; tolerate "No such" when it wasn't blocked
-		if out, err := exec.Command("nft", "delete", "element", "inet", "fc", "blocked_veths", elem).CombinedOutput(); err != nil &&
+		if out, err := nftCommand("delete", "element", "inet", "fc", "blocked_veths", elem); err != nil &&
 			!strings.Contains(string(out), "No such") {
 			return fmt.Errorf("unblock egress veth-fc-%d: %w: %s", slot, err, out)
 		}
+		f.egress.record(slot, false)
 		return nil
 	}
-	if out, err := exec.Command("nft", "add", "element", "inet", "fc", "blocked_veths", elem).CombinedOutput(); err != nil {
+	if out, err := nftCommand("add", "element", "inet", "fc", "blocked_veths", elem); err != nil {
 		return fmt.Errorf("block egress veth-fc-%d: %w: %s", slot, err, out)
 	}
+	f.egress.record(slot, true)
 	return nil
 }
 
