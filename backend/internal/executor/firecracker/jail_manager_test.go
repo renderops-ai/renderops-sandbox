@@ -253,8 +253,8 @@ func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func TestIPInSwitchesOnlyTheNetworkNamespace(t *testing.T) {
 	got := strings.Join(ipIn("fc-ns-7", "link", "set", "fc-tap-7", "name", "tap0").Args, " ")
-	if want := "ip -n fc-ns-7 link set fc-tap-7 name tap0"; got != want {
-		t.Fatalf("ipIn = %q, want %q (no `ip netns exec`: it copies every host mount)", got, want)
+	if want := "nsenter --net=/var/run/netns/fc-ns-7 -- ip link set fc-tap-7 name tap0"; got != want {
+		t.Fatalf("ipIn = %q, want %q (not `ip netns exec` or `ip -n`: both copy every mount)", got, want)
 	}
 }
 

@@ -281,14 +281,14 @@ func (f *FireCrackerManager) allocateNetwork() (tapName, hostIP, guestIP, mac st
 	return
 }
 
-// ipIn builds `ip -n <netns> <args>`: an ip command run in a slot's network
-// namespace. `ip netns exec` does that too, but it also makes a mount namespace and
-// remounts /sys, which copies every mount on the host under the kernel's namespace
-// lock, and each network slot adds two mounts. In a burst of 500 restores those
-// copies, 3 per restore, queued every restore behind each other (28.8 s of lock
-// waiting). ip -n only switches the network namespace.
+// ipIn builds an ip command that runs in a slot's network namespace, entered with
+// `nsenter --net`, which only calls setns. `ip netns exec` and `ip -n` both also
+// unshare a mount namespace and remount /sys (checked with strace), which copies
+// every mount the worker sees under the kernel's namespace lock, and each network
+// slot adds two mounts. In a burst of 500 restores those copies, 3 per restore,
+// queued every restore behind each other (28.8 s of lock waiting).
 func ipIn(netns string, args ...string) *exec.Cmd {
-	return exec.Command("ip", append([]string{"-n", netns}, args...)...)
+	return exec.Command("nsenter", append([]string{"--net=/var/run/netns/" + netns, "--", "ip"}, args...)...)
 }
 
 // createTAP creates a host-side TAP device and assigns it the given /30 host IP.
