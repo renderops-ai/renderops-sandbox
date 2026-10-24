@@ -81,6 +81,18 @@ echo "[provision] outbound interface: ${MAIN_IF:-<none>}"
 for ns in $(ip netns list 2>/dev/null | awk '/^fc-ns-/{print $1}'); do ip netns del "$ns" 2>/dev/null || true; done
 for veth in $(ip -o link show 2>/dev/null | grep -oE 'veth-fc-[0-9]+' | sort -u); do ip link del "$veth" 2>/dev/null || true; done
 
+# Give /run/netns its own mount peer group before any slot netns is added. The
+# worker's systemd mount namespace makes /run shared, so the self-bind that
+# `ip netns add` makes of /run/netns joins /run's peer group, and every netns
+# mount then also lands, hidden, on /run itself: two mounts per slot. Every
+# mount namespace copy (one per jailer start) copies them all under the kernel's
+# namespace lock. In its own group each slot is one mount. Must run after the
+# teardown above, while no netns is mounted, or the hidden copies would linger.
+mkdir -p /var/run/netns
+mountpoint -q /var/run/netns || mount --bind /var/run/netns /var/run/netns
+mount --make-private /var/run/netns
+mount --make-shared /var/run/netns
+
 # Egress firewall: one nftables table, default-deny forward, O(1) sets.
 # slot_veths is populated below; blocked_veths is toggled at runtime by
 # SetSlotEgress (Go) for the per-sandbox internet on/off control. Only the
