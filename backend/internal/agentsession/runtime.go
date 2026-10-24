@@ -463,16 +463,27 @@ func (g *sandboxGuest) Poll(ctx context.Context, cursor int64, portsSig string) 
 	return out, nil
 }
 
-// Deliver starts the turn for user message seq; see deliverScript.
-func (g *sandboxGuest) Deliver(ctx context.Context, seq int64, prompt string) error {
+// Deliver starts the turn for user message seq; see deliverScript. Input over
+// one exec's worth is staged in pieces first (stageScript).
+func (g *sandboxGuest) Deliver(ctx context.Context, seq int64, in TurnInput) error {
 	if seq <= 0 {
 		return fmt.Errorf("invalid turn seq %d", seq)
 	}
-	// A leading dash would be parsed as a Claude Code option.
-	if strings.HasPrefix(prompt, "-") {
-		prompt = " " + prompt
+	input, err := turnMessage(g.paths, seq, in)
+	if err != nil {
+		return err
 	}
-	out, err := g.exec(ctx, deliverScript(g.paths, seq, prompt), deliverTimeoutS)
+	staged := len(input) > stageChunk
+	if staged {
+		for i := 0; i < len(input); i += stageChunk {
+			end := min(i+stageChunk, len(input))
+			if _, err := g.exec(ctx, stageScript(g.paths, seq, input[i:end], i == 0), deliverTimeoutS); err != nil {
+				return fmt.Errorf("stage turn %d input: %w", seq, err)
+			}
+		}
+		input = nil
+	}
+	out, err := g.exec(ctx, deliverScript(g.paths, seq, input, staged), deliverTimeoutS)
 	if err != nil {
 		return fmt.Errorf("start turn %d: %w", seq, err)
 	}

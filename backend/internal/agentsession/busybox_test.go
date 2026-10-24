@@ -25,13 +25,15 @@ func TestGuestScriptsUnderBusybox(t *testing.T) {
 	env := "export HOME='/work/home'\nexport TMPDIR='/work/tmp'\n"
 	files := map[string]string{
 		"setup.cmd":    shellCommand(setupScript(p, env, "system prompt", turnScript(p, testSessionID, 45*time.Minute))),
-		"deliver2.cmd": shellCommand(deliverScript(p, 2, "first")),
-		"deliver3.cmd": shellCommand(deliverScript(p, 3, "second")),
+		"deliver2.cmd": shellCommand(deliverScript(p, 2, input(p, 2, "first"), false)),
+		"deliver3.cmd": shellCommand(deliverScript(p, 3, input(p, 3, "second"), false)),
 		"poll.cmd":     shellCommand(pollScript(p, 0, "")),
 		"stop.cmd":     shellCommand(stopScript(p)),
 		"bin/claude": `#!/bin/sh
+sid=; prev=
+for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 mkdir -p "$HOME/.claude/projects/-work-repo"
-: > "$HOME/.claude/projects/-work-repo/$7.jsonl"
+: > "$HOME/.claude/projects/-work-repo/$sid.jsonl"
 echo "$*" >> /work/claude-args
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}'
 if [ -f /work/slow ]; then sleep 60; fi

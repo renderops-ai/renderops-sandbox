@@ -21,6 +21,9 @@ var (
 	// ErrLeaseLost means the platform no longer accepts this runner's lease
 	// (409): stop working on the session without touching its sandbox.
 	ErrLeaseLost = errors.New("agent session lease lost")
+	// ErrAttachmentGone means an attachment no longer exists or is not this
+	// session's: the turn goes ahead without it.
+	ErrAttachmentGone = errors.New("attachment is gone")
 	// ErrPending means release was refused because user messages are waiting.
 	ErrPending = errors.New("agent session has undelivered messages")
 	// ErrQueueAuth means the platform refused AGENT_WORKER_TOKEN, or has none
@@ -176,8 +179,14 @@ func (q *HTTPQueue) Append(ctx context.Context, l Lease, cursor *CursorRange, ev
 func (q *HTTPQueue) Inbox(ctx context.Context, l Lease) ([]Message, error) {
 	var out struct {
 		Messages []struct {
-			Seq  flexInt `json:"seq"`
-			Text string  `json:"text"`
+			Seq         flexInt `json:"seq"`
+			Text        string  `json:"text"`
+			Attachments []struct {
+				ID        string  `json:"id"`
+				Name      string  `json:"name"`
+				MediaType string  `json:"mediaType"`
+				Size      flexInt `json:"size"`
+			} `json:"attachments"`
 		} `json:"messages"`
 	}
 	if _, err := q.post(ctx, q.sessionPath(l, "/inbox"), map[string]any{"leaseToken": l.Token}, &out); err != nil {
@@ -185,9 +194,54 @@ func (q *HTTPQueue) Inbox(ctx context.Context, l Lease) ([]Message, error) {
 	}
 	messages := make([]Message, 0, len(out.Messages))
 	for _, m := range out.Messages {
-		messages = append(messages, Message{Seq: int64(m.Seq), Text: m.Text})
+		msg := Message{Seq: int64(m.Seq), Text: m.Text}
+		for _, a := range m.Attachments {
+			msg.Attachments = append(msg.Attachments, Attachment{ID: a.ID, Name: a.Name, MediaType: a.MediaType, Size: int64(a.Size)})
+		}
+		messages = append(messages, msg)
 	}
 	return messages, nil
+}
+
+// Attachment returns an attachment's bytes (the platform's
+// /attachments/<id>, fenced by the lease like the inbox). 410 is
+// ErrAttachmentGone.
+func (q *HTTPQueue) Attachment(ctx context.Context, l Lease, id string) ([]byte, error) {
+	path := q.sessionPath(l, "/attachments/"+url.PathEscape(id))
+	payload, err := marshalJSON(map[string]any{"leaseToken": l.Token})
+	if err != nil {
+		return nil, fmt.Errorf("encode %s request: %w", path, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.base+path, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("build %s request: %w", path, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+q.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := q.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("platform unreachable (%s): %w", path, err)
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusGone:
+		return nil, ErrAttachmentGone
+	case http.StatusConflict, http.StatusNotFound:
+		return nil, fmt.Errorf("%w: %s answered %d", ErrLeaseLost, path, resp.StatusCode)
+	case http.StatusUnauthorized:
+		return nil, ErrQueueAuth
+	default:
+		return nil, fmt.Errorf("%w: %s answered %d", ErrRejected, path, resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s response: %w", path, err)
+	}
+	if len(data) > maxImageBytes {
+		return nil, ErrAttachmentGone
+	}
+	return data, nil
 }
 
 // Ack records that messages up to seq were handed to the agent.

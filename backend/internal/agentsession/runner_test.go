@@ -29,6 +29,20 @@ type fakeQueue struct {
 	releases []bool
 	inbox    int
 	onInbox  func(q *fakeQueue, call int)
+	// attachments are the bytes Attachment serves; missing ids are gone.
+	attachments map[string][]byte
+	fetched     []string
+}
+
+func (q *fakeQueue) Attachment(_ context.Context, _ Lease, id string) ([]byte, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.fetched = append(q.fetched, id)
+	data, ok := q.attachments[id]
+	if !ok {
+		return nil, ErrAttachmentGone
+	}
+	return data, nil
 }
 
 type appendCall struct {
@@ -154,6 +168,7 @@ type fakeGuest struct {
 	ports     []Port
 	pollErr   error
 	delivered []delivery
+	images    map[int64][]Image
 	stops     int
 	polls     int
 	onDeliver func(g *fakeGuest, seq int64)
@@ -224,13 +239,19 @@ func (g *fakeGuest) Poll(_ context.Context, cursor int64, sig string) (*PollResu
 	return res, nil
 }
 
-func (g *fakeGuest) Deliver(_ context.Context, seq int64, prompt string) error {
+func (g *fakeGuest) Deliver(_ context.Context, seq int64, in TurnInput) error {
 	g.mu.Lock()
 	if seq <= g.lastTurn {
 		g.mu.Unlock()
 		return nil
 	}
-	g.delivered = append(g.delivered, delivery{seq, prompt})
+	g.delivered = append(g.delivered, delivery{seq, in.Text})
+	if len(in.Images) > 0 {
+		if g.images == nil {
+			g.images = map[int64][]Image{}
+		}
+		g.images[seq] = in.Images
+	}
 	g.lastTurn, g.turnSeq, g.alive = seq, seq, true
 	g.journal = append(g.journal, fmt.Sprintf("\n{\"type\":\"spawn\",\"event\":\"turn_start\",\"seq\":%d}\n", seq)...)
 	hook := g.onDeliver
@@ -982,11 +1003,11 @@ func TestCombineCapsThePrompt(t *testing.T) {
 	// Messages are joined oldest first until the next would not fit; the
 	// rest are delivered as the following turn.
 	big := strings.Repeat("a", maxPromptBytes-10)
-	seq, prompt := combine([]Message{{Seq: 9, Text: "third"}, {Seq: 4, Text: "second"}, {Seq: 3, Text: big}})
+	seq, prompt, _ := combine([]Message{{Seq: 9, Text: "third"}, {Seq: 4, Text: "second"}, {Seq: 3, Text: big}})
 	if seq != 4 || prompt != big+"\n\nsecond" {
 		t.Fatalf("seq %d, prompt %d bytes", seq, len(prompt))
 	}
-	seq, prompt = combine([]Message{{Seq: 3, Text: big + "aaaaaa"}, {Seq: 4, Text: "second"}})
+	seq, prompt, _ = combine([]Message{{Seq: 3, Text: big + "aaaaaa"}, {Seq: 4, Text: "second"}})
 	if seq != 3 || len(prompt) != maxPromptBytes-4 {
 		t.Fatalf("seq %d, prompt %d bytes", seq, len(prompt))
 	}
@@ -1032,4 +1053,42 @@ func (c *countingQueue) Claim(_ context.Context, workerID string, _ time.Duratio
 		return nil, errors.New("platform unreachable")
 	}
 	return nil, nil
+}
+
+// Images attached to the messages a turn combines reach the guest with it;
+// ones that are gone, of another type or too large are named in the prompt.
+func TestRunnerDeliversAttachedImages(t *testing.T) {
+	png := []byte("\x89PNG image")
+	q := &fakeQueue{session: newSession(),
+		messages: []Message{
+			{Seq: 2, Text: "What's wrong?", Attachments: []Attachment{
+				{ID: "a1", Name: "bug.png", MediaType: "image/png", Size: int64(len(png))},
+				{ID: "gone", Name: "old.png", MediaType: "image/png", Size: 10},
+			}},
+			{Seq: 3, Text: "and this", Attachments: []Attachment{
+				{ID: "a2", Name: "doc.pdf", MediaType: "application/pdf", Size: 10},
+				{ID: "a3", Name: "huge.jpg", MediaType: "image/jpeg", Size: maxImageBytes + 1},
+			}},
+		},
+		attachments: map[string][]byte{"a1": png, "a2": []byte("%PDF"), "a3": []byte("x")},
+	}
+	g := &fakeGuest{onDeliver: func(g *fakeGuest, seq int64) { g.endTurn("", 0) }}
+	if err := runOne(t, testRunner(q, &fakeRuntime{guest: g})); err != nil {
+		t.Fatal(err)
+	}
+	deliveries, _, _ := g.snapshot()
+	want := "What's wrong?\n\nand this\n\n[These attached images could not be included: old.png, doc.pdf, huge.jpg]"
+	if len(deliveries) != 1 || deliveries[0] != (delivery{3, want}) {
+		t.Fatalf("deliveries = %+v", deliveries)
+	}
+	g.mu.Lock()
+	images := g.images[3]
+	g.mu.Unlock()
+	if len(images) != 1 || images[0].Name != "bug.png" || images[0].MediaType != "image/png" || string(images[0].Data) != string(png) {
+		t.Fatalf("images = %+v", images)
+	}
+	// Only the image that could be used was downloaded (and the gone one tried).
+	if fmt.Sprint(q.fetched) != "[a1 gone]" {
+		t.Fatalf("fetched %v", q.fetched)
+	}
 }

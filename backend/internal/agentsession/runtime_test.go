@@ -108,6 +108,8 @@ func scriptKind(script string) string {
 		return "poll"
 	case strings.Contains(script, "start_failed"):
 		return "deliver"
+	case strings.Contains(script, "jsonl.part"):
+		return "stage"
 	case strings.Contains(script, "kill -s"):
 		return "stop"
 	case strings.Contains(script, "switch -q -c"):
@@ -462,6 +464,8 @@ func TestDeliverStopAndFinish(t *testing.T) {
 			return plane.ExecResult{Stdout: "workspace ok\nsize 0\n"}
 		case "deliver":
 			return plane.ExecResult{Stdout: "started\n"}
+		case "stage":
+			return plane.ExecResult{}
 		case "stop":
 			return plane.ExecResult{Stdout: "stopped\n"}
 		case "published":
@@ -481,14 +485,29 @@ func TestDeliverStopAndFinish(t *testing.T) {
 	if record := env.sandboxes.scripts[len(env.sandboxes.scripts)-1]; !strings.Contains(record, b64("5173 0.0.0.0\n8080 ::\n")) {
 		t.Fatalf("record script = %q", record)
 	}
-	if err := guest.Deliver(context.Background(), 4, "--fix it"); err != nil {
+	// The input travels as stream-json, so a leading dash is just text.
+	if err := guest.Deliver(context.Background(), 4, TurnInput{Text: "--fix it"}); err != nil {
 		t.Fatal(err)
 	}
+	paths := guest.(*sandboxGuest).paths
 	deliver := env.sandboxes.scripts[len(env.sandboxes.scripts)-1]
-	if !strings.Contains(deliver, "seq=4") || !strings.Contains(deliver, b64(" --fix it")) {
+	if !strings.Contains(deliver, "seq=4") || !strings.Contains(deliver, b64(string(input(paths, 4, "--fix it")))) {
 		t.Fatalf("deliver script = %q", deliver)
 	}
-	if err := guest.Deliver(context.Background(), 0, "x"); err == nil {
+	// A turn input over one exec's worth is staged in pieces, then started.
+	before := len(env.sandboxes.scripts)
+	big := TurnInput{Text: "look", Images: []Image{{Name: "a.png", MediaType: "image/png", Data: make([]byte, 400<<10)}}}
+	if err := guest.Deliver(context.Background(), 6, big); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := turnMessage(paths, 6, big)
+	scripts := env.sandboxes.scripts[before:]
+	pieces := (len(raw) + stageChunk - 1) / stageChunk
+	if len(scripts) != pieces+1 || !strings.Contains(scripts[0], `> "$base/prompts/$seq.jsonl.part"`) ||
+		!strings.Contains(scripts[1], `>> "$base/prompts/$seq.jsonl.part"`) || !strings.Contains(scripts[pieces], `mv -f "$base/prompts/$seq.jsonl.part"`) {
+		t.Fatalf("%d scripts for %d pieces", len(scripts), pieces)
+	}
+	if err := guest.Deliver(context.Background(), 0, TurnInput{Text: "x"}); err == nil {
 		t.Fatal("delivered seq 0")
 	}
 	if err := guest.Stop(context.Background()); err != nil {

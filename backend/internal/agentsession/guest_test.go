@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -146,7 +147,9 @@ func TestScriptsAreValidShell(t *testing.T) {
 	scripts := map[string]string{
 		"setup":     setupScript(p, envFile(map[string]string{"ANTHROPIC_AUTH_TOKEN": "x'y"}), "it's", turnScript(p, testSessionID, time.Hour)),
 		"turn":      turnScript(p, testSessionID, 45*time.Minute),
-		"deliver":   deliverScript(p, 7, "fix it; rm -rf / `whoami` $(id) 'quote'"),
+		"deliver":   deliverScript(p, 7, input(p, 7, "fix it; rm -rf / `whoami` $(id) 'quote'"), false),
+		"staged":    deliverScript(p, 7, nil, true),
+		"stage":     stageScript(p, 7, []byte(`{"x":"it's"}`), true),
 		"poll":      pollScript(p, 1234, "4294967295"),
 		"stop":      stopScript(p),
 		"workspace": workspaceScript(p, "spawn/5be67472"),
@@ -167,6 +170,8 @@ func TestScriptsAreValidShell(t *testing.T) {
 func TestTurnScriptInvocation(t *testing.T) {
 	script := turnScript(defaultPaths(testSessionID), testSessionID, 45*time.Minute)
 	for _, want := range []string{
+		`timeout "$turn_s" claude -p --input-format stream-json --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns 200 --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" <"$base/prompts/$seq.jsonl" >>"$ev" 2>>"$base/stderr.log"`,
+		// A turn delivered before streaming input still runs.
 		`timeout "$turn_s" claude -p "$(cat "$base/prompts/$seq.txt")" --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns 200 --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" </dev/null >>"$ev" 2>>"$base/stderr.log"`,
 		"turn_s=2700",
 		"base='/var/lib/spawn/agent/" + testSessionID + "'",
@@ -342,14 +347,17 @@ func TestPublishedPortsRoundTrip(t *testing.T) {
 	}
 }
 
-// fakeClaude records its arguments, writes a stream-json turn and, like the
-// real CLI, creates the session transcript the wrapper checks for --resume.
+// fakeClaude records its arguments and its stdin (the turn's stream-json
+// input), writes a stream-json turn and, like the real CLI, creates the
+// session transcript the wrapper checks for --resume.
 const fakeClaude = `
 printf '%s\n' "$*" >> "$HOME/claude-args"
 [ -t 0 ] && echo "stdin is a terminal" >&2
-read -r line && echo "stdin was not empty" >&2
+cat >> "$HOME/claude-stdin"
+sid=; prev=
+for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 mkdir -p "$HOME/.claude/projects/-workspace-repo"
-: > "$HOME/.claude/projects/-workspace-repo/$7.jsonl"
+: > "$HOME/.claude/projects/-workspace-repo/$sid.jsonl"
 printf '%s\n' '{"type":"system","subtype":"init","model":"claude-opus-5-5"}'
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
@@ -361,20 +369,20 @@ func TestDeliverRunsOneTurnPerSeqAndResumes(t *testing.T) {
 		g.script("claude", fakeClaude)
 		g.setup()
 
-		out, stderr, code := g.run(deliverScript(g.paths, 2, "Fix issue #2"))
+		out, stderr, code := g.run(deliverScript(g.paths, 2, input(g.paths, 2, "Fix issue #2"), false))
 		if code != 0 || strings.TrimSpace(out) != "started" {
 			t.Fatalf("%s: deliver = %q %q %d", sh, out, stderr, code)
 		}
 		waitFor(t, func() bool { return strings.Contains(g.events(), `"event":"turn_end","seq":2`) })
-		if g.read(filepath.Join(g.paths.Base, "prompts", "2.txt")) != "Fix issue #2" {
+		if g.read(filepath.Join(g.paths.Base, "prompts", "2.jsonl")) != string(input(g.paths, 2, "Fix issue #2")) {
 			t.Fatalf("%s: prompt file", sh)
 		}
 		// The same seq never starts a second turn.
-		if out, _, _ := g.run(deliverScript(g.paths, 2, "Fix issue #2")); strings.TrimSpace(out) != "already" {
+		if out, _, _ := g.run(deliverScript(g.paths, 2, input(g.paths, 2, "Fix issue #2"), false)); strings.TrimSpace(out) != "already" {
 			t.Fatalf("%s: redeliver = %q", sh, out)
 		}
 
-		if out, _, _ := g.run(deliverScript(g.paths, 5, "-also add a test")); strings.TrimSpace(out) != "started" {
+		if out, _, _ := g.run(deliverScript(g.paths, 5, input(g.paths, 5, "-also add a test"), false)); strings.TrimSpace(out) != "started" {
 			t.Fatalf("%s: second deliver = %q", sh, out)
 		}
 		waitFor(t, func() bool { return strings.Contains(g.events(), `"event":"turn_end","seq":5`) })
@@ -387,16 +395,20 @@ func TestDeliverRunsOneTurnPerSeqAndResumes(t *testing.T) {
 			t.Fatalf("%s: args = %q", sh, args)
 		}
 		for _, a := range args {
-			for _, want := range []string{"-p", "--output-format stream-json --verbose", "--permission-mode auto --permission-prompts none",
+			for _, want := range []string{"-p --input-format stream-json", "--output-format stream-json --verbose", "--permission-mode auto --permission-prompts none",
 				"--max-turns 200", "--append-system-prompt-file " + g.paths.Base + "/system.txt", "--settings " + g.paths.Base + "/settings.json"} {
 				if !strings.Contains(a, want) {
 					t.Fatalf("%s: args %q lack %q", sh, a, want)
 				}
 			}
 		}
-		// fakeClaude complains on stderr unless stdin is /dev/null.
+		// Each turn's input reached Claude Code on stdin, as streaming input.
 		if log := g.read(filepath.Join(g.paths.Base, "stderr.log")); log != "" {
 			t.Fatalf("%s: claude stderr: %q", sh, log)
+		}
+		if got, want := g.read(filepath.Join(g.home, "claude-stdin")),
+			string(input(g.paths, 2, "Fix issue #2"))+string(input(g.paths, 5, "-also add a test")); got != want {
+			t.Fatalf("%s: claude stdin = %q, want %q", sh, got, want)
 		}
 		if _, err := os.Stat(filepath.Join(g.paths.Base, "turn.pgid")); !os.IsNotExist(err) {
 			t.Fatalf("%s: turn.pgid left behind", sh)
@@ -422,7 +434,7 @@ func TestTurnScriptReportsTimeoutAndStop(t *testing.T) {
 		g := newGuest(t, sh)
 		g.script("claude", "exit 124")
 		g.setup()
-		if out, _, _ := g.run(deliverScript(g.paths, 3, "slow")); strings.TrimSpace(out) != "started" {
+		if out, _, _ := g.run(deliverScript(g.paths, 3, input(g.paths, 3, "slow"), false)); strings.TrimSpace(out) != "started" {
 			t.Fatalf("%s: deliver = %q", sh, out)
 		}
 		waitFor(t, func() bool { return strings.Contains(g.events(), `"seq":3,"exit":124,"reason":"timeout"`) })
@@ -451,7 +463,7 @@ func TestDeliverReportsAWrapperThatNeverStarts(t *testing.T) {
 		g := newGuest(t, sh)
 		g.setup()
 		g.script("setsid", "exit 0") // the wrapper never runs
-		out, _, code := g.run(deliverScript(g.paths, 2, "hi"))
+		out, _, code := g.run(deliverScript(g.paths, 2, input(g.paths, 2, "hi"), false))
 		if code != 0 || strings.TrimSpace(out) != "start_failed" {
 			t.Fatalf("%s: deliver = %q %d", sh, out, code)
 		}
@@ -722,5 +734,119 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out waiting for the guest")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// input is a text-only turn input, as Deliver writes it.
+func input(p guestPaths, seq int64, text string) []byte {
+	b, err := turnMessage(p, seq, TurnInput{Text: text})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func TestTurnMessageCarriesTextAndImages(t *testing.T) {
+	p := defaultPaths(testSessionID)
+	png := []byte("\x89PNG fake")
+	raw, err := turnMessage(p, 9, TurnInput{Text: "What is wrong here?", Images: []Image{
+		{Name: "bug.png", MediaType: "image/png", Data: png},
+		{Name: "mock.webp", MediaType: "image/webp", Data: []byte("RIFF")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[len(raw)-1] != '\n' || bytes.Count(raw, []byte("\n")) != 1 {
+		t.Fatalf("input is not one JSON line: %q", raw)
+	}
+	var msg struct {
+		Type    string
+		Message struct {
+			Role    string
+			Content []struct {
+				Type   string
+				Text   string
+				Source struct {
+					Type      string
+					MediaType string `json:"media_type"`
+					Data      string
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatal(err)
+	}
+	c := msg.Message.Content
+	if msg.Type != "user" || msg.Message.Role != "user" || len(c) != 3 || c[0].Type != "text" {
+		t.Fatalf("message = %+v", msg)
+	}
+	base := p.Base + "/attachments/9/"
+	for _, want := range []string{"What is wrong here?", "1. bug.png: " + base + "1.png", "2. mock.webp: " + base + "2.webp"} {
+		if !strings.Contains(c[0].Text, want) {
+			t.Fatalf("text %q lacks %q", c[0].Text, want)
+		}
+	}
+	if c[1].Type != "image" || c[1].Source.Type != "base64" || c[1].Source.MediaType != "image/png" ||
+		c[1].Source.Data != base64.StdEncoding.EncodeToString(png) || c[2].Source.MediaType != "image/webp" {
+		t.Fatalf("images = %+v", c[1:])
+	}
+	// Text only: no image note.
+	if raw := input(p, 2, "hi"); strings.Contains(string(raw), "Attached images") || strings.Contains(string(raw), `"image"`) {
+		t.Fatalf("text-only input = %s", raw)
+	}
+}
+
+// A large input is staged in pieces, moved into place under the turn lock,
+// and its images are saved as files for the agent.
+func TestDeliverStagedInputSavesImages(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	for _, sh := range shells(t) {
+		g := newGuest(t, sh)
+		g.script("claude", fakeClaude)
+		g.setup()
+		png := bytes.Repeat([]byte{0x89, 'P', 'N', 'G'}, 120<<10) // ~480 KB: three pieces
+		raw, err := turnMessage(g.paths, 3, TurnInput{Text: "see attached", Images: []Image{{Name: "big.png", MediaType: "image/png", Data: png}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pieces := 0
+		for i := 0; i < len(raw); i += stageChunk {
+			end := min(i+stageChunk, len(raw))
+			if out, stderr, code := g.run(stageScript(g.paths, 3, raw[i:end], i == 0)); code != 0 {
+				t.Fatalf("%s: stage = %q %q %d", sh, out, stderr, code)
+			}
+			pieces++
+		}
+		if pieces < 3 {
+			t.Fatalf("%s: only %d pieces", sh, pieces)
+		}
+		out, stderr, code := g.run(deliverScript(g.paths, 3, nil, true))
+		if code != 0 || strings.TrimSpace(out) != "started" {
+			t.Fatalf("%s: deliver = %q %q %d", sh, out, stderr, code)
+		}
+		waitFor(t, func() bool { return strings.Contains(g.events(), `"event":"turn_end","seq":3`) })
+		if g.read(filepath.Join(g.paths.Base, "prompts", "3.jsonl")) != string(raw) {
+			t.Fatalf("%s: staged input differs", sh)
+		}
+		if _, err := os.Stat(filepath.Join(g.paths.Base, "prompts", "3.jsonl.part")); !os.IsNotExist(err) {
+			t.Fatalf("%s: staging file left behind", sh)
+		}
+		if got := g.read(filepath.Join(g.paths.Base, "attachments", "3", "1.png")); got != string(png) {
+			t.Fatalf("%s: saved image has %d bytes, want %d", sh, len(got), len(png))
+		}
+		if g.read(filepath.Join(g.home, "claude-stdin")) != string(raw) {
+			t.Fatalf("%s: claude did not get the staged input", sh)
+		}
+		// Delivering the same seq again is refused and drops a new staging file.
+		g.run(stageScript(g.paths, 3, raw[:10], true))
+		if out, _, _ := g.run(deliverScript(g.paths, 3, nil, true)); strings.TrimSpace(out) != "already" {
+			t.Fatalf("%s: redeliver = %q", sh, out)
+		}
+		if _, err := os.Stat(filepath.Join(g.paths.Base, "prompts", "3.jsonl.part")); !os.IsNotExist(err) {
+			t.Fatalf("%s: stale staging file kept", sh)
+		}
 	}
 }

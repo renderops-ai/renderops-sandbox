@@ -66,8 +66,33 @@ type Heartbeat struct {
 
 // Message is a user message for the agent; Seq is its session event seq.
 type Message struct {
-	Seq  int64
-	Text string
+	Seq         int64
+	Text        string
+	Attachments []Attachment
+}
+
+// Attachment is an image the user attached to a message. Its bytes stay on
+// the platform until the turn is delivered (Queue.Attachment).
+type Attachment struct {
+	ID        string
+	Name      string
+	MediaType string
+	Size      int64
+}
+
+// TurnInput is what one turn gives Claude Code: the prompt text and the
+// images attached to the messages it combines, sent as one stream-json user
+// message (see Guest.Deliver).
+type TurnInput struct {
+	Text   string
+	Images []Image
+}
+
+// Image is an attachment's bytes, ready for the turn.
+type Image struct {
+	Name      string
+	MediaType string
+	Data      []byte
 }
 
 // CursorRange is the journal byte range an event batch covers.
@@ -91,6 +116,9 @@ type Queue interface {
 	Heartbeat(ctx context.Context, l Lease, lease time.Duration) (Heartbeat, error)
 	Append(ctx context.Context, l Lease, cursor *CursorRange, events []Event) error
 	Inbox(ctx context.Context, l Lease) ([]Message, error)
+	// Attachment returns an attachment's bytes; ErrAttachmentGone if it no
+	// longer exists or is not this session's.
+	Attachment(ctx context.Context, l Lease, id string) ([]byte, error)
 	Ack(ctx context.Context, l Lease, seq int64) error
 	Release(ctx context.Context, l Lease, idle bool) error
 }
@@ -114,7 +142,7 @@ type Guest interface {
 	// signature: journal data, whether a turn is running, listening ports.
 	Poll(ctx context.Context, cursor int64, portsSig string) (*PollResult, error)
 	// Deliver starts the turn for user message seq (idempotent per seq).
-	Deliver(ctx context.Context, seq int64, prompt string) error
+	Deliver(ctx context.Context, seq int64, in TurnInput) error
 	// Stop interrupts the running turn, if any.
 	Stop(ctx context.Context) error
 	// RecordPorts remembers which ports the session shows as open, so a
@@ -165,6 +193,14 @@ const (
 	maxBatchEvents = 100
 	maxBatchBytes  = 200 << 10 // the platform refuses requests over 256 KB
 	maxPromptBytes = 64 << 10
+	// A turn's images: the API takes at most 5 MB per image; the platform
+	// allows 10 per message, and one turn may combine several messages.
+	// Claude Code resends earlier turns' images with every model request,
+	// which the model API and our proxies cap at 32 MB, so a turn's images
+	// stay well under that (the dashboard downscales them first).
+	maxImageBytes     = 5 << 20
+	maxTurnImages     = 20
+	maxTurnImageBytes = 10 << 20
 
 	maxPollFailures    = 20
 	maxDeliverFailures = 5
@@ -511,14 +547,21 @@ func (r *Runner) idle(ctx context.Context, s *Session, guest Guest, t *tracker, 
 		return false, sleep(ctx, r.pollInterval())
 	}
 
-	seq, prompt := combine(fresh)
+	seq, prompt, attachments := combine(fresh)
+	images, skipped, err := r.fetchImages(ctx, lease, attachments)
+	if err != nil {
+		return false, err
+	}
+	if skipped != "" {
+		prompt += skipped
+	}
 	// Notices are about the previous turn, so the first turn gets none.
 	var notice string
 	var notices []string
 	if t.lastTurn > 0 {
 		notice, notices = turnNotice(s.notices(), t.resumedSinceTurn, t.lastEnd)
 	}
-	if err := guest.Deliver(ctx, seq, notice+prompt); err != nil {
+	if err := guest.Deliver(ctx, seq, TurnInput{Text: notice + prompt, Images: images}); err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -862,12 +905,14 @@ func (r *Runner) ensure(ctx context.Context, s *Session, emit EmitFunc, log *slo
 }
 
 // combine joins the waiting messages into one prompt; seq is the last
-// message included (the turn's id and the ack).
-func combine(messages []Message) (int64, string) {
+// message included (the turn's id and the ack). The included messages'
+// attachments come back in message order.
+func combine(messages []Message) (int64, string, []Attachment) {
 	sorted := append([]Message(nil), messages...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Seq < sorted[j].Seq })
 	var b strings.Builder
 	var seq int64
+	var attachments []Attachment
 	for i, m := range sorted {
 		text := strings.TrimSpace(m.Text)
 		if i > 0 && b.Len()+len(text)+2 > maxPromptBytes {
@@ -878,12 +923,54 @@ func combine(messages []Message) (int64, string) {
 		}
 		b.WriteString(text)
 		seq = m.Seq
+		attachments = append(attachments, m.Attachments...)
 	}
 	prompt := b.String()
 	if len(prompt) > maxPromptBytes {
 		prompt = clean(prompt, maxPromptBytes)
 	}
-	return seq, prompt
+	return seq, prompt, attachments
+}
+
+// imageTypes are the image formats Claude accepts.
+var imageTypes = map[string]bool{"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true}
+
+// fetchImages downloads a turn's attachments. Ones that are gone, of another
+// type, too large or over the turn's limits are left out, and skipped tells
+// the agent which; any other failure is returned so the turn is retried.
+func (r *Runner) fetchImages(ctx context.Context, l Lease, attachments []Attachment) ([]Image, string, error) {
+	var images []Image
+	var left []string
+	total := 0
+	for _, a := range attachments {
+		name := clean(a.Name, 120)
+		if name == "" {
+			name = "image"
+		}
+		if !imageTypes[a.MediaType] || a.Size > maxImageBytes || len(images) >= maxTurnImages ||
+			total+int(a.Size) > maxTurnImageBytes {
+			left = append(left, name)
+			continue
+		}
+		data, err := r.Queue.Attachment(ctx, l, a.ID)
+		if errors.Is(err, ErrAttachmentGone) {
+			left = append(left, name)
+			continue
+		}
+		if err != nil {
+			return nil, "", fmt.Errorf("fetch attachment %s: %w", a.ID, err)
+		}
+		if len(data) == 0 || len(data) > maxImageBytes || total+len(data) > maxTurnImageBytes {
+			left = append(left, name)
+			continue
+		}
+		total += len(data)
+		images = append(images, Image{Name: name, MediaType: a.MediaType, Data: data})
+	}
+	if len(left) == 0 {
+		return images, "", nil
+	}
+	return images, "\n\n[These attached images could not be included: " + strings.Join(left, ", ") + "]", nil
 }
 
 // diffPorts turns a change in listening ports into preview events. VS Code's

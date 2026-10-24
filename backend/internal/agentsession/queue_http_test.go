@@ -204,7 +204,11 @@ func TestHTTPQueueLeasedCalls(t *testing.T) {
 		case "/" + sessionID + "/events":
 			return 200, `{"lastSeq":9,"status":"running","runtimeCursor":120,"duplicate":true}`
 		case "/" + sessionID + "/inbox":
-			return 200, `{"messages":[{"seq":2,"text":"Fix it"},{"seq":"5","text":"and test"}]}`
+			return 200, `{"messages":[{"seq":2,"text":"Fix it"},{"seq":"5","text":"and test","attachments":[{"id":"att-1","name":"bug.png","mediaType":"image/png","size":"7"}]}]}`
+		case "/" + sessionID + "/attachments/att-1":
+			return 200, "PNGDATA"
+		case "/" + sessionID + "/attachments/gone":
+			return 410, `{"error":"gone"}`
 		case "/" + sessionID + "/inbox/ack":
 			return 200, `{"deliveredSeq":5}`
 		case "/" + sessionID + "/release":
@@ -240,8 +244,16 @@ func TestHTTPQueueLeasedCalls(t *testing.T) {
 	}
 
 	messages, err := q.Inbox(ctx, testLease)
-	if err != nil || len(messages) != 2 || messages[1] != (Message{Seq: 5, Text: "and test"}) {
+	if err != nil || len(messages) != 2 || messages[1].Seq != 5 || messages[1].Text != "and test" || len(messages[0].Attachments) != 0 ||
+		len(messages[1].Attachments) != 1 || messages[1].Attachments[0] != (Attachment{ID: "att-1", Name: "bug.png", MediaType: "image/png", Size: 7}) {
 		t.Fatalf("inbox = %+v, %v", messages, err)
+	}
+	data, err := q.Attachment(ctx, testLease, "att-1")
+	if err != nil || string(data) != "PNGDATA" || stub.last().body["leaseToken"] != testLease.Token {
+		t.Fatalf("attachment = %q, %v, body %v", data, err, stub.last().body)
+	}
+	if _, err := q.Attachment(ctx, testLease, "gone"); !errors.Is(err, ErrAttachmentGone) {
+		t.Fatalf("gone attachment = %v", err)
 	}
 	if err := q.Ack(ctx, testLease, 5); err != nil || stub.last().body["seq"] != float64(5) {
 		t.Fatalf("ack = %v, body %v", err, stub.last().body)

@@ -111,15 +111,24 @@ A failed or timed-out *turn* is not final: it ends with a system message and the
 Every script runs as `printf %s <base64> | base64 -d | sh` (body in a function with stdin from
 `/dev/null`). `/var/lib/spawn/agent/<sid>/` (0700): `env` (0600: model proxy env, `HOME=/root`,
 `TMPDIR=GOTMPDIR=/var/tmp/spawn`, `GOTOOLCHAIN=auto`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`),
-`system.txt` (0600), `settings.json` (0600), `turn.sh`, `prompts/<seq>.txt`, `turns/<seq>/` (mkdir =
-start lock), `events.jsonl` (journal), `stderr.log`, `turn.pgid`, `workspace.ok`, `ports.published`.
+`system.txt` (0600), `settings.json` (0600), `turn.sh`, `prompts/<seq>.jsonl` (the turn's input: one
+stream-json user message with the text and any attached images as base64 `image` blocks; inputs over
+192 KB are staged in pieces as `prompts/<seq>.jsonl.part` first), `attachments/<seq>/<n>.<ext>` (the
+turn's images as files, named in the prompt), `turns/<seq>/` (mkdir = start lock), `events.jsonl`
+(journal), `stderr.log`, `turn.pgid`, `workspace.ok`, `ports.published`.
 `/var/tmp/spawn/review/` (0755) is the agent's review directory.
 
 Turn wrapper (`setsid`, detached): `turn.pgid`, `turn_start` marker, then in `/workspace/repo`
-`timeout <45m> claude -p "<prompt>" --output-format stream-json --verbose (--session-id|--resume) <sid>
---permission-mode auto --permission-prompts none --max-turns 200 --append-system-prompt-file <system.txt>
---settings <settings.json> </dev/null >>events.jsonl`, then a `turn_end {exit, reason}` marker
-(`interrupted`, `timeout`). `--resume` once `$HOME/.claude/projects/*/<sid>.jsonl` exists.
+`timeout <45m> claude -p --input-format stream-json --output-format stream-json --verbose
+(--session-id|--resume) <sid> --permission-mode auto --permission-prompts none --max-turns 200
+--append-system-prompt-file <system.txt> --settings <settings.json> <prompts/<seq>.jsonl >>events.jsonl`
+(streaming input, so a turn can carry images; Claude Code does not echo the input without
+`--replay-user-messages`), then a `turn_end {exit, reason}` marker (`interrupted`, `timeout`). A turn
+delivered as `prompts/<seq>.txt` by an older runner still runs as `claude -p "<prompt>" … </dev/null`.
+`--resume` once `$HOME/.claude/projects/*/<sid>.jsonl` exists. The runner fetches a turn's images from
+the platform (`POST /api/internal/agent-sessions/<id>/attachments/<attachmentId>`, lease-fenced; 410 =
+gone): at most 5 MB each, 20 and 10 MB per turn (Claude Code resends earlier images with every
+request, and the model API and our proxies take 32 MB); ones left out are named in the prompt.
 
 Claude Code settings, each checked against Claude Code 2.1.296 (the agents image's version):
 

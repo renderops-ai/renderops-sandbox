@@ -21,7 +21,9 @@ import (
 //	  system.txt     0600  appended system prompt (platform text or fallback)
 //	  settings.json  0600  Claude Code --settings (claudeSettings)
 //	  turn.sh        0700  the turn wrapper
-//	  prompts/<seq>.txt    the prompt of the turn for user message <seq>
+//	  prompts/<seq>.jsonl  the turn's input for user message <seq>: one
+//	                       stream-json user message (text + images)
+//	  attachments/<seq>/   the turn's images as files, for the agent to use
 //	  turns/<seq>/         mkdir = the turn's start lock; pid, stopped
 //	  events.jsonl         the journal: stream-json + spawn markers
 //	  stderr.log           Claude Code's stderr (never published)
@@ -191,8 +193,11 @@ func envFile(model map[string]string) string {
 
 // turnScript is the turn wrapper, started detached (setsid) per turn with the
 // turn's seq. It records itself in turn.pgid, writes turn_start, runs Claude
-// Code with stdin from /dev/null (claude -p otherwise waits for input) under
-// timeout, then writes turn_end with the exit status. --resume continues the
+// Code under timeout with the turn's input as streaming input (stdin is
+// prompts/<seq>.jsonl, a stream-json user message that can carry images),
+// then writes turn_end with the exit status. A turn delivered as
+// prompts/<seq>.txt (before streaming input) runs the old way, stdin from
+// /dev/null. --resume continues the
 // session's conversation once it exists (Claude Code then reuses the system
 // prompt it recorded on the conversation's first request, so a changed
 // system.txt reaches only new sessions). --permission-prompts none: nobody
@@ -217,7 +222,11 @@ echo "$$" > "$base/turns/$seq/pid"
 . "$base/env"
 if cd "$repo" 2>>"$base/stderr.log"; then
 	if ls "$HOME"/.claude/projects/*/"$sid.jsonl" >/dev/null 2>&1; then mode=--resume; else mode=--session-id; fi
-	timeout "$turn_s" claude -p "$(cat "$base/prompts/$seq.txt")" --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns %d --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" </dev/null >>"$ev" 2>>"$base/stderr.log"
+	if [ -f "$base/prompts/$seq.jsonl" ]; then
+		timeout "$turn_s" claude -p --input-format stream-json --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns %[6]d --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" <"$base/prompts/$seq.jsonl" >>"$ev" 2>>"$base/stderr.log"
+	else
+		timeout "$turn_s" claude -p "$(cat "$base/prompts/$seq.txt")" --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns %[6]d --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" </dev/null >>"$ev" 2>>"$base/stderr.log"
+	fi
 	code=$?
 else
 	code=126
@@ -230,21 +239,93 @@ rm -f "$base/turn.pgid"
 		int(turnTimeout/time.Second), maxTurns)
 }
 
+// stageScript appends one piece of a large turn input to
+// prompts/<seq>.jsonl.part (the first piece starts the file). deliverScript
+// with staged set moves it into place.
+func stageScript(p guestPaths, seq int64, chunk []byte, first bool) string {
+	redirect := ">>"
+	if first {
+		redirect = ">"
+	}
+	return scriptBody(fmt.Sprintf(`base=%s
+seq=%d
+mkdir -p "$base/prompts"
+printf %%s %s | base64 -d %s "$base/prompts/$seq.jsonl.part"`, shellQuote(p.Base), seq, b64(string(chunk)), redirect))
+}
+
+// saveImagesPy writes a turn input's images to attachments/<seq>/<n>.<ext>,
+// so the agent can open, copy or commit them (the prompt names the paths).
+const saveImagesPy = `import base64, json, os, sys
+msg = json.load(open(sys.argv[1]))
+out = sys.argv[2]
+ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+n = 0
+for block in msg["message"]["content"]:
+    if block.get("type") != "image":
+        continue
+    n += 1
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    src = block["source"]
+    with open(os.path.join(out, "%d.%s" % (n, ext.get(src["media_type"], "img"))), "wb") as f:
+        f.write(base64.b64decode(src["data"]))
+`
+
 // deliverScript starts the turn for user message seq, at most once: the
-// turns/<seq> mkdir is the lock. It waits until the wrapper has recorded
-// itself, so the next poll sees the turn.
-func deliverScript(p guestPaths, seq int64, prompt string) string {
+// turns/<seq> mkdir is the lock. The input is either inline or, when staged,
+// the prompts/<seq>.jsonl.part stageScript wrote. It waits until the wrapper
+// has recorded itself, so the next poll sees the turn.
+func deliverScript(p guestPaths, seq int64, input []byte, staged bool) string {
+	write := fmt.Sprintf(`printf %%s %s | base64 -d > "$base/prompts/$seq.jsonl"`, b64(string(input)))
+	if staged {
+		write = `[ -f "$base/prompts/$seq.jsonl.part" ] || { echo "missing staged input" >&2; rmdir "$base/turns/$seq"; exit 3; }
+mv -f "$base/prompts/$seq.jsonl.part" "$base/prompts/$seq.jsonl"`
+	}
 	return scriptBody(fmt.Sprintf(`base=%s
 seq=%d
 mkdir -p "$base/prompts" "$base/turns"
-if ! mkdir "$base/turns/$seq" 2>/dev/null; then echo "already"; exit 0; fi
-printf %%s %s | base64 -d > "$base/prompts/$seq.txt"
+if ! mkdir "$base/turns/$seq" 2>/dev/null; then rm -f "$base/prompts/$seq.jsonl.part"; echo "already"; exit 0; fi
+%s
+if grep -q '"type":"image"' "$base/prompts/$seq.jsonl" 2>/dev/null && command -v python3 >/dev/null 2>&1; then
+	python3 -c %s "$base/prompts/$seq.jsonl" "$base/attachments/$seq" 2>>"$base/stderr.log" || true
+fi
 setsid sh "$base/turn.sh" "$seq" </dev/null >/dev/null 2>&1 &
 i=0
 while [ ! -f "$base/turns/$seq/pid" ] && [ "$i" -lt %d ]; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done
 if [ -f "$base/turns/$seq/pid" ]; then echo "started"; exit 0; fi
 printf '\n{"type":"spawn","event":"turn_end","seq":%%s,"exit":127,"reason":"start_failed"}\n' "$seq" >> "$base/events.jsonl"
-echo "start_failed"`, shellQuote(p.Base), seq, b64(prompt), max(p.StartTicks, 1)))
+echo "start_failed"`, shellQuote(p.Base), seq, write, shellQuote(saveImagesPy), max(p.StartTicks, 1)))
+}
+
+// stageChunk is the most raw input one stage exec carries (its base64, about
+// 256 KB, is the size sandboxfiles writes per exec).
+const stageChunk = 192 << 10
+
+// turnMessage is the turn's input as one stream-json user message: the text,
+// a note naming where each image is saved, and the images as base64 blocks.
+func turnMessage(p guestPaths, seq int64, in TurnInput) ([]byte, error) {
+	text := in.Text
+	if len(in.Images) > 0 {
+		var b strings.Builder
+		b.WriteString(text)
+		b.WriteString("\n\n[Attached images, also saved as files you can open, copy or commit:")
+		ext := map[string]string{"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+		for i, img := range in.Images {
+			fmt.Fprintf(&b, "\n%d. %s: %s/attachments/%d/%d.%s", i+1, img.Name, p.Base, seq, i+1, ext[img.MediaType])
+		}
+		b.WriteString("]")
+		text = b.String()
+	}
+	content := []map[string]any{{"type": "text", "text": text}}
+	for _, img := range in.Images {
+		content = append(content, map[string]any{"type": "image", "source": map[string]any{
+			"type": "base64", "media_type": img.MediaType, "data": base64.StdEncoding.EncodeToString(img.Data),
+		}})
+	}
+	line, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}})
+	if err != nil {
+		return nil, fmt.Errorf("encode turn input: %w", err)
+	}
+	return append(line, '\n'), nil
 }
 
 // pollScript reports what changed since cursor and the last ports signature.
