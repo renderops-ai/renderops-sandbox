@@ -1222,6 +1222,25 @@ func (f *FireCrackerManager) CreateTemplateWithProvision(ctx context.Context, cf
 		conn.Close()
 	}
 
+	// Flush the guest's dirty pages to the template disk before freezing. A restored
+	// sandbox inherits whatever the build VM had not written yet (100 kB on a warmed
+	// nano) and writes it out to its own clone of the template disk soon after
+	// starting: copy-on-write of the same shared blocks in every sandbox, serialised
+	// on XFS's refcount lock, which queued bursts of new sandboxes. Best-effort: if
+	// sync fails the template is built as before.
+	if conn, cerr := vsock.Connect(); cerr != nil {
+		slog.Warn("template sync: vsock connect failed", "vm_id", vm.ID, "err", cerr)
+	} else {
+		resp, serr := vsock.ExecOnConn(conn, "sync", 60)
+		conn.Close()
+		switch {
+		case serr != nil:
+			slog.Warn("template sync failed", "vm_id", vm.ID, "err", serr)
+		case resp.ExitCode != 0:
+			slog.Warn("template sync failed", "vm_id", vm.ID, "exit_code", resp.ExitCode, "stderr", strings.TrimSpace(resp.Stderr))
+		}
+	}
+
 	// Let the guest agent settle back into accept() before freezing, as pause does. Every
 	// sandbox restored from this template starts in the state captured here; frozen just
 	// after the last warm-up connection closed, the agent left the first request after
