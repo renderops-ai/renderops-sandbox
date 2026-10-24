@@ -281,6 +281,16 @@ func (f *FireCrackerManager) allocateNetwork() (tapName, hostIP, guestIP, mac st
 	return
 }
 
+// ipIn builds `ip -n <netns> <args>`: an ip command run in a slot's network
+// namespace. `ip netns exec` does that too, but it also makes a mount namespace and
+// remounts /sys, which copies every mount on the host under the kernel's namespace
+// lock, and each network slot adds two mounts. In a burst of 500 restores those
+// copies, 3 per restore, queued every restore behind each other (28.8 s of lock
+// waiting). ip -n only switches the network namespace.
+func ipIn(netns string, args ...string) *exec.Cmd {
+	return exec.Command("ip", append([]string{"-n", netns}, args...)...)
+}
+
 // createTAP creates a host-side TAP device and assigns it the given /30 host IP.
 func createTAP(tapName, hostIP string) error {
 	if out, err := exec.Command("ip", "tuntap", "add", tapName, "mode", "tap").CombinedOutput(); err != nil {
@@ -912,8 +922,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	// Firecracker's snapshot has tmpl.TapName baked in — it must find that name.
 	// Safe to do before the lock: each slot has its own namespace, no conflict.
 	if tmpl.TapName != "" {
-		if out, err := exec.Command("ip", "netns", "exec", nsName,
-			"ip", "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
+		if out, err := ipIn(nsName, "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
 			cmd.Process.Kill()
 			cmd.Wait()
 			dropCgroup()
@@ -938,7 +947,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 		cmd.Wait()
 		dropCgroup()
 		// Rename TAP back so the slot is reusable
-		exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 		f.slotPool.Release(slot)
 		// Only remove a disk we created for this VM (clone path). A resumed session's
 		// disk is the caller's state — never delete it on a failed resume.
@@ -1025,7 +1034,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	// Rename tmpl.TapName back to the slot name now that the lock is released.
 	// The slot TAP keeps its pre-assigned IP (172.16.0.1/30) — no IP add needed.
 	if tmpl.TapName != "" {
-		exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 	}
 
 	// No configure_network call: the guest's baked-in IP (172.16.0.2) and gateway

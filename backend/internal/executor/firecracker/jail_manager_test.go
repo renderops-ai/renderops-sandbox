@@ -250,3 +250,24 @@ func chownedTo(calls []chownCall, path string, uid int) bool {
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func TestIPInSwitchesOnlyTheNetworkNamespace(t *testing.T) {
+	got := strings.Join(ipIn("fc-ns-7", "link", "set", "fc-tap-7", "name", "tap0").Args, " ")
+	if want := "ip -n fc-ns-7 link set fc-tap-7 name tap0"; got != want {
+		t.Fatalf("ipIn = %q, want %q (no `ip netns exec`: it copies every host mount)", got, want)
+	}
+}
+
+func TestTapOwnerReadsIPDetails(t *testing.T) {
+	// `ip -n fc-ns-5 -d link show fc-tap-5` on a worker (iproute2 6.1).
+	owned := `3: fc-tap-5: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc fq_codel state DOWN mode DEFAULT group default qlen 1000
+    link/ether aa:6c:3e:a0:b2:df brd ff:ff:ff:ff:ff:ff promiscuity 0  allmulti 0 minmtu 68 maxmtu 65521
+    tun type tap pi off vnet_hdr on persist on user 100005 group 100005 addrgenmode eui64 numtxqueues 1 numrxqueues 1`
+	if got := tapOwner(owned); got != 100005 {
+		t.Fatalf("tapOwner = %d, want 100005", got)
+	}
+	unowned := strings.Replace(owned, "user 100005 group 100005 ", "", 1)
+	if got := tapOwner(unowned); got != -1 {
+		t.Fatalf("tapOwner without an owner = %d, want -1 (\"group default\" is not an owner)", got)
+	}
+}
