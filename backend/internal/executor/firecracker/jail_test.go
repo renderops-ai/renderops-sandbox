@@ -93,6 +93,23 @@ func TestJailArgv(t *testing.T) {
 	}
 }
 
+func TestJailArgvInMountNS(t *testing.T) {
+	j, _ := testJail(t)
+	// nsenter joins both namespaces; the jailer gets no --netns, which it would
+	// open inside the mount namespace.
+	got := j.argvIn("/proc/7/fd/9", "fc-ns-12", "--api-sock", jailAPISocket)
+	want := append([]string{"nsenter", "--mount=/proc/7/fd/9", "--net=/var/run/netns/fc-ns-12", "--"},
+		j.argv("", "--api-sock", jailAPISocket)...)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("argvIn =\n%q\nwant\n%q", got, want)
+	}
+	// Without a mount namespace it is argv.
+	got = j.argvIn("", "fc-ns-12", "--api-sock", jailAPISocket)
+	if want := j.argv("fc-ns-12", "--api-sock", jailAPISocket); !reflect.DeepEqual(got, want) {
+		t.Fatalf("argvIn without a mount namespace =\n%q\nwant\n%q", got, want)
+	}
+}
+
 func TestJailPaths(t *testing.T) {
 	j, cfg := testJail(t)
 	wantRoot := filepath.Join(cfg.BaseDir, "firecracker", j.id, "root")
