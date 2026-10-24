@@ -221,23 +221,36 @@ func (f *FireCrackerManager) releaseJail(vm *MicroVM, keepDisk bool) {
 func ensureSlotTAPOwner(slot, uid, gid int) error {
 	ns := fmt.Sprintf("fc-ns-%d", slot)
 	tap := fmt.Sprintf("fc-tap-%d", slot)
-	out, err := exec.Command("ip", "netns", "exec", ns, "cat", "/sys/class/net/"+tap+"/owner").Output()
-	if err == nil && strings.TrimSpace(string(out)) == strconv.Itoa(uid) {
+	out, err := ipIn(ns, "-d", "link", "show", tap).Output()
+	if err == nil && tapOwner(string(out)) == uid {
 		return nil
 	}
 	steps := [][]string{
-		{"ip", "link", "delete", tap},
-		{"ip", "tuntap", "add", tap, "mode", "tap", "user", strconv.Itoa(uid), "group", strconv.Itoa(gid)},
-		{"ip", "addr", "add", slotTAPHostIP + "/30", "dev", tap},
-		{"ip", "link", "set", tap, "up"},
+		{"link", "delete", tap},
+		{"tuntap", "add", tap, "mode", "tap", "user", strconv.Itoa(uid), "group", strconv.Itoa(gid)},
+		{"addr", "add", slotTAPHostIP + "/30", "dev", tap},
+		{"link", "set", tap, "up"},
 	}
 	for i, s := range steps {
-		cmd := exec.Command("ip", append([]string{"netns", "exec", ns}, s...)...)
-		if out, err := cmd.CombinedOutput(); err != nil && i > 0 {
-			return fmt.Errorf("recreate %s in %s for uid %d (%s): %w: %s", tap, ns, uid, strings.Join(s, " "), err, out)
+		if out, err := ipIn(ns, s...).CombinedOutput(); err != nil && i > 0 {
+			return fmt.Errorf("recreate %s in %s for uid %d (ip %s): %w: %s", tap, ns, uid, strings.Join(s, " "), err, out)
 		}
 	}
 	return nil
+}
+
+// tapOwner returns the owner uid that `ip -d link show` prints for a TAP
+// ("tun type tap ... user 100005 group 100005"), or -1 when it has none.
+func tapOwner(ipDetails string) int {
+	fields := strings.Fields(ipDetails)
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] == "user" {
+			if uid, err := strconv.Atoi(fields[i+1]); err == nil {
+				return uid
+			}
+		}
+	}
+	return -1
 }
 
 // slotTAPHostIP is the host side of every slot TAP (the guest's gateway).
@@ -276,7 +289,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 			cg.Destroy()
 		}
 		if tapRenamed {
-			exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+			ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 		}
 		if j != nil {
 			j.remove()
@@ -348,7 +361,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	}}}
 
 	if tmpl.TapName != "" {
-		if out, err := exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
+		if out, err := ipIn(nsName, "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
 			return fail("TAP pre-rename failed in %s: %w: %s", nsName, err, out)
 		}
 		tapRenamed = true
@@ -373,7 +386,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 		return fail("vsock did not become ready after resume: %w", err)
 	}
 	if tmpl.TapName != "" {
-		exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 		tapRenamed = false
 	}
 

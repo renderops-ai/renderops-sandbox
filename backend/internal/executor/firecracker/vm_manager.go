@@ -281,6 +281,16 @@ func (f *FireCrackerManager) allocateNetwork() (tapName, hostIP, guestIP, mac st
 	return
 }
 
+// ipIn builds an ip command that runs in a slot's network namespace, entered with
+// `nsenter --net`, which only calls setns. `ip netns exec` and `ip -n` both also
+// unshare a mount namespace and remount /sys (checked with strace), which copies
+// every mount the worker sees under the kernel's namespace lock, and each network
+// slot adds two mounts. In a burst of 500 restores those copies, 3 per restore,
+// queued every restore behind each other (28.8 s of lock waiting).
+func ipIn(netns string, args ...string) *exec.Cmd {
+	return exec.Command("nsenter", append([]string{"--net=/var/run/netns/" + netns, "--", "ip"}, args...)...)
+}
+
 // createTAP creates a host-side TAP device and assigns it the given /30 host IP.
 func createTAP(tapName, hostIP string) error {
 	if out, err := exec.Command("ip", "tuntap", "add", tapName, "mode", "tap").CombinedOutput(); err != nil {
@@ -912,8 +922,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	// Firecracker's snapshot has tmpl.TapName baked in — it must find that name.
 	// Safe to do before the lock: each slot has its own namespace, no conflict.
 	if tmpl.TapName != "" {
-		if out, err := exec.Command("ip", "netns", "exec", nsName,
-			"ip", "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
+		if out, err := ipIn(nsName, "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
 			cmd.Process.Kill()
 			cmd.Wait()
 			dropCgroup()
@@ -938,7 +947,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 		cmd.Wait()
 		dropCgroup()
 		// Rename TAP back so the slot is reusable
-		exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 		f.slotPool.Release(slot)
 		// Only remove a disk we created for this VM (clone path). A resumed session's
 		// disk is the caller's state — never delete it on a failed resume.
@@ -1025,7 +1034,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	// Rename tmpl.TapName back to the slot name now that the lock is released.
 	// The slot TAP keeps its pre-assigned IP (172.16.0.1/30) — no IP add needed.
 	if tmpl.TapName != "" {
-		exec.Command("ip", "netns", "exec", nsName, "ip", "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 	}
 
 	// No configure_network call: the guest's baked-in IP (172.16.0.2) and gateway
@@ -1211,6 +1220,25 @@ func (f *FireCrackerManager) CreateTemplateWithProvision(ctx context.Context, cf
 			slog.Info("template provision command ok", "vm_id", vm.ID, "cmd", cmd, "ms", int64(resp.Duration*1000))
 		}
 		conn.Close()
+	}
+
+	// Flush the guest's dirty pages to the template disk before freezing. A restored
+	// sandbox inherits whatever the build VM had not written yet (100 kB on a warmed
+	// nano) and writes it out to its own clone of the template disk soon after
+	// starting: copy-on-write of the same shared blocks in every sandbox, serialised
+	// on XFS's refcount lock, which queued bursts of new sandboxes. Best-effort: if
+	// sync fails the template is built as before.
+	if conn, cerr := vsock.Connect(); cerr != nil {
+		slog.Warn("template sync: vsock connect failed", "vm_id", vm.ID, "err", cerr)
+	} else {
+		resp, serr := vsock.ExecOnConn(conn, "sync", 60)
+		conn.Close()
+		switch {
+		case serr != nil:
+			slog.Warn("template sync failed", "vm_id", vm.ID, "err", serr)
+		case resp.ExitCode != 0:
+			slog.Warn("template sync failed", "vm_id", vm.ID, "exit_code", resp.ExitCode, "stderr", strings.TrimSpace(resp.Stderr))
+		}
 	}
 
 	// Let the guest agent settle back into accept() before freezing, as pause does. Every
