@@ -1123,10 +1123,22 @@ type TemplateBuildOptions struct {
 	Provision []string
 }
 
-// CreateTemplate builds a warmed (Node+Python) template with no extra provisioning.
-// This is the standard build path used by the worker's legacy startup build.
+// warmupMinMemMiB is the smallest guest memory whose template pre-starts Node and
+// Python. Warmed, the Node bridge, the Python bridge and its Jupyter kernel hold
+// ~165 MB: a 256 MB nano was restored with 4 MB free and had to reclaim memory
+// (kswapd) before its first command, which stalled bursts of new sandboxes. Smaller
+// guests start each runtime on first use instead; the guest agent does that anyway.
+const warmupMinMemMiB = 512
+
+// WarmsRuntimes reports whether a template for a guest with memMiB of memory
+// pre-starts Node and Python (see warmupMinMemMiB).
+func WarmsRuntimes(memMiB int) bool { return memMiB >= warmupMinMemMiB }
+
+// CreateTemplate builds a template with no extra provisioning, warming Node and
+// Python when the guest has room for them. This is the standard build path used
+// by the worker's legacy startup build.
 func (f *FireCrackerManager) CreateTemplate(ctx context.Context, cfg VMConfig, snapDir string) (*SnapshotTemplate, error) {
-	return f.CreateTemplateWithProvision(ctx, cfg, snapDir, TemplateBuildOptions{Warmup: true})
+	return f.CreateTemplateWithProvision(ctx, cfg, snapDir, TemplateBuildOptions{Warmup: WarmsRuntimes(cfg.MemSizeMiB)})
 }
 
 // CreateTemplateWithProvision boots a build VM, optionally warms the runtimes and

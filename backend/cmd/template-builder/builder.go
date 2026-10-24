@@ -45,7 +45,7 @@ func standardSpecs(provision []string) []buildSpec {
 			VCPUs:     sz.VCPUs,
 			MemoryMB:  sz.MemoryMB,
 			DiskMB:    sz.DiskGB * 1024,
-			Warmup:    true,
+			Warmup:    firecracker.WarmsRuntimes(sz.MemoryMB),
 			Provision: provision,
 			Validate:  validate,
 		})

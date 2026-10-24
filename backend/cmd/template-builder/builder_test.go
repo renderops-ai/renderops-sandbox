@@ -21,8 +21,9 @@ func TestStandardSpecsFollowVMSizes(t *testing.T) {
 			spec.DiskMB != sz.DiskGB*1024 {
 			t.Fatalf("spec %d = %#v, does not match size %#v", i, spec, sz)
 		}
-		if !spec.Warmup {
-			t.Fatalf("standard spec %q must enable runtime warmup", spec.Name)
+		if want := sz.MemoryMB >= 512; spec.Warmup != want {
+			t.Fatalf("standard spec %q (%d MB) warmup = %v, want %v: only guests with room for the runtimes are warmed",
+				spec.Name, sz.MemoryMB, spec.Warmup, want)
 		}
 	}
 }
