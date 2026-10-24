@@ -12,6 +12,16 @@ APP_DIR=/opt/renderops
 WORKER_ROOT="$APP_DIR/worker"
 ENV_FILE=/etc/renderops/worker.env
 
+# NVME_DISK=1: sandbox data lives on a RAID0 of the host's local NVMe disks,
+# rebuilt at boot by renderops-nvme.service (see nvme-setup.sh). SOCKET_DIR, with
+# paused-sessions.json, stays on the OS disk so a wiped NVMe forgets nothing.
+NVME_MOUNT=/mnt/renderops-active
+if [ "${NVME_DISK:-}" = 1 ]; then
+	ACTIVE_DISK_DIR="${ACTIVE_DISK_DIR:-$NVME_MOUNT}"
+	ACTIVE_DISK_CLONE_MODE="${ACTIVE_DISK_CLONE_MODE:-required}"
+	WORKER_IMAGES_DIR="${WORKER_IMAGES_DIR:-$NVME_MOUNT/images}"
+fi
+
 if [ ! -e /dev/kvm ]; then
 	echo "/dev/kvm is missing; this host cannot run Firecracker" >&2
 	exit 1
@@ -25,6 +35,9 @@ if command -v apt-get >/dev/null 2>&1; then
 	apt-get update -qq
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 		acl ca-certificates curl iproute2 nftables tar util-linux
+	if [ "${NVME_DISK:-}" = 1 ]; then
+		DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mdadm xfsprogs
+	fi
 fi
 
 install -d -m 0750 /etc/renderops
@@ -58,6 +71,8 @@ if [ ! -f "$ENV_FILE" ]; then
 		printf 'CONTROL_PLANE_INTERNAL_URL=%s\n' "${CONTROL_PLANE_INTERNAL_URL:-}"
 		printf 'WORKER_LOG_INGEST_URL=%s\n' "${WORKER_LOG_INGEST_URL:-}"
 		printf 'WORKER_LOG_SPOOL_DIR=%s\n' "${WORKER_LOG_SPOOL_DIR:-$WORKER_ROOT/logs/pending}"
+		# Extra images' rootfs cache; empty means ROOT_DIRECTORY/images.
+		printf 'WORKER_IMAGES_DIR=%s\n' "${WORKER_IMAGES_DIR:-}"
 		printf 'HOST_VALIDATION_MODE=strict\n'
 		# SLOT_COUNT is intentionally omitted. The worker derives active network
 		# slots from physical vCPUs x CPU overcommit, capped by max sessions.
@@ -89,7 +104,17 @@ if [ -n "${ASSET_BUNDLE:-}" ]; then
 fi
 
 install -m 0644 "$SCRIPT_DIR/worker.service" /etc/systemd/system/renderops-worker.service
+if [ "${NVME_DISK:-}" = 1 ]; then
+	install -m 0755 "$SCRIPT_DIR/nvme-setup.sh" "$APP_DIR/nvme-setup.sh"
+	install -m 0644 "$SCRIPT_DIR/renderops-nvme.service" /etc/systemd/system/renderops-nvme.service
+	install -d -m 0755 /etc/systemd/system/renderops-worker.service.d
+	install -m 0644 "$SCRIPT_DIR/worker-nvme.conf" /etc/systemd/system/renderops-worker.service.d/nvme.conf
+fi
 systemctl daemon-reload
+if [ "${NVME_DISK:-}" = 1 ]; then
+	systemctl enable renderops-nvme >/dev/null
+	systemctl start renderops-nvme # builds and mounts the disk now; fails loudly if it can't
+fi
 systemctl enable renderops-worker >/dev/null
 
 if [ ! -f "$WORKER_ROOT/assets/manifest.sha256" ] &&

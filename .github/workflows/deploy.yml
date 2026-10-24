@@ -19,7 +19,7 @@ on:
         description: "Which server to deploy"
         default: "all"
         type: choice
-        options: [all, control-plane, orchestrator, worker, worker-1, worker-2]
+        options: [all, control-plane, orchestrator, worker, worker-1, worker-3]
       rebuild_rootfs:
         description: "Build and roll out a new guest-agent rootfs"
         default: false
@@ -322,7 +322,7 @@ jobs:
   build-worker:
     needs: changes
     if: >-
-      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1' || inputs.target == 'worker-2')
+      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1' || inputs.target == 'worker-3')
       || github.event_name == 'push' && needs.changes.outputs.worker == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -447,22 +447,26 @@ jobs:
           BLOB_SECRET_KEY: ${{ secrets.BLOB_SECRET_KEY }}
           ROOTFS_VERSION: ${{ github.sha }}
           # A worker rebuilds its snapshot templates on start (up to 32 GB of memory
-          # each); worker-2's seven take ~7 minutes. Wait up to 15 (2 s per attempt).
+          # each); a 48-vCPU worker's seven take ~7 minutes. Wait up to 15 (2 s per attempt).
           WORKER_HEALTH_ATTEMPTS: '450'
 
-  # Wait for worker 1's health check before touching worker 2. A manual
-  # worker-2-only dispatch is allowed to bypass the intentionally skipped first job.
-  deploy-worker-2:
+  # Worker 3 (vm-spawn-renderops-01, 10.0.0.10) keeps its sandbox data on local
+  # NVMe (ops/worker/nvme-setup.sh) and has no public SSH, so it deploys from the
+  # control plane's self-hosted runner inside the VNet. Off until the host is set
+  # up and the repo variable WORKER_3_ENABLED is 'true'. The runner has no az CLI,
+  # so a kernel deploy (deploy_kernel) can't target this job yet.
+  deploy-worker-3:
     needs: [build-worker, deploy-worker-1]
     if: >-
       always()
+      && vars.WORKER_3_ENABLED == 'true'
       && needs.build-worker.result == 'success'
       && (needs.deploy-worker-1.result == 'success' || needs.deploy-worker-1.result == 'skipped')
       && (
         github.event_name == 'push'
-        || github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-2')
+        || github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-3')
       )
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, control-plane]
     environment: production
     permissions:
       contents: read
@@ -472,47 +476,40 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: renderops-worker-${{ github.sha }}
-          path: /tmp/renderops-worker-artifact
+          path: ${{ runner.temp }}/renderops-worker-artifact
       - name: Download guest rootfs
         if: needs.build-worker.outputs.rootfs_changed == 'true'
         uses: actions/download-artifact@v4
         with:
           name: renderops-rootfs-${{ github.sha }}
-          path: /tmp/renderops-rootfs-artifact
-      - name: Download pinned guest kernel
+          path: ${{ runner.temp }}/renderops-rootfs-artifact
+      - name: Refuse a kernel deploy
         if: github.event_name == 'workflow_dispatch' && inputs.deploy_kernel
-        env:
-          AZURE_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
-          AZURE_STORAGE_KEY: ${{ secrets.BLOB_SECRET_KEY }}
-          BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
-        run: bash ops/worker/fetch-kernel.sh /tmp/renderops-kernel-artifact
+        run: |
+          echo "deploy_kernel needs the az CLI, which the control-plane runner doesn't have" >&2
+          exit 1
       - name: Download pinned jailer
-        run: bash ops/worker/fetch-firecracker.sh /tmp/renderops-jailer-artifact
-      - name: Deploy worker 2
+        run: bash ops/worker/fetch-firecracker.sh "$RUNNER_TEMP/renderops-jailer-artifact"
+      - name: Deploy worker 3
         run: |
           args=()
-          if [ -f /tmp/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz ]; then
+          if [ -f "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz" ]; then
             args=(
-              /tmp/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz
-              /tmp/renderops-rootfs-artifact/rootfs-alpine.ext4.sha256
+              "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz"
+              "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.sha256"
             )
           fi
-          if [ -f /tmp/renderops-kernel-artifact/vmlinux ]; then
-            export KERNEL_FILE=/tmp/renderops-kernel-artifact/vmlinux
-            export KERNEL_RELEASE="$(sed -n 's/^KERNEL_RELEASE=//p' ops/worker/kernel.lock)"
-            export KERNEL_SHA256="$(sed -n 's/^KERNEL_SHA256=//p' ops/worker/kernel.lock)"
-          fi
-          export JAILER_FILE=/tmp/renderops-jailer-artifact/jailer
+          export JAILER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/jailer"
           export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
           export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"
           export JAILER_SHA256="$(sed -n 's/^JAILER_SHA256=//p' ops/worker/firecracker.lock)"
           WORKER_IMAGES="$(awk '!/^#/ && NF == 3 { printf "%s%s=%s@%s", sep, $1, $2, $3; sep = "," }' ops/worker/images.lock)"
           export WORKER_IMAGES
-          bash ops/worker/install.sh /tmp/renderops-worker-artifact/renderops-worker "${args[@]}"
+          bash ops/worker/install.sh "$RUNNER_TEMP/renderops-worker-artifact/renderops-worker" "${args[@]}"
         env:
-          SSH_KEY: ${{ secrets.WORKER_2_SSH_KEY }}
-          SSH_HOST: ${{ secrets.WORKER_2_HOST }}
-          SSH_USER: ${{ secrets.WORKER_2_USER }}
+          SSH_KEY: ${{ secrets.WORKER_3_SSH_KEY }}
+          SSH_HOST: ${{ secrets.WORKER_3_HOST }}
+          SSH_USER: ${{ secrets.WORKER_3_USER }}
           WORKER_MAX_SESSIONS: ${{ vars.WORKER_MAX_SESSIONS || '200' }}
           WORKER_CPU_OVERCOMMIT_RATIO: ${{ vars.WORKER_CPU_OVERCOMMIT_RATIO || '2' }}
           WORKER_MEMORY_OVERCOMMIT_RATIO: ${{ vars.ORCHESTRATOR_MEMORY_OVERCOMMIT_RATIO || '1' }}
@@ -522,6 +519,5 @@ jobs:
           BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
           BLOB_SECRET_KEY: ${{ secrets.BLOB_SECRET_KEY }}
           ROOTFS_VERSION: ${{ github.sha }}
-          # A worker rebuilds its snapshot templates on start (up to 32 GB of memory
-          # each); worker-2's seven take ~7 minutes. Wait up to 15 (2 s per attempt).
+          # Templates are rebuilt on start, on local NVMe; wait up to 15 minutes.
           WORKER_HEALTH_ATTEMPTS: '450'

@@ -1,0 +1,15 @@
+# RenderOps local NVMe disk — builds and mounts /mnt/renderops-active from the
+# host's local NVMe disks at every boot, before the worker starts. NVMe workers
+# only; setup.sh installs it with NVME_DISK=1. See nvme-setup.sh.
+[Unit]
+Description=RenderOps local NVMe sandbox disk (/mnt/renderops-active)
+After=local-fs.target
+Before=renderops-worker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/renderops/nvme-setup.sh
+
+[Install]
+WantedBy=multi-user.target

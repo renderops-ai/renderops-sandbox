@@ -107,6 +107,9 @@ func isAgentSize(sz vmsize.Size) bool {
 // addExtraImages fetches each pinned image's rootfs, builds its templates and adds
 // it to imageConfigs. An image that cannot be fetched or templated is left out,
 // so the worker keeps serving the others and never advertises a broken image.
+// Rootfs files are cached in WORKER_IMAGES_DIR (default ROOT_DIRECTORY/images);
+// an NVMe worker points it at its local disk, which a VM stop can wipe, and the
+// files are simply fetched again.
 // Returns the extra images' templates keyed by pool key.
 func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig, imageConfigs map[string]firecracker.VMConfig, served map[string]bool) map[string]*firecracker.SnapshotTemplate {
 	templates := map[string]*firecracker.SnapshotTemplate{}
@@ -136,7 +139,7 @@ func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *fi
 			logger.Error("image has no sizes this worker serves (sandboximage, WORKER_AGENT_SIZES); not serving it")
 			continue
 		}
-		rootfs, err := fetchImageRootfs(ctx, store, filepath.Join(cfg.RootDirectory, "images"), img)
+		rootfs, err := fetchImageRootfs(ctx, store, env("WORKER_IMAGES_DIR", filepath.Join(cfg.RootDirectory, "images")), img)
 		if err != nil {
 			logger.Error("fetch image rootfs failed; not serving it", "err", err)
 			continue

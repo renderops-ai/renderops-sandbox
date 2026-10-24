@@ -234,6 +234,32 @@ Use a stable `/etc/fstab` entry by filesystem UUID before relying on the mount
 across reboots. Confirm the device name and preserve data before formatting;
 `mkfs.xfs` is destructive.
 
+#### Local NVMe workers
+
+VM sizes with local NVMe ("d" sizes such as `D48ads_v6`: 5 × 440 GB) keep
+sandbox data on it instead of a managed disk, as E2B and Lambda do. Local NVMe
+survives a reboot but Azure wipes it when the VM is stopped, resized or moved,
+so nothing durable may live only there: templates and images are rebuilt or
+fetched again, paused sandboxes come back from Blob (checkpoints must be
+enabled), and `paused-sessions.json` stays on the OS disk in `SOCKET_DIR`.
+
+Run the one-time setup with `NVME_DISK=1`:
+
+```bash
+sudo NVME_DISK=1 WORKER_TOKEN=... WORKER_ID=... ... bash ops/worker/setup.sh
+```
+
+This installs `mdadm` and `xfsprogs`, `/opt/renderops/nvme-setup.sh`,
+`renderops-nvme.service` and a worker drop-in, then builds the disk.
+At every boot the service mounts the RAID0 at `/mnt/renderops-active`, or, when
+every local NVMe disk is blank (wiped), creates the array and runs plain
+`mkfs.xfs` on it. It refuses to format a disk that holds anything. The worker
+won't start until the disk is mounted. The env defaults to
+`ACTIVE_DISK_DIR=/mnt/renderops-active`, `ACTIVE_DISK_CLONE_MODE=required` and
+`WORKER_IMAGES_DIR=/mnt/renderops-active/images`. Keep the mount point short:
+jailed API socket paths are `JAIL_BASE_DIR` + 77 characters, and Unix socket
+paths stop at 107.
+
 Storage controls:
 
 | Variable | Purpose |
@@ -305,7 +331,7 @@ default; it is not wired into the deploy workflow or `.env` setup.
 ### Deployment
 
 The `Deploy` workflow builds one Linux worker binary and rolls it across the
-configured hosts, waiting for worker 1 to become healthy before worker 2. Rootfs
+configured hosts, waiting for worker 1 to become healthy before worker 3. Rootfs
 rebuild/activation is opt-in because it changes the guest agent and template
 compatibility.
 
@@ -315,13 +341,18 @@ GitHub `production` environment secrets:
 WORKER_SSH_KEY
 WORKER_HOST
 WORKER_USER
-WORKER_2_SSH_KEY
-WORKER_2_HOST
-WORKER_2_USER
+WORKER_3_SSH_KEY
+WORKER_3_HOST
+WORKER_3_USER
 ```
 
-Workflow targets `worker-1` and `worker-2` deploy one host; `worker` performs
-the rolling deployment.
+Workflow targets `worker-1` and `worker-3` deploy one host;
+`worker` performs the rolling deployment.
+
+Worker 3 is a local-NVMe worker with no public SSH. Its job runs on the control
+plane's self-hosted runner (`[self-hosted, control-plane]`), which reaches it
+inside the VNet, and runs only when the repository variable `WORKER_3_ENABLED`
+is `true`. That runner has no az CLI, so `deploy_kernel` can't target worker 3.
 
 ### Guest kernel
 
