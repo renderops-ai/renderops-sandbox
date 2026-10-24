@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"backend/internal/cgroup"
@@ -100,7 +101,7 @@ func (f *FireCrackerManager) PrepareJailSlots() {
 	slots, failed := cap(f.slotPool.slots), 0
 	for slot := 0; slot < slots; slot++ {
 		uid := f.jailCfg.jailUID(slot, 0)
-		if err := ensureSlotTAPOwner(slot, uid, uid); err != nil {
+		if err := f.ensureTAPOwner(slot, uid, uid); err != nil {
 			failed++
 			slog.Warn("jail: slot TAP not prepared", "slot", slot, "err", err)
 		}
@@ -214,6 +215,51 @@ func (f *FireCrackerManager) releaseJail(vm *MicroVM, keepDisk bool) {
 	}
 }
 
+// tapOwnerCache remembers the uid each slot TAP was last made or found to belong
+// to, so a restore doesn't start `ip` to check it every time. Only this worker
+// changes slot TAPs while it runs: startup prepares them all, and a restore that
+// fails forgets its slot so the next one checks again.
+type tapOwnerCache struct {
+	mu    sync.Mutex
+	owner map[int]int
+}
+
+func (c *tapOwnerCache) get(slot int) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	uid, ok := c.owner[slot]
+	return uid, ok
+}
+
+func (c *tapOwnerCache) set(slot, uid int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.owner == nil {
+		c.owner = map[int]int{}
+	}
+	c.owner[slot] = uid
+}
+
+func (c *tapOwnerCache) forget(slot int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.owner, slot)
+}
+
+// ensureTAPOwner is ensureSlotTAPOwner, skipped when this worker already made or
+// found uid the owner of the slot's TAP.
+func (f *FireCrackerManager) ensureTAPOwner(slot, uid, gid int) error {
+	if owner, ok := f.tapOwners.get(slot); ok && owner == uid {
+		return nil
+	}
+	if err := ensureSlotTAPOwner(slot, uid, gid); err != nil {
+		f.tapOwners.forget(slot)
+		return err
+	}
+	f.tapOwners.set(slot, uid)
+	return nil
+}
+
 // ensureSlotTAPOwner makes uid:gid the owner of a slot's TAP. Linux only lets a TAP's
 // owner (in its group) attach to it, and both are fixed at creation, so a TAP owned by
 // someone else is created again (it carries only its address; the slot's NAT
@@ -299,6 +345,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 		} else {
 			_ = restAtRoot(writableDiskPath)
 		}
+		f.tapOwners.forget(slot) // let the next restore on this slot check the TAP again
 		f.slotPool.Release(slot)
 	}
 	fail := func(format string, args ...any) (*MicroVM, error) {
@@ -339,7 +386,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	if err := f.pointSocketsIntoJail(vm, j); err != nil {
 		return fail("%w", err)
 	}
-	if err := ensureSlotTAPOwner(slot, uid, uid); err != nil {
+	if err := f.ensureTAPOwner(slot, uid, uid); err != nil {
 		return fail("%w", err)
 	}
 

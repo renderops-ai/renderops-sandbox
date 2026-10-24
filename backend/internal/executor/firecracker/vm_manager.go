@@ -197,6 +197,7 @@ type FireCrackerManager struct {
 	restoreMu  sync.Mutex    // serializes snapshot restores — prevents vsock path conflicts
 	slotPool   *SlotPool     // pre-created network slots from server.sh
 	egress     slotEgress    // which slots are in blocked_veths, see SetSlotEgress
+	tapOwners  tapOwnerCache // last confirmed owner of each slot TAP, see ensureTAPOwner
 	// Provisioning admission gate. There is one host-level budget because all pools share
 	// one physical CPU; provisioning (Firecracker spawn + memory page-in + vCPU resume)
 	// is CPU-heavy, and too many in parallel saturate the host and push the API-socket
@@ -872,7 +873,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	tapSlotName := fmt.Sprintf("fc-tap-%d", slot)
 	// On a jail worker a jailed VM may have taken this slot's TAP for its own uid.
 	if f.jailCfg != nil && f.FCUid > 0 {
-		if err := ensureSlotTAPOwner(slot, f.FCUid, f.FCGid); err != nil {
+		if err := f.ensureTAPOwner(slot, f.FCUid, f.FCGid); err != nil {
 			f.slotPool.Release(slot)
 			return nil, err
 		}

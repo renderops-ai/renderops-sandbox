@@ -271,3 +271,22 @@ func TestTapOwnerReadsIPDetails(t *testing.T) {
 		t.Fatalf("tapOwner without an owner = %d, want -1 (\"group default\" is not an owner)", got)
 	}
 }
+
+func TestEnsureTAPOwnerSkipsOnlyAConfirmedOwner(t *testing.T) {
+	f := &FireCrackerManager{}
+	const slot = 987654 // no such slot netns: any real check fails
+
+	f.tapOwners.set(slot, 100007)
+	if err := f.ensureTAPOwner(slot, 100007, 100007); err != nil {
+		t.Fatalf("confirmed owner: want no check and no error, got %v", err)
+	}
+
+	// A different uid must really be checked; here that fails, and the slot is forgotten
+	// so the next restore checks again rather than trusting the old owner.
+	if err := f.ensureTAPOwner(slot, 100008, 100008); err == nil {
+		t.Fatal("different owner: want the real check to run (and fail here)")
+	}
+	if _, ok := f.tapOwners.get(slot); ok {
+		t.Fatal("a failed check must forget the slot")
+	}
+}
