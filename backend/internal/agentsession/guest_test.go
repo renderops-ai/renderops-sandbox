@@ -93,12 +93,15 @@ func (g *guestEnv) read(path string) string {
 	return string(raw)
 }
 
-// run executes script exactly as the guest's persistent shell would.
+// run executes script exactly as the guest's persistent shell would: the
+// command arrives on the shell's stdin, never as an argument (Linux caps one
+// argument at 128 KB, and a staged input piece is larger).
 func (g *guestEnv) run(script string) (stdout, stderr string, code int) {
 	g.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, g.shell, "-c", strings.Replace(shellCommand(script), "| sh", "| "+g.shell, 1))
+	cmd := exec.CommandContext(ctx, g.shell)
+	cmd.Stdin = strings.NewReader(strings.Replace(shellCommand(script), "| sh", "| "+g.shell, 1) + "\n")
 	cmd.Env = append(os.Environ(), "PATH="+g.bin+":"+os.Getenv("PATH"))
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
