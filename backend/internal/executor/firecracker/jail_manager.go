@@ -335,7 +335,9 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 			cg.Destroy()
 		}
 		if tapRenamed {
-			ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+			if err := renameTAP(nsName, tmpl.TapName, tapSlotName); err != nil {
+				slog.Warn("jail: TAP not renamed back after a failed restore", "component", "worker", "slot", slot, "err", err)
+			}
 		}
 		if j != nil {
 			j.remove()
@@ -408,8 +410,8 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	}}}
 
 	if tmpl.TapName != "" {
-		if out, err := ipIn(nsName, "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
-			return fail("TAP pre-rename failed in %s: %w: %s", nsName, err, out)
+		if err := renameTAP(nsName, tapSlotName, tmpl.TapName); err != nil {
+			return fail("TAP pre-rename failed in %s: %w", nsName, err)
 		}
 		tapRenamed = true
 	}
@@ -433,7 +435,9 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 		return fail("vsock did not become ready after resume: %w", err)
 	}
 	if tmpl.TapName != "" {
-		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		if err := renameTAP(nsName, tmpl.TapName, tapSlotName); err != nil {
+			slog.Warn("jail: TAP not renamed back after restore", "component", "worker", "slot", slot, "err", err)
+		}
 		tapRenamed = false
 	}
 
