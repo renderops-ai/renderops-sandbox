@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"backend/internal/bootstrap"
 	"backend/internal/cgroup"
 	"backend/internal/writabledisk"
 
@@ -96,6 +97,9 @@ type MicroVM struct {
 	stopping atomic.Bool
 
 	jail *vmJail // the VM's jail when it runs in one (jail.go); nil otherwise
+	// buildNetns is the network namespace a jailed template build runs in, which
+	// holds its TAP (see createBuildNetns); deleted with the VM. Empty otherwise.
+	buildNetns string
 
 	// Cgroup is the cgroup the VM's process was started in (VMConfig.Cgroup); nil
 	// when the caller has to place the process. The caller owns and destroys it.
@@ -570,7 +574,15 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 		}
 		vm.jail = j
 		kernelPath, initrdPath, rootfsPath, writablePath, vsockPath = jailKernel, jailInitrd, jailRootfs, jailWritable, jailVsock
-		argv := j.argv("", "--api-sock", jailAPISocket)
+		// The build runs in a network namespace of its own that holds the slot TAP,
+		// so its snapshot names the TAP every slot has and restores without renames.
+		netns := ""
+		if ns, err := createBuildNetns(vm.ID, j.uid); err != nil {
+			slog.Warn("template build without its own network namespace: restores of it will rename the TAP", "vm_id", vm.ID, "err", err)
+		} else {
+			vm.buildNetns, netns, tapName = ns, ns, bootstrap.SlotTAPName
+		}
+		argv := j.argvIn(f.jailerNSPath, netns, "--api-sock", jailAPISocket)
 		cmd = exec.Command(argv[0], argv[1:]...)
 	} else {
 		cmd = f.firecrackerCmd("", "--api-sock", vm.SocketPath)
@@ -660,19 +672,28 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 		slog.Warn("entropy device setup failed, node/python bridges may hang on getrandom()", "vm_id", vmID, "err", err)
 	}
 
-	// Create TAP device on the host and wire it into Firecracker.
+	// Create TAP device on the host and wire it into Firecracker; a build in its
+	// own namespace already has one (createBuildNetns).
 	// Non-fatal: VM boots without network if TAP setup fails (e.g. no permissions).
 	// NETWORK CARD
-	if err := createTAP(tapName, hostIP); err != nil {
-		slog.Warn("TAP creation failed, VM will boot without network", "tap", tapName, "err", err)
-	} else {
+	tapReady := vm.buildNetns != ""
+	if !tapReady {
+		if err := createTAP(tapName, hostIP); err != nil {
+			slog.Warn("TAP creation failed, VM will boot without network", "tap", tapName, "err", err)
+		} else {
+			tapReady = true
+		}
+	}
+	if tapReady {
 		if err := f.putJSON(client, "http://localhost/network-interfaces/eth0", NetworkInterface{
 			IfaceID:     "eth0",
 			GuestMAC:    mac,
 			HostDevName: tapName,
 		}); err != nil {
 			slog.Warn("failed to configure Firecracker network interface", "tap", tapName, "err", err)
-			exec.Command("ip", "link", "delete", tapName).Run()
+			if vm.buildNetns == "" {
+				exec.Command("ip", "link", "delete", tapName).Run()
+			}
 		} else {
 			vm.TapName = tapName
 		}
@@ -769,6 +790,8 @@ func (f *FireCrackerManager) teardown(ctx context.Context, vmID string, keepDisk
 	// have Slot == -1 and own their TAP — delete it directly.
 	if vm.Slot >= 0 {
 		f.slotPool.Release(vm.Slot)
+	} else if vm.buildNetns != "" {
+		deleteBuildNetns(vm.buildNetns) // its TAP goes with it
 	} else if vm.TapName != "" {
 		if out, err := exec.Command("ip", "link", "delete", vm.TapName).CombinedOutput(); err != nil {
 			slog.Warn("failed to delete TAP device", "tap", vm.TapName, "err", err, "output", string(out))
@@ -874,7 +897,10 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 		return nil, fmt.Errorf("failed to acquire network slot: %w", err)
 	}
 	nsName := fmt.Sprintf("fc-ns-%d", slot)
-	tapSlotName := fmt.Sprintf("fc-tap-%d", slot)
+	tapSlotName := bootstrap.SlotTAPName
+	// Snapshots taken before every slot's TAP had that name expect another one;
+	// only those need the TAP renamed around the load.
+	renameTap := tmpl.TapName != "" && tmpl.TapName != tapSlotName
 	// On a jail worker a jailed VM may have taken this slot's TAP for its own uid.
 	if f.jailCfg != nil && f.FCUid > 0 {
 		if err := f.ensureTAPOwner(slot, f.FCUid, f.FCGid); err != nil {
@@ -926,7 +952,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	// Rename slot TAP to the template TAP name inside the slot's netns.
 	// Firecracker's snapshot has tmpl.TapName baked in — it must find that name.
 	// Safe to do before the lock: each slot has its own namespace, no conflict.
-	if tmpl.TapName != "" {
+	if renameTap {
 		if out, err := ipIn(nsName, "link", "set", tapSlotName, "name", tmpl.TapName).CombinedOutput(); err != nil {
 			cmd.Process.Kill()
 			cmd.Wait()
@@ -952,7 +978,9 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 		cmd.Wait()
 		dropCgroup()
 		// Rename TAP back so the slot is reusable
-		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		if renameTap {
+			ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
+		}
 		f.slotPool.Release(slot)
 		// Only remove a disk we created for this VM (clone path). A resumed session's
 		// disk is the caller's state — never delete it on a failed resume.
@@ -1038,7 +1066,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 
 	// Rename tmpl.TapName back to the slot name now that the lock is released.
 	// The slot TAP keeps its pre-assigned IP (172.16.0.1/30) — no IP add needed.
-	if tmpl.TapName != "" {
+	if renameTap {
 		ipIn(nsName, "link", "set", tmpl.TapName, "name", tapSlotName).Run()
 	}
 
@@ -1290,7 +1318,9 @@ func (f *FireCrackerManager) CreateTemplateWithProvision(ctx context.Context, cf
 			slog.Warn("jail: remove template build jail failed", "vm_id", vm.ID, "err", err)
 		}
 	}
-	if tapName != "" {
+	if vm.buildNetns != "" {
+		deleteBuildNetns(vm.buildNetns) // its TAP goes with it
+	} else if tapName != "" {
 		exec.Command("ip", "link", "delete", tapName).Run()
 	}
 	// rootfsPath and writablePath intentionally NOT removed — restored VMs clone from them

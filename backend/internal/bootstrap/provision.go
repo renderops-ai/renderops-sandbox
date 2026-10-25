@@ -17,6 +17,18 @@ var provisionScript string
 // fcUser is the dedicated non-root user Firecracker VMMs drop to.
 const fcUser = "fcvm"
 
+// Every slot's TAP has the same name and host-side MAC; each is alone in its
+// slot's network namespace, so they can't clash (E2B does the same). Templates
+// are built with this name too, so a snapshot restores on any slot without
+// renaming the TAP: a rename holds the kernel's global rtnl lock (~1.4 ms, two
+// per restore), which capped creates at ~200 a second. The same MAC keeps a
+// resumed guest's cached gateway ARP entry valid on whichever slot it lands,
+// where a new MAC cut its network for ~55 s.
+const (
+	SlotTAPName = "tap0"
+	SlotTAPMAC  = "02:fc:00:00:00:01"
+)
+
 // sandboxBlockedDestinations are the addresses no sandbox may reach. A sandbox
 // gets the public internet and nothing else: not the VNet (control plane,
 // Postgres, the orchestrator, other workers), not other slots on this host
@@ -113,6 +125,8 @@ func Provision(p ProvisionParams) (uid, gid int, err error) {
 		"ASSETS_DIR="+p.AssetsDir,
 		"SOCKET_DIR="+p.SocketDir,
 		"SNAPSHOT_DIR="+p.SnapshotDir,
+		"SLOT_TAP="+SlotTAPName,
+		"SLOT_TAP_MAC="+SlotTAPMAC,
 	)
 	if out, runErr := cmd.CombinedOutput(); runErr != nil {
 		return 0, 0, fmt.Errorf("bootstrap: provision.sh failed: %w\n%s", runErr, out)
@@ -153,6 +167,10 @@ func alreadyProvisioned(slotCount int) (uid, gid int, ok bool) {
 	}
 	links, err := exec.Command("ip", "-o", "link", "show").Output()
 	if err != nil || !slotVethsPresent(string(links), slotCount) {
+		return 0, 0, false
+	}
+	// Slots built before SlotTAPName named their TAP per slot: rebuild them.
+	if slotCount > 0 && exec.Command("nsenter", "--net=/var/run/netns/fc-ns-0", "--", "ip", "link", "show", SlotTAPName).Run() != nil {
 		return 0, 0, false
 	}
 	return u, g, true

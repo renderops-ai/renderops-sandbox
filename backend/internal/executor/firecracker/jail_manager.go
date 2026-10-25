@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"backend/internal/bootstrap"
 	"backend/internal/cgroup"
 
 	"github.com/google/uuid"
@@ -78,6 +79,7 @@ func (f *FireCrackerManager) EnableJail(cfg JailConfig, newVMs bool) error {
 			return fmt.Errorf("clear stale jails in %s: %w", stale, err)
 		}
 	}
+	clearStaleBuildNetns()
 	f.jailCfg = &cfg
 	f.jailAssets = &sharedAssets{dir: cfg.AssetsDir}
 	f.jailNew = newVMs
@@ -266,7 +268,7 @@ func (f *FireCrackerManager) ensureTAPOwner(slot, uid, gid int) error {
 // matches the guest subnet, not the device). A no-op when uid already owns it.
 func ensureSlotTAPOwner(slot, uid, gid int) error {
 	ns := fmt.Sprintf("fc-ns-%d", slot)
-	tap := fmt.Sprintf("fc-tap-%d", slot)
+	tap := bootstrap.SlotTAPName
 	out, err := ipIn(ns, "-d", "link", "show", tap).Output()
 	if err == nil && tapOwner(string(out)) == uid {
 		return nil
@@ -274,6 +276,7 @@ func ensureSlotTAPOwner(slot, uid, gid int) error {
 	steps := [][]string{
 		{"link", "delete", tap},
 		{"tuntap", "add", tap, "mode", "tap", "user", strconv.Itoa(uid), "group", strconv.Itoa(gid)},
+		{"link", "set", tap, "address", bootstrap.SlotTAPMAC},
 		{"addr", "add", slotTAPHostIP + "/30", "dev", tap},
 		{"link", "set", tap, "up"},
 	}
@@ -318,7 +321,10 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 		return nil, fmt.Errorf("failed to acquire network slot: %w", err)
 	}
 	nsName := fmt.Sprintf("fc-ns-%d", slot)
-	tapSlotName := fmt.Sprintf("fc-tap-%d", slot)
+	tapSlotName := bootstrap.SlotTAPName
+	// Snapshots taken before every slot's TAP had that name expect another one;
+	// only those need the TAP renamed around the load.
+	renameTap := tmpl.TapName != "" && tmpl.TapName != tapSlotName
 	uid := f.jailCfg.jailUID(slot, 0)
 
 	writableDiskPath := tmpl.WritableDiskPath
@@ -409,7 +415,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 		return net.Dial("unix", vm.SocketPath)
 	}}}
 
-	if tmpl.TapName != "" {
+	if renameTap {
 		if err := renameTAP(nsName, tapSlotName, tmpl.TapName); err != nil {
 			return fail("TAP pre-rename failed in %s: %w", nsName, err)
 		}
@@ -434,7 +440,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 	if err := waitForPath(ctx, vm.VsockPath, 2*time.Second); err != nil {
 		return fail("vsock did not become ready after resume: %w", err)
 	}
-	if tmpl.TapName != "" {
+	if renameTap {
 		if err := renameTAP(nsName, tmpl.TapName, tapSlotName); err != nil {
 			slog.Warn("jail: TAP not renamed back after restore", "component", "worker", "slot", slot, "err", err)
 		}

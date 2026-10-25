@@ -16,6 +16,8 @@ ASSETS_DIR="${ASSETS_DIR:-$ROOT/assets}"
 SOCKET_DIR="${SOCKET_DIR:-$ROOT/sockets}"
 SNAPSHOT_DIR="${SNAPSHOT_DIR:-/dev/shm/fc-snapshots}"
 TEMPLATE_HOST_IP="172.16.0.1"   # every slot's TAP; matches the guest's baked-in gateway
+SLOT_TAP="${SLOT_TAP:?SLOT_TAP required}"             # same TAP name in every slot (bootstrap.SlotTAPName)
+SLOT_TAP_MAC="${SLOT_TAP_MAC:?SLOT_TAP_MAC required}" # and the same host-side MAC (bootstrap.SlotTAPMAC)
 
 echo "[provision] root=$ROOT slots=$SLOT_COUNT user=$FC_USER"
 
@@ -69,6 +71,7 @@ fi
 
 # ── 2. Clean up stale TAPs / vsock sockets / per-VM cgroups ───────────────────
 for tap in $(ip link show 2>/dev/null | grep -o 'fctap[0-9]*' | sort -u); do ip link delete "$tap" 2>/dev/null || true; done
+for ns in $(ip netns list 2>/dev/null | awk '/^fc-build-/{print $1}'); do ip netns del "$ns" 2>/dev/null || true; done
 rm -f "$SOCKET_DIR"/*.sock 2>/dev/null || true
 find /sys/fs/cgroup/sandbox -type d -name 'vm-*' -exec rmdir {} + 2>/dev/null || true
 
@@ -115,8 +118,9 @@ table inet fc {
 }
 NFT
 
-# build_slot fully provisions one slot: netns fc-ns-i, TAP fc-tap-i (172.16.0.1/30,
-# same as template so restore needs no reconfig), veth-fc-i (host) <-> veth-ns-i
+# build_slot fully provisions one slot: netns fc-ns-i, TAP $SLOT_TAP (the same
+# name, MAC and 172.16.0.1/30 in every slot, as templates are built with, so a
+# restore needs no rename or reconfig), veth-fc-i (host) <-> veth-ns-i
 # (10.66.x.y), default route, and the in-ns masquerade.
 build_slot() {
     local i="$1"
@@ -125,9 +129,10 @@ build_slot() {
 
     ip netns add fc-ns-$i
     ip netns exec fc-ns-$i ip link set lo up
-    ip netns exec fc-ns-$i ip tuntap add fc-tap-$i mode tap user "$FC_RUN_UID" group "$FC_RUN_GID"
-    ip netns exec fc-ns-$i ip addr add "$TEMPLATE_HOST_IP"/30 dev fc-tap-$i
-    ip netns exec fc-ns-$i ip link set fc-tap-$i up
+    ip netns exec fc-ns-$i ip tuntap add "$SLOT_TAP" mode tap user "$FC_RUN_UID" group "$FC_RUN_GID"
+    ip netns exec fc-ns-$i ip link set "$SLOT_TAP" address "$SLOT_TAP_MAC"
+    ip netns exec fc-ns-$i ip addr add "$TEMPLATE_HOST_IP"/30 dev "$SLOT_TAP"
+    ip netns exec fc-ns-$i ip link set "$SLOT_TAP" up
 
     ip link add veth-fc-$i type veth peer name veth-ns-$i
     ip link set veth-ns-$i netns fc-ns-$i
@@ -152,6 +157,7 @@ teardown_slot() {
 # enough to catch every partial slot we've seen (missing veth / missing route).
 slot_ok() {
     local i="$1"
+    ip netns exec fc-ns-$i ip link show "$SLOT_TAP" >/dev/null 2>&1 &&
     ip netns exec fc-ns-$i ip link show veth-ns-$i >/dev/null 2>&1 &&
     ip netns exec fc-ns-$i ip route show default 2>/dev/null | grep -q '^default'
 }
