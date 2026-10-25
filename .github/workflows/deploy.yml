@@ -6,8 +6,9 @@ name: Deploy
 #     or Go toolchain on the box; it only pulls the image.
 #   Orchestrator -> built as a private internal image and pulled by a dedicated
 #     SELF-HOSTED runner. It binds only to the server's private IP; no Caddy.
-#   Worker -> GitHub SSHes into the bare-metal host with a key held as a secret
-#     and installs the binary (Firecracker can't be containerized).
+#   Worker -> the control plane's SELF-HOSTED runner SSHes into each worker over
+#     the private network with a key held as a secret and installs the binary
+#     (Firecracker can't be containerized).
 # Path filters keep all three independently deployable.
 
 on:
@@ -381,12 +382,48 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  deploy-worker-1:
-    needs: build-worker
+  # The guest kernel pinned in ops/worker/kernel.lock, fetched only for a
+  # deploy_kernel run. fetch-kernel.sh needs the az CLI, which the control-plane
+  # runner doesn't have, so this one step runs on a GitHub-hosted runner and the
+  # worker deploys take the kernel as an artifact.
+  fetch-kernel:
     if: >-
-      github.event_name == 'push'
-      || github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1')
+      github.event_name == 'workflow_dispatch' && inputs.deploy_kernel
+      && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1' || inputs.target == 'worker-3')
     runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download pinned guest kernel
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
+          AZURE_STORAGE_KEY: ${{ secrets.BLOB_SECRET_KEY }}
+          BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
+        run: bash ops/worker/fetch-kernel.sh /tmp/renderops-kernel-artifact
+      - name: Upload pinned guest kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderops-kernel-${{ github.sha }}
+          path: /tmp/renderops-kernel-artifact
+          if-no-files-found: error
+          retention-days: 1
+
+  # Worker 1 (10.0.0.4) deploys from the control plane's self-hosted runner over
+  # the VNet, like worker 3, so it needs no SSH open to the internet. A
+  # deploy_kernel run waits for fetch-kernel and skips the deploy if it failed.
+  deploy-worker-1:
+    needs: [build-worker, fetch-kernel]
+    if: >-
+      !cancelled()
+      && needs.build-worker.result == 'success'
+      && (needs.fetch-kernel.result == 'success' || needs.fetch-kernel.result == 'skipped')
+      && (
+        github.event_name == 'push'
+        || github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1')
+      )
+    runs-on: [self-hosted, control-plane]
     environment: production
     permissions:
       contents: read
@@ -396,46 +433,45 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: renderops-worker-${{ github.sha }}
-          path: /tmp/renderops-worker-artifact
+          path: ${{ runner.temp }}/renderops-worker-artifact
       - name: Download guest rootfs
         if: needs.build-worker.outputs.rootfs_changed == 'true'
         uses: actions/download-artifact@v4
         with:
           name: renderops-rootfs-${{ github.sha }}
-          path: /tmp/renderops-rootfs-artifact
+          path: ${{ runner.temp }}/renderops-rootfs-artifact
       - name: Download pinned guest kernel
-        if: github.event_name == 'workflow_dispatch' && inputs.deploy_kernel
-        env:
-          AZURE_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
-          AZURE_STORAGE_KEY: ${{ secrets.BLOB_SECRET_KEY }}
-          BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
-        run: bash ops/worker/fetch-kernel.sh /tmp/renderops-kernel-artifact
+        if: needs.fetch-kernel.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: renderops-kernel-${{ github.sha }}
+          path: ${{ runner.temp }}/renderops-kernel-artifact
       - name: Download pinned jailer
-        run: bash ops/worker/fetch-firecracker.sh /tmp/renderops-jailer-artifact
+        run: bash ops/worker/fetch-firecracker.sh "$RUNNER_TEMP/renderops-jailer-artifact"
       - name: Deploy worker 1
         run: |
           args=()
-          if [ -f /tmp/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz ]; then
+          if [ -f "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz" ]; then
             args=(
-              /tmp/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz
-              /tmp/renderops-rootfs-artifact/rootfs-alpine.ext4.sha256
+              "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz"
+              "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.sha256"
             )
           fi
-          if [ -f /tmp/renderops-kernel-artifact/vmlinux ]; then
-            export KERNEL_FILE=/tmp/renderops-kernel-artifact/vmlinux
+          if [ -f "$RUNNER_TEMP/renderops-kernel-artifact/vmlinux" ]; then
+            export KERNEL_FILE="$RUNNER_TEMP/renderops-kernel-artifact/vmlinux"
             export KERNEL_RELEASE="$(sed -n 's/^KERNEL_RELEASE=//p' ops/worker/kernel.lock)"
             export KERNEL_SHA256="$(sed -n 's/^KERNEL_SHA256=//p' ops/worker/kernel.lock)"
           fi
-          export JAILER_FILE=/tmp/renderops-jailer-artifact/jailer
+          export JAILER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/jailer"
           export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
           export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"
           export JAILER_SHA256="$(sed -n 's/^JAILER_SHA256=//p' ops/worker/firecracker.lock)"
           WORKER_IMAGES="$(awk '!/^#/ && NF == 3 { printf "%s%s=%s@%s", sep, $1, $2, $3; sep = "," }' ops/worker/images.lock)"
           export WORKER_IMAGES
-          bash ops/worker/install.sh /tmp/renderops-worker-artifact/renderops-worker "${args[@]}"
+          bash ops/worker/install.sh "$RUNNER_TEMP/renderops-worker-artifact/renderops-worker" "${args[@]}"
         env:
           SSH_KEY: ${{ secrets.WORKER_SSH_KEY }}
-          SSH_HOST: ${{ secrets.WORKER_HOST }}
+          SSH_HOST: ${{ secrets.WORKER_1_HOST }}
           SSH_USER: ${{ secrets.WORKER_USER }}
           WORKER_MAX_SESSIONS: ${{ vars.WORKER_MAX_SESSIONS || '200' }}
           WORKER_CPU_OVERCOMMIT_RATIO: ${{ vars.WORKER_CPU_OVERCOMMIT_RATIO || '2' }}
@@ -453,15 +489,15 @@ jobs:
   # Worker 3 (vm-spawn-renderops-01, 10.0.0.10) keeps its sandbox data on local
   # NVMe (ops/worker/nvme-setup.sh) and has no public SSH, so it deploys from the
   # control plane's self-hosted runner inside the VNet. Off until the host is set
-  # up and the repo variable WORKER_3_ENABLED is 'true'. The runner has no az CLI,
-  # so a kernel deploy (deploy_kernel) can't target this job yet.
+  # up and the repo variable WORKER_3_ENABLED is 'true'.
   deploy-worker-3:
-    needs: [build-worker, deploy-worker-1]
+    needs: [build-worker, deploy-worker-1, fetch-kernel]
     if: >-
       always()
       && vars.WORKER_3_ENABLED == 'true'
       && needs.build-worker.result == 'success'
       && (needs.deploy-worker-1.result == 'success' || needs.deploy-worker-1.result == 'skipped')
+      && (needs.fetch-kernel.result == 'success' || needs.fetch-kernel.result == 'skipped')
       && (
         github.event_name == 'push'
         || github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-3')
@@ -483,11 +519,12 @@ jobs:
         with:
           name: renderops-rootfs-${{ github.sha }}
           path: ${{ runner.temp }}/renderops-rootfs-artifact
-      - name: Refuse a kernel deploy
-        if: github.event_name == 'workflow_dispatch' && inputs.deploy_kernel
-        run: |
-          echo "deploy_kernel needs the az CLI, which the control-plane runner doesn't have" >&2
-          exit 1
+      - name: Download pinned guest kernel
+        if: needs.fetch-kernel.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: renderops-kernel-${{ github.sha }}
+          path: ${{ runner.temp }}/renderops-kernel-artifact
       - name: Download pinned jailer
         run: bash ops/worker/fetch-firecracker.sh "$RUNNER_TEMP/renderops-jailer-artifact"
       - name: Deploy worker 3
@@ -498,6 +535,11 @@ jobs:
               "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz"
               "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.sha256"
             )
+          fi
+          if [ -f "$RUNNER_TEMP/renderops-kernel-artifact/vmlinux" ]; then
+            export KERNEL_FILE="$RUNNER_TEMP/renderops-kernel-artifact/vmlinux"
+            export KERNEL_RELEASE="$(sed -n 's/^KERNEL_RELEASE=//p' ops/worker/kernel.lock)"
+            export KERNEL_SHA256="$(sed -n 's/^KERNEL_SHA256=//p' ops/worker/kernel.lock)"
           fi
           export JAILER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/jailer"
           export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
