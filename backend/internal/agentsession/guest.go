@@ -20,6 +20,8 @@ import (
 //	  env            0600  model-access env + TMPDIR/GOTMPDIR/GOTOOLCHAIN
 //	  system.txt     0600  appended system prompt (platform text or fallback)
 //	  settings.json  0600  Claude Code --settings (claudeSettings)
+//	  tools.mjs      0600  spawn's MCP tool server (tools.go)
+//	  mcp.json       0600  Claude Code --mcp-config: only that server
 //	  turn.sh        0700  the turn wrapper
 //	  prompts/<seq>.jsonl  the turn's input for user message <seq>: one
 //	                       stream-json user message (text + images)
@@ -85,7 +87,9 @@ func shellQuote(value string) string {
 // has no CLAUDE.md. includeCoAuthoredBy false keeps Claude Code's
 // "Generated with Claude Code" and Co-Authored-By lines out of the agent's
 // commits and messages; the platform's PR body says where the PR came from.
-const claudeSettings = `{"includeCoAuthoredBy":false,"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}` + "\n"
+// permissions.allow lets spawn's own tools (tools.go) run in a headless turn,
+// which denies anything that would ask.
+const claudeSettings = `{"includeCoAuthoredBy":false,"permissions":{"allow":["` + askUserTool + `"]},"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}` + "\n"
 
 // setupScript writes the session's guest files (idempotent; env and
 // system.txt are rewritten on every claim, so a new grant takes effect at the
@@ -104,6 +108,8 @@ put() { printf %%s "$2" | base64 -d > "$1.tmp"; chmod "$3" "$1.tmp"; mv -f "$1.t
 put "$base/env" %s 600
 put "$base/system.txt" %s 600
 put "$base/settings.json" %s 600
+put "$base/tools.mjs" %s 600
+put "$base/mcp.json" %s 600
 put "$base/turn.sh" %s 700
 [ -f "$base/events.jsonl" ] || : > "$base/events.jsonl"
 if [ -f "$base/workspace.ok" ] && [ -d %s/.git ]; then echo "workspace ok"; else echo "workspace missing"; fi
@@ -112,7 +118,7 @@ end=$(grep -F '{"type":"spawn","event":"turn_end",' "$base/events.jsonl" | tail 
 if [ -n "$end" ]; then printf 'lastend %%s\n' "$end"; fi
 %s`,
 		shellQuote(p.Base), shellQuote(p.Tmp),
-		b64(env), b64(system), b64(claudeSettings), b64(turn),
+		b64(env), b64(system), b64(claudeSettings), b64(toolServer), b64(mcpConfig(p)), b64(turn),
 		shellQuote(p.Repo), printPublished))
 }
 
@@ -223,7 +229,7 @@ echo "$$" > "$base/turns/$seq/pid"
 if cd "$repo" 2>>"$base/stderr.log"; then
 	if ls "$HOME"/.claude/projects/*/"$sid.jsonl" >/dev/null 2>&1; then mode=--resume; else mode=--session-id; fi
 	if [ -f "$base/prompts/$seq.jsonl" ]; then
-		timeout "$turn_s" claude -p --input-format stream-json --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns %[6]d --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" <"$base/prompts/$seq.jsonl" >>"$ev" 2>>"$base/stderr.log"
+		timeout "$turn_s" claude -p --input-format stream-json --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns %[6]d --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" --mcp-config "$base/mcp.json" --strict-mcp-config <"$base/prompts/$seq.jsonl" >>"$ev" 2>>"$base/stderr.log"
 	else
 		timeout "$turn_s" claude -p "$(cat "$base/prompts/$seq.txt")" --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns %[6]d --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" </dev/null >>"$ev" 2>>"$base/stderr.log"
 	fi

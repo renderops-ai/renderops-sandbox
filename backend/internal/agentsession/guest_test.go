@@ -170,7 +170,7 @@ func TestScriptsAreValidShell(t *testing.T) {
 func TestTurnScriptInvocation(t *testing.T) {
 	script := turnScript(defaultPaths(testSessionID), testSessionID, 45*time.Minute)
 	for _, want := range []string{
-		`timeout "$turn_s" claude -p --input-format stream-json --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns 200 --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" <"$base/prompts/$seq.jsonl" >>"$ev" 2>>"$base/stderr.log"`,
+		`timeout "$turn_s" claude -p --input-format stream-json --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns 200 --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" --mcp-config "$base/mcp.json" --strict-mcp-config <"$base/prompts/$seq.jsonl" >>"$ev" 2>>"$base/stderr.log"`,
 		// A turn delivered before streaming input still runs.
 		`timeout "$turn_s" claude -p "$(cat "$base/prompts/$seq.txt")" --output-format stream-json --verbose "$mode" "$sid" --permission-mode auto --permission-prompts none --max-turns 200 --append-system-prompt-file "$base/system.txt" --settings "$base/settings.json" </dev/null >>"$ev" 2>>"$base/stderr.log"`,
 		"turn_s=2700",
@@ -247,7 +247,7 @@ func TestSetupScriptWritesPrivateFilesIdempotently(t *testing.T) {
 		if report.WorkspaceReady || report.Size != 0 || report.LastEnd != nil {
 			t.Fatalf("%s: first setup = %+v", sh, report)
 		}
-		for name, mode := range map[string]os.FileMode{"env": 0o600, "system.txt": 0o600, "settings.json": 0o600, "turn.sh": 0o700} {
+		for name, mode := range map[string]os.FileMode{"env": 0o600, "system.txt": 0o600, "settings.json": 0o600, "tools.mjs": 0o600, "mcp.json": 0o600, "turn.sh": 0o700} {
 			info, err := os.Stat(filepath.Join(g.paths.Base, name))
 			if err != nil || info.Mode().Perm() != mode {
 				t.Fatalf("%s: %s mode %v, err %v", sh, name, info.Mode().Perm(), err)
@@ -258,6 +258,9 @@ func TestSetupScriptWritesPrivateFilesIdempotently(t *testing.T) {
 		}
 		if g.read(filepath.Join(g.paths.Base, "system.txt")) != "system prompt\n" {
 			t.Fatalf("%s: system.txt", sh)
+		}
+		if g.read(filepath.Join(g.paths.Base, "tools.mjs")) != toolServer || g.read(filepath.Join(g.paths.Base, "mcp.json")) != mcpConfig(g.paths) {
+			t.Fatalf("%s: tool server files", sh)
 		}
 		if g.read(filepath.Join(g.paths.Base, "settings.json")) != claudeSettings {
 			t.Fatalf("%s: settings.json", sh)

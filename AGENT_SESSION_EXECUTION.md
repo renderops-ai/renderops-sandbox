@@ -121,7 +121,8 @@ turn's images as files, named in the prompt), `turns/<seq>/` (mkdir = start lock
 Turn wrapper (`setsid`, detached): `turn.pgid`, `turn_start` marker, then in `/workspace/repo`
 `timeout <45m> claude -p --input-format stream-json --output-format stream-json --verbose
 (--session-id|--resume) <sid> --permission-mode auto --permission-prompts none --max-turns 200
---append-system-prompt-file <system.txt> --settings <settings.json> <prompts/<seq>.jsonl >>events.jsonl`
+--append-system-prompt-file <system.txt> --settings <settings.json> --mcp-config <mcp.json> --strict-mcp-config
+<prompts/<seq>.jsonl >>events.jsonl`
 (streaming input, so a turn can carry images; Claude Code does not echo the input without
 `--replay-user-messages`), then a `turn_end {exit, reason}` marker (`interrupted`, `timeout`). A turn
 delivered as `prompts/<seq>.txt` by an older runner still runs as `claude -p "<prompt>" … </dev/null`.
@@ -142,6 +143,14 @@ Claude Code settings, each checked against Claude Code 2.1.296 (the agents image
   repository cannot turn it off.
 - `--permission-prompts none`: anything that would prompt (an MCP elicitation included) is denied
   locally instead of waiting for a host. `AskUserQuestion` is not offered in this `-p` invocation either way.
+- spawn's tools (`tools.go`): `tools.mjs` in the agent directory is a dependency-free MCP stdio server
+  (Node). `--mcp-config <mcp.json>` names only it and `--strict-mcp-config` ignores a repository's
+  `.mcp.json`; `permissions.allow` in `settings.json` lets its tools run in a headless turn. `ask_user
+  {question, options}` (2 to 4 options) only acknowledges and tells the agent to end its turn; the
+  decoder turns a call the tool accepted into a `question {text, options}` event, which the session page
+  shows with the options as buttons (a click sends the option as the user's reply). A refused call
+  publishes nothing. Checked against 2.1.296: the server connects, `mcp__spawn__ask_user` is listed, and
+  a repository's `.mcp.json` server is not loaded.
 
 Poll (args: cursor, ports signature): exit 10 when nothing changed; else size, wrapper alive
 (`/proc/<pid>/stat` not zombie, start time matches), last started turn, listening ports

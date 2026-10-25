@@ -218,6 +218,9 @@ type toolInput struct {
 		Content string `json:"content"`
 		Status  string `json:"status"`
 	} `json:"todos"`
+	// ask_user (tools.go)
+	Question string   `json:"question"`
+	Options  []string `json:"options"`
 }
 
 type toolResultMeta struct {
@@ -328,7 +331,7 @@ func (d *Decoder) assistantBlock(e *entry, b contentBlock) {
 			}
 		}
 		switch b.Name {
-		case "Bash", "Edit", "MultiEdit", "Write", "NotebookEdit":
+		case "Bash", "Edit", "MultiEdit", "Write", "NotebookEdit", askUserTool:
 			if b.ID == "" {
 				return
 			}
@@ -372,6 +375,14 @@ func (d *Decoder) toolResult(b contentBlock, meta *toolResultMeta) {
 }
 
 func (s *slot) resolved(d *Decoder, b contentBlock, meta *toolResultMeta) *Event {
+	if s.name == askUserTool {
+		// Only a question the tool accepted is shown: a denied or malformed
+		// call left the agent going, so there's nothing to answer.
+		if b.IsError {
+			return nil
+		}
+		return question(s.input)
+	}
 	if s.name == "Bash" {
 		text := resultText(b.Content)
 		payload := map[string]any{"cmd": clean(s.input.Command, maxCommandBytes)}
@@ -424,6 +435,9 @@ func (s *slot) resolved(d *Decoder, b contentBlock, meta *toolResultMeta) *Event
 }
 
 func (s *slot) unresolved(d *Decoder) *Event {
+	if s.name == askUserTool {
+		return nil // the tool answers at once; a turn that ended first asked nothing
+	}
 	if s.name == "Bash" {
 		return &Event{Type: "command", Actor: "agent", Payload: map[string]any{
 			"cmd":    clean(s.input.Command, maxCommandBytes),
