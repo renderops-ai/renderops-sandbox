@@ -251,6 +251,7 @@ func guestKernelVersion(path string) string {
 
 func main() {
 	setupLogger()
+	startProfiler() // off unless WORKER_PPROF_ADDR is set, see profiler.go
 
 	// Shared host bring-up (unpack+validate assets, provision networking/user,
 	// cgroup init, Firecracker manager). Identical to before — just extracted so
