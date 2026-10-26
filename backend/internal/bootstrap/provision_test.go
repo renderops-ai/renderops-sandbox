@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -87,6 +88,29 @@ func TestApplySandboxFirewallRunsTheScript(t *testing.T) {
 	err := applySandboxFirewall()
 	if err == nil || !strings.Contains(err.Error(), "sandbox firewall") || !strings.Contains(err.Error(), "syntax error") {
 		t.Fatalf("a failed apply must be an error that says what failed, got %v", err)
+	}
+}
+
+func TestSlotMountsOnceRejectsDoubledSlots(t *testing.T) {
+	slot := func(id, parent, ns, slot int) string {
+		return fmt.Sprintf("%d %d 0:4 net:[%d] /run/netns/fc-ns-%d rw shared:%d - nsfs nsfs rw\n", id, parent, ns, slot, 40+slot)
+	}
+	other := "34 27 0:28 / /run rw,nosuid,nodev shared:12 - tmpfs tmpfs rw\n" +
+		"60 34 0:28 /netns /run/netns rw,nosuid,nodev shared:12 - tmpfs tmpfs rw\n"
+	once := other + slot(256, 60, 4026532390, 0) + slot(93, 60, 4026532395, 1) + slot(95, 60, 4026532399, 10)
+	if !slotMountsOnce(once, 2) {
+		t.Fatal("slots 0 and 1 each attached once: want true")
+	}
+	// Worker-1, 2026-10-25: each slot also attached, hidden, on /run (parent 34).
+	doubled := once + slot(257, 34, 4026532390, 0)
+	if slotMountsOnce(doubled, 2) {
+		t.Fatal("slot 0 attached twice: want false")
+	}
+	if slotMountsOnce(once, 3) {
+		t.Fatal("slot 2 not attached (fc-ns-10 is not fc-ns-2): want false")
+	}
+	if slotMountsOnce("", 1) {
+		t.Fatal("no mounts: want false")
 	}
 }
 

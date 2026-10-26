@@ -173,7 +173,41 @@ func alreadyProvisioned(slotCount int) (uid, gid int, ok bool) {
 	if slotCount > 0 && exec.Command("nsenter", "--net=/var/run/netns/fc-ns-0", "--", "ip", "link", "show", SlotTAPName).Run() != nil {
 		return 0, 0, false
 	}
+	// A slot attached more than once can't be reused or torn down normally;
+	// provision.sh's teardown handles it (see there).
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil || !slotMountsOnce(string(mounts), slotCount) {
+		return 0, 0, false
+	}
 	return u, g, true
+}
+
+// slotMountPattern matches a slot namespace's mount point in /proc/self/mountinfo
+// (the fifth field), e.g. "… 0:4 net:[4026532390] /run/netns/fc-ns-0 rw …".
+var slotMountPattern = regexp.MustCompile(`^/run/netns/fc-ns-(\d+)$`)
+
+// slotMountsOnce reports whether mountinfo (/proc/self/mountinfo) shows every
+// slot 0..slotCount-1 attached exactly once. A slot made while /run/netns shared
+// /run's mount group is attached twice, once hidden under /run/netns.
+func slotMountsOnce(mountinfo string, slotCount int) bool {
+	count := make(map[int]int, slotCount)
+	for _, line := range strings.Split(mountinfo, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		if m := slotMountPattern.FindStringSubmatch(fields[4]); m != nil {
+			if i, err := strconv.Atoi(m[1]); err == nil {
+				count[i]++
+			}
+		}
+	}
+	for i := 0; i < slotCount; i++ {
+		if count[i] != 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // slotVethPattern matches a slot's host veth in `ip -o link show` output,

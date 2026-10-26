@@ -71,7 +71,6 @@ fi
 
 # ── 2. Clean up stale TAPs / vsock sockets / per-VM cgroups ───────────────────
 for tap in $(ip link show 2>/dev/null | grep -o 'fctap[0-9]*' | sort -u); do ip link delete "$tap" 2>/dev/null || true; done
-for ns in $(ip netns list 2>/dev/null | awk '/^fc-build-/{print $1}'); do ip netns del "$ns" 2>/dev/null || true; done
 rm -f "$SOCKET_DIR"/*.sock 2>/dev/null || true
 find /sys/fs/cgroup/sandbox -type d -name 'vm-*' -exec rmdir {} + 2>/dev/null || true
 
@@ -80,9 +79,35 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
 MAIN_IF=$(ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}')
 echo "[provision] outbound interface: ${MAIN_IF:-<none>}"
 
-# Tear down leftover slots by pattern (covers a previously-larger SLOT_COUNT).
-for ns in $(ip netns list 2>/dev/null | awk '/^fc-ns-/{print $1}'); do ip netns del "$ns" 2>/dev/null || true; done
+# Tear down every leftover slot and template-build namespace (covers a
+# previously-larger SLOT_COUNT). A namespace made while /run/netns shared /run's
+# mount group is attached twice: on the /run/netns bind and, hidden under it, on
+# /run itself. Neither `ip netns del` nor umount by path reaches the hidden one,
+# so its file can't be removed and the slot can't be rebuilt: that kept worker-1
+# down for ~18 hours (2026-10-25). Detaching the /run/netns bind first takes the
+# visible attachments with it and uncovers the hidden ones. Re-made below.
+if mountpoint -q /var/run/netns; then
+    umount -l /var/run/netns || { echo "[provision] ERROR: cannot detach /var/run/netns" >&2; exit 1; }
+fi
+# remove_netns detaches every attachment of a namespace file, then removes it.
+remove_netns() {
+    local path="/var/run/netns/$1" tries=0
+    while grep -q " /run/netns/$1 " /proc/self/mountinfo && [ "$tries" -lt 5 ]; do
+        umount -l "$path" 2>/dev/null || break
+        tries=$((tries + 1))
+    done
+    rm -f "$path" 2>/dev/null || true
+}
+for ns in $(ls /var/run/netns 2>/dev/null | grep -E '^fc-(ns|build)-' || true); do remove_netns "$ns"; done
 for veth in $(ip -o link show 2>/dev/null | grep -oE 'veth-fc-[0-9]+' | sort -u); do ip link del "$veth" 2>/dev/null || true; done
+# Fail loudly: a namespace that survived the teardown can't be rebuilt, and each
+# worker start would fail on it the same way.
+left=$( { grep -oE ' /run/netns/fc-(ns|build)-[^ ]+' /proc/self/mountinfo || true; ls /var/run/netns 2>/dev/null | grep -E '^fc-(ns|build)-' || true; } | sed -e 's|^ *||' -e 's|^/run/netns/||' | sort -u | tr '\n' ' ')
+if [ -n "${left// /}" ]; then
+    echo "[provision] ERROR: old network namespaces could not be removed: $left" >&2
+    grep -E ' /run/netns/fc-(ns|build)-' /proc/self/mountinfo >&2 || true
+    exit 1
+fi
 
 # Give /run/netns its own mount peer group before any slot netns is added. The
 # worker's systemd mount namespace makes /run shared, so the self-bind that
@@ -147,7 +172,7 @@ build_slot() {
 # teardown_slot removes a slot completely so it can be rebuilt cleanly.
 teardown_slot() {
     local i="$1"
-    ip netns del fc-ns-$i 2>/dev/null || true
+    remove_netns fc-ns-$i
     ip link del veth-fc-$i 2>/dev/null || true
 }
 

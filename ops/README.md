@@ -129,7 +129,7 @@ ORCHESTRATOR_BIND_IP
 ORCHESTRATOR_TOKEN
 WORKER_TOKEN
 ORCHESTRATOR_HEARTBEAT_TTL_SECONDS=30
-ORCHESTRATOR_CPU_OVERCOMMIT_RATIO=2
+ORCHESTRATOR_CPU_OVERCOMMIT_RATIO=4
 ORCHESTRATOR_MEMORY_OVERCOMMIT_RATIO=1
 ```
 
@@ -308,12 +308,13 @@ runtime cold-build fallback is for development.
 
 The worker derives network-slot capacity from physical vCPUs multiplied by
 `WORKER_CPU_OVERCOMMIT_RATIO`, capped by `WORKER_MAX_SESSIONS`. Do not manually
-maintain a separate static slot count.
+maintain a separate static slot count. CPU is over-committed 4x and memory not
+at all, as E2B does; keep the orchestrator's ratios the same as the workers'.
 
 Common controls:
 
 ```text
-WORKER_CPU_OVERCOMMIT_RATIO=2
+WORKER_CPU_OVERCOMMIT_RATIO=4
 WORKER_MEMORY_OVERCOMMIT_RATIO=1
 WORKER_MAX_SESSIONS=200
 MAX_CONCURRENT_PROVISIONS=8
