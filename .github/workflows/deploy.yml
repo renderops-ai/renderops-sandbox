@@ -265,7 +265,7 @@ jobs:
             cp ops/control-plane/docker-compose.aws.yml /opt/renderops/docker-compose.yml
             cp ops/control-plane/Caddyfile.aws /opt/renderops/Caddyfile
             # Replaced, not overwritten: the file is world-readable for the
-            # containers' non-root users, so the deploy group has no write on it.
+            # non-root users in the containers, so the deploy group cannot write it.
             install -m 0644 ops/aws/rds-ca-us-east-1.crt /opt/renderops/rds-ca.pem
             cd /opt/renderops
             docker compose config --quiet
