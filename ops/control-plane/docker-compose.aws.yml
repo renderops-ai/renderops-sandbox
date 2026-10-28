@@ -1,0 +1,152 @@
+# RenderOps control-plane stack on AWS (us-east-1): API, preview gateway,
+# dashboard and Caddy. Lives at /opt/renderops/docker-compose.yml on the AWS
+# control plane; the deploy-aws-control-plane job copies it there. CI pushes
+# images to GHCR; the box only pulls.
+#
+# Differences from the Azure stack (docker-compose.yml):
+# - Postgres is RDS, not a container. Every connection verifies the server's
+#   certificate against the RDS us-east-1 CA (rds-ca.pem, from ops/aws).
+# - The ALB terminates HTTPS with ACM certificates and sends plain HTTP to
+#   Caddy on port 80. Caddy only routes by hostname (Caddyfile.aws); it holds
+#   no certificates and needs no Cloudflare token.
+# - The API is also published on the private IP so workers reach it inside
+#   the VPC (CONTROL_PLANE_INTERNAL_URL).
+#
+# Secrets come from /opt/renderops/.env (see .env.aws.example).
+name: renderops
+
+x-rds-ca: &rds-ca
+  type: bind
+  source: ./rds-ca.pem
+  target: /etc/ssl/rds/ca.pem
+  read_only: true
+
+services:
+  control-plane:
+    image: ghcr.io/renderops-ai/control-plane:latest
+    restart: unless-stopped
+    environment:
+      PORT: "8081"
+      # Least-privilege app role (DML only); only platform-migrate uses the owner role.
+      DATABASE_URL: postgresql://${APP_DB_USER:-spawn_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@${DB_HOST:?DB_HOST is required}:5432/${DB_NAME:-spawndb}?sslmode=verify-full&sslrootcert=/etc/ssl/rds/ca.pem
+      ORCHESTRATOR_URL: ${ORCHESTRATOR_URL:?ORCHESTRATOR_URL is required}
+      ORCHESTRATOR_TOKEN: ${ORCHESTRATOR_TOKEN:?ORCHESTRATOR_TOKEN is required}
+      WORKER_TOKEN: ${WORKER_TOKEN:?WORKER_TOKEN is required}
+      TERMINAL_ALLOWED_ORIGINS: ${TERMINAL_ALLOWED_ORIGINS:?TERMINAL_ALLOWED_ORIGINS is required}
+      PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:?PREVIEW_DOMAIN is required}
+      SECRETS_ENCRYPTION_KEY: ${SECRETS_ENCRYPTION_KEY:-}
+      AGENT_RUNNER_ENABLED: ${AGENT_RUNNER_ENABLED:-}
+      PLATFORM_INTERNAL_URL: ${PLATFORM_INTERNAL_URL:-}
+      AGENT_WORKER_TOKEN: ${AGENT_WORKER_TOKEN:-}
+      AGENT_RUNNER_CONCURRENCY: ${AGENT_RUNNER_CONCURRENCY:-}
+      AGENT_TURN_TIMEOUT: ${AGENT_TURN_TIMEOUT:-}
+      UPLOADS_CONTAINER_NAME: ${UPLOADS_CONTAINER_NAME:-}
+      UPLOADS_BLOB_ACCOUNT: ${UPLOADS_BLOB_ACCOUNT:-}
+      UPLOADS_BLOB_KEY: ${UPLOADS_BLOB_KEY:-}
+      UPLOADS_MAX_BYTES: ${UPLOADS_MAX_BYTES:-}
+    volumes:
+      - *rds-ca
+    # Private IP only: workers send usage reports and model-relay calls here.
+    ports:
+      - "${CONTROL_PLANE_BIND_IP:?CONTROL_PLANE_BIND_IP is required}:8081:8081"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
+  preview-gateway:
+    image: ghcr.io/renderops-ai/control-plane:latest
+    entrypoint: ["preview-gateway"]
+    restart: unless-stopped
+    environment:
+      PORT: "8082"
+      PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:?PREVIEW_DOMAIN is required}
+      ORCHESTRATOR_URL: ${ORCHESTRATOR_URL:?ORCHESTRATOR_URL is required}
+      ORCHESTRATOR_TOKEN: ${ORCHESTRATOR_TOKEN:?ORCHESTRATOR_TOKEN is required}
+      WORKER_TOKEN: ${WORKER_TOKEN:?WORKER_TOKEN is required}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8082/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
+  platform:
+    image: ghcr.io/renderops-ai/platform:latest
+    restart: unless-stopped
+    environment:
+      # postgres.js verifies the certificate with Node's trust store, which
+      # NODE_EXTRA_CA_CERTS extends with the RDS CA. No sslrootcert here: the
+      # driver would send it to the server as a setting.
+      DATABASE_URL: postgresql://${APP_DB_USER:-spawn_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@${DB_HOST:?DB_HOST is required}:5432/${DB_NAME:-spawndb}?sslmode=verify-full
+      NODE_EXTRA_CA_CERTS: /etc/ssl/rds/ca.pem
+      BACKEND_URL: http://control-plane:8081
+      BACKEND_PUBLIC_URL: ${BACKEND_PUBLIC_URL:?BACKEND_PUBLIC_URL is required}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET is required}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:?BETTER_AUTH_URL is required}
+      # Better Auth Infrastructure (@better-auth/infra). Optional here: empty
+      # only disables its hosted dashboard and event endpoints.
+      BETTER_AUTH_API_KEY: ${BETTER_AUTH_API_KEY:-}
+      ORIGIN: ${BETTER_AUTH_URL:?BETTER_AUTH_URL is required}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+      GITHUB_APP_PRIVATE_KEY_BASE64: ${GITHUB_APP_PRIVATE_KEY_BASE64:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      SECRETS_ENCRYPTION_KEY: ${SECRETS_ENCRYPTION_KEY:-}
+      AGENT_SESSIONS_ENABLED: ${AGENT_SESSIONS_ENABLED:-}
+      AGENT_WORKER_TOKEN: ${AGENT_WORKER_TOKEN:-}
+      SLACK_CLIENT_ID: ${SLACK_CLIENT_ID:-}
+      SLACK_CLIENT_SECRET: ${SLACK_CLIENT_SECRET:-}
+      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      ADMIN_SLACK_CHANNEL: ${ADMIN_SLACK_CHANNEL:-}
+    volumes:
+      - *rds-ca
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    networks: [internal]
+
+  platform-migrate:
+    image: ghcr.io/renderops-ai/platform-migrate:latest
+    profiles: ["tools"]
+    environment:
+      # Migrations own the schema, so they use the owner role.
+      DATABASE_URL: postgresql://${MIGRATE_DB_USER:-spawn_owner}:${MIGRATE_DB_PASSWORD:?MIGRATE_DB_PASSWORD is required}@${DB_HOST:?DB_HOST is required}:5432/${DB_NAME:-spawndb}?sslmode=verify-full
+      NODE_EXTRA_CA_CERTS: /etc/ssl/rds/ca.pem
+    volumes:
+      - *rds-ca
+    networks: [internal]
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    # The ALB sends plain HTTP here; the security group admits only the ALB.
+    ports:
+      - "80:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    environment:
+      APP_HOST: ${APP_HOST:?APP_HOST is required}
+      API_HOST: ${API_HOST:?API_HOST is required}
+      PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:?PREVIEW_DOMAIN is required}
+    depends_on:
+      platform:
+        condition: service_started
+      preview-gateway:
+        condition: service_healthy
+    networks: [internal]
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  caddy-data:
+  caddy-config:

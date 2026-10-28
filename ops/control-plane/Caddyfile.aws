@@ -1,0 +1,41 @@
+# AWS control plane: the ALB terminates HTTPS (ACM certificates) and sends
+# plain HTTP to port 80. Caddy only routes by hostname; it never redirects to
+# HTTPS (the ALB already did) and holds no certificates. Hostnames come from
+# /opt/renderops/.env via docker-compose.aws.yml.
+{
+	auto_https off
+	servers {
+		# The ALB's nodes live in the VPC. Requests from them keep their
+		# X-Forwarded-For/-Proto/-Host, so the apps see the client's address
+		# and that the original request was HTTPS.
+		trusted_proxies static 10.0.0.0/16
+	}
+}
+
+:80 {
+	encode zstd gzip
+
+	@app host {$APP_HOST}
+	handle @app {
+		reverse_proxy platform:3000
+	}
+
+	@api host {$API_HOST}
+	handle @api {
+		reverse_proxy control-plane:8081
+	}
+
+	@preview host *.{$PREVIEW_DOMAIN}
+	handle @preview {
+		reverse_proxy preview-gateway:8082
+	}
+
+	# Anything else, including the ALB's health check (it sends the target's
+	# IP as Host). Only here, so /healthz on a sandbox preview reaches the
+	# sandbox.
+	handle {
+		@health path /healthz
+		respond @health "ok" 200
+		respond 404
+	}
+}

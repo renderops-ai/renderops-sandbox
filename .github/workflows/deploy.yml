@@ -10,6 +10,12 @@ name: Deploy
 #     the private network with a key held as a secret and installs the binary
 #     (Firecracker can't be containerized).
 # Path filters keep all three independently deployable.
+#
+# AWS (us-east-1) runs a second, separate stack: its own runners (labels
+# aws-control-plane, aws-orchestrator, aws-dashboard), RDS instead of the
+# Postgres container, and the ALB in front of Caddy. Its jobs (deploy-aws-*) run
+# only while the repo variable AWS_DEPLOY_ENABLED is 'true', from the same
+# images; the control-plane image is built for amd64 and arm64 (Graviton).
 
 on:
   push:
@@ -20,7 +26,7 @@ on:
         description: "Which server to deploy"
         default: "all"
         type: choice
-        options: [all, control-plane, orchestrator, worker, worker-1, worker-3]
+        options: [all, control-plane, orchestrator, worker, worker-1, worker-3, aws-control-plane, aws-orchestrator, aws-worker]
       rebuild_rootfs:
         description: "Build and roll out a new guest-agent rootfs"
         default: false
@@ -88,6 +94,7 @@ jobs:
               - 'backend/go.mod'
               - 'backend/go.sum'
               - 'ops/control-plane/**'
+              - 'ops/aws/**'
             orchestrator:
               - 'backend/internal/agent/**'
               - 'backend/internal/billing/**'
@@ -107,6 +114,7 @@ jobs:
               - 'backend/go.mod'
               - 'backend/go.sum'
               - 'ops/orchestrator/**'
+              - 'ops/aws/**'
             worker:
               - 'backend/internal/gitproxy/**'
               - 'backend/internal/modelproxy/**'
@@ -146,7 +154,7 @@ jobs:
   build-control-plane-image:
     needs: changes
     if: >-
-      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'control-plane')
+      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'control-plane' || inputs.target == 'aws-control-plane')
       || github.event_name == 'push' && needs.changes.outputs.control_plane == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -154,6 +162,9 @@ jobs:
       packages: write        # push to GHCR
     steps:
       - uses: actions/checkout@v4
+      # Go cross-compiles; QEMU only runs the arm64 runtime stage's apk/adduser.
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -165,6 +176,7 @@ jobs:
         with:
           context: ./backend
           file: ./backend/Dockerfile.controlplane
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ${{ env.CONTROL_PLANE_IMAGE }}:latest
@@ -183,6 +195,7 @@ jobs:
   # Pulls the freshly-pushed image and recreates ONLY the control-plane service.
   deploy-control-plane:
     needs: build-control-plane-image
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'control-plane'
     runs-on: [self-hosted, control-plane]
     environment: production
     permissions:
@@ -225,12 +238,62 @@ jobs:
           docker compose logs --tail=40 caddy || true
           exit 1
 
+  # AWS control plane (Graviton, label aws-control-plane): same image, the AWS
+  # compose file (RDS, no Postgres container) and Caddyfile (plain HTTP behind
+  # the ALB). Upstream Caddy: no certificates here, so no Cloudflare plugin.
+  deploy-aws-control-plane:
+    needs: build-control-plane-image
+    if: >-
+      vars.AWS_DEPLOY_ENABLED == 'true'
+      && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'aws-control-plane')
+    runs-on: [self-hosted, aws-control-plane]
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Synchronize and deploy control-plane
+        run: |
+          flock /opt/renderops/.deploy.lock bash -euc '
+            cp ops/control-plane/docker-compose.aws.yml /opt/renderops/docker-compose.yml
+            cp ops/control-plane/Caddyfile.aws /opt/renderops/Caddyfile
+            cp ops/aws/rds-ca-us-east-1.crt /opt/renderops/rds-ca.pem
+            cd /opt/renderops
+            docker compose config --quiet
+            docker compose pull control-plane preview-gateway caddy
+            docker compose up -d control-plane preview-gateway caddy
+            docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile || true
+          '
+      - name: Health check
+        working-directory: /opt/renderops
+        run: |
+          for i in $(seq 1 20); do
+            if docker compose exec -T control-plane wget -qO- http://127.0.0.1:8081/health >/dev/null 2>&1 \
+              && docker compose exec -T preview-gateway wget -qO- http://127.0.0.1:8082/health >/dev/null 2>&1 \
+              && curl -fsS -m 3 http://127.0.0.1/healthz >/dev/null 2>&1; then
+              echo "control-plane, preview-gateway and caddy healthy after ${i}s"; exit 0
+            fi
+            sleep 2
+          done
+          echo "control-plane stack did not become healthy:"
+          docker compose logs --tail=40 control-plane || true
+          docker compose logs --tail=40 preview-gateway || true
+          docker compose logs --tail=40 caddy || true
+          exit 1
+
   # ---- ORCHESTRATOR: multi-arch image -> GHCR -> dedicated private server ----
 
   build-orchestrator-image:
     needs: changes
     if: >-
-      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'orchestrator')
+      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'orchestrator' || inputs.target == 'aws-orchestrator')
       || github.event_name == 'push' && needs.changes.outputs.orchestrator == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -259,7 +322,9 @@ jobs:
 
   deploy-orchestrator:
     needs: build-orchestrator-image
-    if: vars.ORCHESTRATOR_DEPLOY_ENABLED == 'true'
+    if: >-
+      vars.ORCHESTRATOR_DEPLOY_ENABLED == 'true'
+      && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'orchestrator')
     runs-on: [self-hosted, orchestrator]
     environment: production
     permissions:
@@ -318,12 +383,84 @@ jobs:
           docker compose logs --tail=40 orchestrator || true
           exit 1
 
+  # AWS orchestrator (label aws-orchestrator). Its .env points DATABASE_URL at
+  # RDS with certificate verification and sets COMPOSE_FILE so every compose
+  # command includes docker-compose.aws.yml, which mounts the RDS CA.
+  deploy-aws-orchestrator:
+    needs: build-orchestrator-image
+    if: >-
+      vars.AWS_DEPLOY_ENABLED == 'true'
+      && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'aws-orchestrator')
+    runs-on: [self-hosted, aws-orchestrator]
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Synchronize and deploy orchestrator
+        run: |
+          flock /opt/renderops-orchestrator/.deploy.lock bash -euc '
+            cp ops/orchestrator/docker-compose.yml /opt/renderops-orchestrator/docker-compose.yml
+            cp ops/orchestrator/docker-compose.aws.yml /opt/renderops-orchestrator/docker-compose.aws.yml
+            cp ops/aws/rds-ca-us-east-1.crt /opt/renderops-orchestrator/rds-ca.pem
+            cd /opt/renderops-orchestrator
+            image="${{ env.ORCHESTRATOR_IMAGE }}:${{ github.sha }}"
+            cpu_overcommit="${{ vars.ORCHESTRATOR_CPU_OVERCOMMIT_RATIO || '4' }}"
+            test -f .env
+            test -w .env
+            grep -qx "COMPOSE_FILE=docker-compose.yml:docker-compose.aws.yml" .env || {
+              echo "/opt/renderops-orchestrator/.env must set COMPOSE_FILE=docker-compose.yml:docker-compose.aws.yml" >&2
+              exit 1
+            }
+            test -n "${cpu_overcommit}"
+            case "${cpu_overcommit}" in
+              *[!0-9.]*|*.*.*)
+                echo "invalid ORCHESTRATOR_CPU_OVERCOMMIT_RATIO: ${cpu_overcommit}" >&2
+                exit 1
+                ;;
+            esac
+            if grep -q "^ORCHESTRATOR_IMAGE=" .env; then
+              sed -i "s|^ORCHESTRATOR_IMAGE=.*|ORCHESTRATOR_IMAGE=${image}|" .env
+            else
+              printf "\nORCHESTRATOR_IMAGE=%s\n" "${image}" >> .env
+            fi
+            if grep -q "^ORCHESTRATOR_CPU_OVERCOMMIT_RATIO=" .env; then
+              sed -i "s|^ORCHESTRATOR_CPU_OVERCOMMIT_RATIO=.*|ORCHESTRATOR_CPU_OVERCOMMIT_RATIO=${cpu_overcommit}|" .env
+            else
+              printf "ORCHESTRATOR_CPU_OVERCOMMIT_RATIO=%s\n" "${cpu_overcommit}" >> .env
+            fi
+            export ORCHESTRATOR_IMAGE="${image}"
+            export ORCHESTRATOR_CPU_OVERCOMMIT_RATIO="${cpu_overcommit}"
+            docker compose config --quiet
+            docker compose pull orchestrator
+            docker compose up -d orchestrator
+          '
+      - name: Health check
+        working-directory: /opt/renderops-orchestrator
+        run: |
+          for i in $(seq 1 20); do
+            if docker compose exec -T orchestrator wget -qO- http://127.0.0.1:8090/health >/dev/null 2>&1; then
+              echo "orchestrator healthy after ${i}s"; exit 0
+            fi
+            sleep 2
+          done
+          echo "orchestrator did not become healthy:"
+          docker compose logs --tail=40 orchestrator || true
+          exit 1
+
   # ---- WORKERS: build once -> rolling SSH deploy across bare-metal hosts ----
 
   build-worker:
     needs: changes
     if: >-
-      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1' || inputs.target == 'worker-3')
+      github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1' || inputs.target == 'worker-3' || inputs.target == 'aws-worker')
       || github.event_name == 'push' && needs.changes.outputs.worker == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -389,7 +526,7 @@ jobs:
   fetch-kernel:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.deploy_kernel
-      && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1' || inputs.target == 'worker-3')
+      && (inputs.target == 'all' || inputs.target == 'worker' || inputs.target == 'worker-1' || inputs.target == 'worker-3' || inputs.target == 'aws-worker')
     runs-on: ubuntu-latest
     environment: production
     permissions:
@@ -557,6 +694,84 @@ jobs:
           WORKER_MEMORY_OVERCOMMIT_RATIO: ${{ vars.ORCHESTRATOR_MEMORY_OVERCOMMIT_RATIO || '1' }}
           WORKER_MAX_TERMINALS_PER_SANDBOX: ${{ vars.WORKER_MAX_TERMINALS_PER_SANDBOX || '8' }}
           CONTROL_PLANE_INTERNAL_URL: ${{ vars.CONTROL_PLANE_INTERNAL_URL || 'https://dev-api.renderops.com' }}
+          BLOB_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
+          BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
+          BLOB_SECRET_KEY: ${{ secrets.BLOB_SECRET_KEY }}
+          ROOTFS_VERSION: ${{ github.sha }}
+          # Templates are rebuilt on start, on local NVMe; wait up to 15 minutes.
+          WORKER_HEALTH_ATTEMPTS: '450'
+
+  # AWS worker 1 (i4i.metal, 10.0.2.146): sandbox data on the RAID0 of its local
+  # NVMe disks (nvme-setup.sh). Deployed over SSH from the AWS control plane's
+  # runner inside the VPC, like worker 3. Templates and checkpoints still use
+  # Azure Blob until the S3 store lands.
+  deploy-aws-worker:
+    needs: [build-worker, fetch-kernel]
+    if: >-
+      always()
+      && vars.AWS_DEPLOY_ENABLED == 'true'
+      && needs.build-worker.result == 'success'
+      && (needs.fetch-kernel.result == 'success' || needs.fetch-kernel.result == 'skipped')
+      && (
+        github.event_name == 'push'
+        || github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'aws-worker')
+      )
+    runs-on: [self-hosted, aws-control-plane]
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download worker binary
+        uses: actions/download-artifact@v4
+        with:
+          name: renderops-worker-${{ github.sha }}
+          path: ${{ runner.temp }}/renderops-worker-artifact
+      - name: Download guest rootfs
+        if: needs.build-worker.outputs.rootfs_changed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: renderops-rootfs-${{ github.sha }}
+          path: ${{ runner.temp }}/renderops-rootfs-artifact
+      - name: Download pinned guest kernel
+        if: needs.fetch-kernel.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: renderops-kernel-${{ github.sha }}
+          path: ${{ runner.temp }}/renderops-kernel-artifact
+      - name: Download pinned jailer
+        run: bash ops/worker/fetch-firecracker.sh "$RUNNER_TEMP/renderops-jailer-artifact"
+      - name: Deploy AWS worker 1
+        run: |
+          args=()
+          if [ -f "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz" ]; then
+            args=(
+              "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz"
+              "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.sha256"
+            )
+          fi
+          if [ -f "$RUNNER_TEMP/renderops-kernel-artifact/vmlinux" ]; then
+            export KERNEL_FILE="$RUNNER_TEMP/renderops-kernel-artifact/vmlinux"
+            export KERNEL_RELEASE="$(sed -n 's/^KERNEL_RELEASE=//p' ops/worker/kernel.lock)"
+            export KERNEL_SHA256="$(sed -n 's/^KERNEL_SHA256=//p' ops/worker/kernel.lock)"
+          fi
+          export JAILER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/jailer"
+          export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
+          export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"
+          export JAILER_SHA256="$(sed -n 's/^JAILER_SHA256=//p' ops/worker/firecracker.lock)"
+          WORKER_IMAGES="$(awk '!/^#/ && NF == 3 { printf "%s%s=%s@%s", sep, $1, $2, $3; sep = "," }' ops/worker/images.lock)"
+          export WORKER_IMAGES
+          bash ops/worker/install.sh "$RUNNER_TEMP/renderops-worker-artifact/renderops-worker" "${args[@]}"
+        env:
+          SSH_KEY: ${{ secrets.AWS_WORKER_1_SSH_KEY }}
+          SSH_HOST: ${{ secrets.AWS_WORKER_1_HOST }}
+          SSH_USER: ${{ secrets.AWS_WORKER_1_USER }}
+          WORKER_MAX_SESSIONS: ${{ vars.WORKER_MAX_SESSIONS || '200' }}
+          WORKER_CPU_OVERCOMMIT_RATIO: ${{ vars.WORKER_CPU_OVERCOMMIT_RATIO || '4' }}
+          WORKER_MEMORY_OVERCOMMIT_RATIO: ${{ vars.ORCHESTRATOR_MEMORY_OVERCOMMIT_RATIO || '1' }}
+          WORKER_MAX_TERMINALS_PER_SANDBOX: ${{ vars.WORKER_MAX_TERMINALS_PER_SANDBOX || '8' }}
+          # The AWS control plane's API on its private IP (http://10.0.1.185:8081).
+          CONTROL_PLANE_INTERNAL_URL: ${{ vars.AWS_CONTROL_PLANE_INTERNAL_URL }}
           BLOB_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
           BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
           BLOB_SECRET_KEY: ${{ secrets.BLOB_SECRET_KEY }}

@@ -1,0 +1,12 @@
+# AWS orchestrator override: Postgres is RDS, and DATABASE_URL in .env verifies
+# its certificate (sslmode=verify-full&sslrootcert=/etc/ssl/rds/ca.pem) against
+# the RDS us-east-1 CA mounted here. The AWS box's .env sets
+# COMPOSE_FILE=docker-compose.yml:docker-compose.aws.yml, so every compose
+# command there includes it.
+services:
+  orchestrator:
+    volumes:
+      - type: bind
+        source: ./rds-ca.pem
+        target: /etc/ssl/rds/ca.pem
+        read_only: true

@@ -13,6 +13,9 @@ GITHUB_ORG="${GITHUB_ORG:-renderops-ai}"
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-renderops-sandbox}"
 RUNNER_USER="${RUNNER_USER:-renderops-runner}"
 RUNNER_NAME="${RUNNER_NAME:-renderops-orchestrator}"
+# The AWS orchestrator registers as RUNNER_NAME=renderops-aws-orchestrator,
+# RUNNER_LABELS=aws-orchestrator, so Azure and AWS deploys never cross.
+RUNNER_LABELS="${RUNNER_LABELS:-orchestrator}"
 RUNNER_DIR="${RUNNER_DIR:-/opt/actions-runner-orchestrator}"
 DEPLOY_GROUP="${DEPLOY_GROUP:-renderops-deploy}"
 RUNNER_VERSION="${RUNNER_VERSION:-2.336.0}"
@@ -23,7 +26,7 @@ case "${RUNNER_ARCH:-$(uname -m)}" in
 		;;
 	aarch64 | arm64)
 		RUNNER_ARCH=arm64
-		: "${RUNNER_SHA256:?RUNNER_SHA256 is required for the arm64 runner archive}"
+		RUNNER_SHA256="${RUNNER_SHA256:-58b758e420b87093fbd4bfddd368074960053e2f1388f01848c82624b90f27d1}"
 		;;
 	*)
 		echo "unsupported runner architecture: ${RUNNER_ARCH:-$(uname -m)}" >&2
@@ -59,7 +62,7 @@ if [ ! -f "$RUNNER_DIR/.runner" ]; then
 		--url "https://github.com/$GITHUB_ORG/$GITHUB_REPOSITORY" \
 		--token "$RUNNER_TOKEN" \
 		--name "$RUNNER_NAME" \
-		--labels orchestrator \
+		--labels "$RUNNER_LABELS" \
 		--work _work \
 		--replace
 fi

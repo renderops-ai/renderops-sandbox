@@ -3,8 +3,9 @@
 # at /mnt/renderops-active. Runs at every boot (renderops-nvme.service), before
 # the worker; installed by setup.sh with NVME_DISK=1.
 #
-# Azure local NVMe ("Microsoft NVMe Direct Disk") is fast but not durable: it
-# survives a reboot and is wiped when the VM is stopped, resized or moved. So:
+# Local NVMe (Azure "Microsoft NVMe Direct Disk", AWS "Amazon EC2 NVMe Instance
+# Storage") is fast but not durable: it survives a reboot and is wiped when the
+# VM is stopped, resized or moved. So:
 #   already mounted                     -> nothing to do
 #   our filesystem found (plain reboot) -> mount it
 #   every local NVMe disk blank (wiped) -> RAID0 them, mkfs.xfs, mount
@@ -57,8 +58,9 @@ if blkid -L "$LABEL" >/dev/null 2>&1; then
 	exit 0
 fi
 
-# Local NVMe only, by model: Azure network disks show as "MSFT NVMe Accelerator".
-mapfile -t disks < <(lsblk -dnpo NAME,MODEL | awk '/Microsoft NVMe Direct Disk/ { print $1 }' | sort)
+# Local NVMe only, by model: network disks show as "MSFT NVMe Accelerator"
+# (Azure) or "Amazon Elastic Block Store" (AWS EBS).
+mapfile -t disks < <(lsblk -dnpo NAME,MODEL | awk '/Microsoft NVMe Direct Disk|Amazon EC2 NVMe Instance Storage/ { print $1 }' | sort)
 [ "${#disks[@]}" -gt 0 ] || die "no local NVMe disks found"
 for d in "${disks[@]}"; do
 	# Blank: no partitions, no array on top, no filesystem or RAID signature.
