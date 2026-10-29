@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,8 +17,21 @@ type Client struct {
 	pool *pgxpool.Pool
 }
 
+// defaultMaxConns sizes each service's pool. pgxpool's own default,
+// max(4, CPUs), gave the control plane and orchestrator 4 connections: under
+// load, requests queued for one while RDS sat mostly idle (load test, Oct
+// 2026). A pool_max_conns in the URL still wins.
+const defaultMaxConns = 32
+
 func NewClient(ctx context.Context, databaseURL string) (*Client, error) {
-	pool, err := pgxpool.New(ctx, databaseURL)
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse postgres url: %w", err)
+	}
+	if !strings.Contains(databaseURL, "pool_max_conns") {
+		config.MaxConns = defaultMaxConns
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("create postgres pool: %w", err)
 	}

@@ -11,6 +11,7 @@ import (
 
 	"backend/internal/metering"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -248,47 +249,75 @@ func (c *Client) InsertSandboxLog(ctx context.Context, entry SandboxLog) {
 	}
 }
 
+// AccrueUsageMeters stores a whole report in one statement: a round trip per
+// sample held a pool connection for the length of the report, and group commit
+// on the workers makes reports larger. Only the sandbox's placed worker may
+// report its usage (the join on host_id), and GREATEST keeps a retried sample
+// from counting twice. Samples repeating a sandbox and minute are folded with
+// max first, because one statement cannot update the same row twice.
 func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sample) error {
-	tx, err := c.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin usage meter batch: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
+	// Ids are parsed here so the join uses the sandboxes primary key; one
+	// malformed id would otherwise fail the whole statement.
+	valid := make([]metering.Sample, 0, len(samples))
 	for _, sample := range samples {
-		tag, execErr := tx.Exec(ctx, `
-			INSERT INTO usage_meters (
-				user_id,sandbox_id,billing_model,bucket,
-				vcpu_seconds,ram_gb_seconds,disk_gb_seconds
+		id, err := uuid.Parse(sample.SandboxID)
+		if err != nil {
+			slog.Warn(
+				"rejected usage sample with malformed sandbox id",
+				"sandbox_id", sample.SandboxID,
+				"worker_id", sample.WorkerID,
 			)
-			SELECT
-				s.user_id,s.id,s.billing_model,$3,$4,$5,$6
-			FROM sandboxes s
-			WHERE s.id::text=$1 AND s.host_id=$2
-			ON CONFLICT (sandbox_id,bucket) DO UPDATE SET
-				vcpu_seconds=GREATEST(usage_meters.vcpu_seconds,EXCLUDED.vcpu_seconds),
-				ram_gb_seconds=GREATEST(usage_meters.ram_gb_seconds,EXCLUDED.ram_gb_seconds),
-				disk_gb_seconds=GREATEST(usage_meters.disk_gb_seconds,EXCLUDED.disk_gb_seconds)`,
-			sample.SandboxID,
-			sample.WorkerID,
-			sample.Bucket,
-			sample.VCPUSeconds,
-			sample.RAMGBSeconds,
-			sample.DiskGBSeconds,
-		)
-		if execErr != nil {
-			return fmt.Errorf("accrue usage meter for sandbox %s: %w", sample.SandboxID, execErr)
+			continue
 		}
-		if tag.RowsAffected() == 0 {
+		sample.SandboxID = id.String()
+		valid = append(valid, sample)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	body, err := json.Marshal(valid)
+	if err != nil {
+		return fmt.Errorf("encode usage meter batch: %w", err)
+	}
+
+	rows, err := c.pool.Query(ctx, `
+		INSERT INTO usage_meters (
+			user_id,sandbox_id,billing_model,bucket,
+			vcpu_seconds,ram_gb_seconds,disk_gb_seconds
+		)
+		SELECT
+			s.user_id,s.id,s.billing_model,u.bucket,
+			max(u.vcpu_seconds),max(u.ram_gb_seconds),max(u.disk_gb_seconds)
+		FROM jsonb_to_recordset($1::jsonb) AS u(
+			sandbox_id uuid,worker_id text,bucket timestamptz,
+			vcpu_seconds float8,ram_gb_seconds float8,disk_gb_seconds float8
+		)
+		JOIN sandboxes s ON s.id=u.sandbox_id AND s.host_id=u.worker_id
+		GROUP BY s.id,u.bucket
+		ON CONFLICT (sandbox_id,bucket) DO UPDATE SET
+			vcpu_seconds=GREATEST(usage_meters.vcpu_seconds,EXCLUDED.vcpu_seconds),
+			ram_gb_seconds=GREATEST(usage_meters.ram_gb_seconds,EXCLUDED.ram_gb_seconds),
+			disk_gb_seconds=GREATEST(usage_meters.disk_gb_seconds,EXCLUDED.disk_gb_seconds)
+		RETURNING sandbox_id::text`, body)
+	if err != nil {
+		return fmt.Errorf("accrue usage meter batch: %w", err)
+	}
+	stored, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("accrue usage meter batch: %w", err)
+	}
+	accepted := make(map[string]bool, len(stored))
+	for _, id := range stored {
+		accepted[id] = true
+	}
+	for _, sample := range valid {
+		if !accepted[sample.SandboxID] {
 			slog.Warn(
 				"rejected usage sample from non-owning worker",
 				"sandbox_id", sample.SandboxID,
 				"worker_id", sample.WorkerID,
 			)
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit usage meter batch: %w", err)
 	}
 	return nil
 }
