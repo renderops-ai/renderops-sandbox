@@ -59,7 +59,8 @@ func (f *FireCrackerManager) exitHandler() func(string, ExitInfo) {
 }
 
 // watch waits for the VM's Firecracker process in the background: the one
-// place that calls cmd.Wait for a running VM. When the process ends while no
+// place that calls cmd.Wait for a running VM (through waitProcess, which on
+// Linux holds no thread while it waits). When the process ends while no
 // teardown is stopping it, the exit handler is told.
 func (f *FireCrackerManager) watch(vm *MicroVM) {
 	if vm.Process == nil || vm.Process.Process == nil {
@@ -69,7 +70,7 @@ func (f *FireCrackerManager) watch(vm *MicroVM) {
 	exited := make(chan struct{})
 	vm.exited = exited
 	go func() {
-		err := cmd.Wait()
+		err := waitProcess(cmd)
 		vm.exitInfo = exitInfoFrom(cmd.ProcessState, err)
 		close(exited)
 		if vm.stopping.Load() {

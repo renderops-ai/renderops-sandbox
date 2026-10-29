@@ -21,7 +21,9 @@ RestartSec=3
 # bounded pause workers enough time before systemd escalates to SIGKILL.
 KillSignal=SIGTERM
 TimeoutStopSec=6min
-LimitNOFILE=65536
+# ~6 open files per running VM (vsock connections, sockets, logs): 1,999 VMs
+# held 11,958. 65536 would cap a worker near 10,000 VMs.
+LimitNOFILE=1048576
 # Containment for the worker process itself (2026-10-19 audit). Sandboxes run
 # in their own cgroups (/sys/fs/cgroup/sandbox/tenant-*), so these don't
 # limit them. No MemoryMax: the worker writes multi-GB snapshot files, and
