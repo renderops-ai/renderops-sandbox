@@ -8,6 +8,10 @@ import * as api from './api.js';
 export const lifecycleMs = new Trend('sandbox_lifecycle_ms', true);
 export const lifecycleOK = new Rate('sandbox_lifecycle_ok');
 
+// Command output arrives with trailing newlines ("ok\n\n" for `echo ok`);
+// checks compare it trimmed.
+const out = (s) => (s == null ? null : String(s).trim());
+
 // quick: create, one command, delete. The unit of the ramp and spike tests.
 export function quick(key, holdS) {
 	const started = Date.now();
@@ -16,7 +20,7 @@ export function quick(key, holdS) {
 		lifecycleOK.add(false);
 		return;
 	}
-	let good = api.exec(key, id, 'echo ok') === 'ok\n';
+	let good = out(api.exec(key, id, 'echo ok')) === 'ok';
 	if (holdS > 0) sleep(holdS);
 	good = api.destroy(key, id) && good;
 	lifecycleMs.add(Date.now() - started);
@@ -42,18 +46,20 @@ export function realistic(key) {
 		good = good && Boolean(passed);
 	};
 
-	check(api.run(key, id, 'python', 'print(sum(range(1000)))') === '499500\n');
+	check(out(api.run(key, id, 'python', 'print(sum(range(1000)))')) === '499500');
 	const marker = `k6-${__VU}-${__ITER}-${Date.now()}`;
 	check(api.writeFile(key, id, `/workspace/${marker}.txt`, marker));
 	check(api.readFile(key, id, `/workspace/${marker}.txt`) === marker);
 	// The internet through the slot's NAT, DNS included.
 	check(
-		api.run(
-			key,
-			id,
-			'python',
-			'import urllib.request\nprint(urllib.request.urlopen("https://example.com", timeout=15).status)',
-		) === '200\n',
+		out(
+			api.run(
+				key,
+				id,
+				'python',
+				'import urllib.request\nprint(urllib.request.urlopen("https://example.com", timeout=15).status)',
+			),
+		) === '200',
 	);
 	sleep(between(5, 20)); // a user or agent thinking
 

@@ -57,7 +57,7 @@ if [ "$test" = smoke ]; then
 	# One tiny run of each: proves the scripts, keys and API work end to end.
 	run ramp.js -e RATES=1 -e STEP=10s -e RAMP=5s -e VUS=5 -e MAX_VUS=10 "$@" || status=$?
 	run spike.js -e SANDBOXES=3 -e HOLD=2 "$@" || status=$?
-	run mix.js -e SESSIONS_PER_S=1 -e DURATION=20s -e VUS=5 -e MAX_VUS=40 "$@" || status=$?
+	run mix.js -e SESSIONS_PER_S=1 -e DURATION=20s -e VUS=40 -e MAX_VUS=80 "$@" || status=$?
 else
 	run "$test.js" "$@" || status=$?
 fi
