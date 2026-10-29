@@ -93,9 +93,7 @@ func (r *Reporter) run() {
 				}
 			}
 			if command.flush != nil {
-				var err error
-				pending, err = r.flushAll(pending)
-				command.flush <- err
+				pending = r.flushTogether(pending, command.flush)
 			}
 		case <-ticker.C:
 			pending, _ = r.flush(pending)
@@ -134,6 +132,29 @@ func (r *Reporter) flush(pending []Sample) ([]Sample, error) {
 	}
 	copy(pending, pending[count:])
 	return pending[:len(pending)-count], nil
+}
+
+// flushTogether is group commit: every delete flushes, and one submit serves
+// all the flushes already queued instead of one submit each, which capped
+// deletes at about one per control-plane round trip. Only the commands queued
+// now are taken, and each flush's samples were queued before it, so the submit
+// still holds everything recorded before each of those Flush calls.
+func (r *Reporter) flushTogether(pending []Sample, first chan error) []Sample {
+	waiters := []chan error{first}
+	for queued := len(r.input); queued > 0; queued-- {
+		command := <-r.input
+		if command.sample != nil {
+			pending = append(pending, *command.sample)
+		}
+		if command.flush != nil {
+			waiters = append(waiters, command.flush)
+		}
+	}
+	pending, err := r.flushAll(pending)
+	for _, waiter := range waiters {
+		waiter <- err
+	}
+	return pending
 }
 
 func (r *Reporter) flushAll(pending []Sample) ([]Sample, error) {
