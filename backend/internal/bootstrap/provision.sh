@@ -19,6 +19,18 @@ TEMPLATE_HOST_IP="172.16.0.1"   # every slot's TAP; matches the guest's baked-in
 SLOT_TAP="${SLOT_TAP:?SLOT_TAP required}"             # same TAP name in every slot (bootstrap.SlotTAPName)
 SLOT_TAP_MAC="${SLOT_TAP_MAC:?SLOT_TAP_MAC required}" # and the same host-side MAC (bootstrap.SlotTAPMAC)
 
+# Slot i's veth pair is 10.(66 + i/256).(i % 256).1 (host) / .2 (slot), and the
+# host side is in the host's routing table. SLOT_NET, the source range the host
+# masquerades to the internet, must cover every slot, and no network the host
+# talks to (VPC/VNet, peerings, VPNs) may use any of it. 10.64.0.0/10 spans
+# 10.64-10.127: slots 0..15871 (10.127.255.x).
+SLOT_NET="10.64.0.0/10"
+MAX_SLOT_COUNT=15872
+if [ "$SLOT_COUNT" -gt "$MAX_SLOT_COUNT" ]; then
+    echo "[provision] ERROR: SLOT_COUNT=$SLOT_COUNT is more than the $MAX_SLOT_COUNT slots that fit in $SLOT_NET" >&2
+    exit 1
+fi
+
 echo "[provision] root=$ROOT slots=$SLOT_COUNT user=$FC_USER"
 
 # ── 0. Ensure host tooling (fresh-VM friendly) ───────────────────────────────
@@ -138,7 +150,7 @@ table inet fc {
 	}
 	chain postrouting {
 		type nat hook postrouting priority srcnat;
-		ip saddr 10.66.0.0/16 oifname "$MAIN_IF" masquerade
+		ip saddr $SLOT_NET oifname "$MAIN_IF" masquerade
 	}
 }
 NFT
@@ -146,7 +158,7 @@ NFT
 # build_slot fully provisions one slot: netns fc-ns-i, TAP $SLOT_TAP (the same
 # name, MAC and 172.16.0.1/30 in every slot, as templates are built with, so a
 # restore needs no rename or reconfig), veth-fc-i (host) <-> veth-ns-i
-# (10.66.x.y), default route, and the in-ns masquerade.
+# (10.66.x.y upwards, inside SLOT_NET), default route, and the in-ns masquerade.
 build_slot() {
     local i="$1"
     local H_IP="10.$((66 + i/256)).$((i % 256)).1"

@@ -3,6 +3,9 @@ package bootstrap
 import (
 	"errors"
 	"fmt"
+	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -88,6 +91,52 @@ func TestApplySandboxFirewallRunsTheScript(t *testing.T) {
 	err := applySandboxFirewall()
 	if err == nil || !strings.Contains(err.Error(), "sandbox firewall") || !strings.Contains(err.Error(), "syntax error") {
 		t.Fatalf("a failed apply must be an error that says what failed, got %v", err)
+	}
+}
+
+// slotVethIPs mirrors provision.sh's build_slot: slot i's host and slot veth
+// addresses.
+func slotVethIPs(i int) (host, slot net.IP) {
+	return net.IPv4(10, byte(66+i/256), byte(i%256), 1), net.IPv4(10, byte(66+i/256), byte(i%256), 2)
+}
+
+func TestSlotNetCoversEverySlotAndNotTheVNet(t *testing.T) {
+	value := func(name string) string {
+		m := regexp.MustCompile(`(?m)^` + name + `="?([^"\s]+)"?$`).FindStringSubmatch(provisionScript)
+		if m == nil {
+			t.Fatalf("provision.sh does not set %s", name)
+		}
+		return m[1]
+	}
+	_, slotNet, err := net.ParseCIDR(value("SLOT_NET"))
+	if err != nil {
+		t.Fatalf("SLOT_NET: %v", err)
+	}
+	maxSlots, err := strconv.Atoi(value("MAX_SLOT_COUNT"))
+	if err != nil {
+		t.Fatalf("MAX_SLOT_COUNT: %v", err)
+	}
+	if !strings.Contains(provisionScript, `ip saddr $SLOT_NET oifname "$MAIN_IF" masquerade`) {
+		t.Fatal("the internet masquerade must cover SLOT_NET, or slots outside it lose internet")
+	}
+	// Slots past 255 left 10.66.0.0/16, the old masquerade range, and silently
+	// lost internet; every slot up to the limit must be inside SLOT_NET.
+	for _, i := range []int{0, 255, 256, 2559, maxSlots - 1} {
+		host, slot := slotVethIPs(i)
+		if !slotNet.Contains(host) || !slotNet.Contains(slot) {
+			t.Errorf("slot %d (%s/%s) is outside SLOT_NET %s", i, host, slot, slotNet)
+		}
+	}
+	if host, _ := slotVethIPs(maxSlots); slotNet.Contains(host) {
+		t.Errorf("MAX_SLOT_COUNT %d is lower than SLOT_NET allows (slot %d is %s)", maxSlots, maxSlots, host)
+	}
+	// The slots' host-side addresses are routes on the host, so SLOT_NET must
+	// stay clear of the networks the workers live in (Azure VNet and AWS VPC).
+	for _, vnet := range []string{"10.0.0.0/16"} {
+		_, n, _ := net.ParseCIDR(vnet)
+		if slotNet.Contains(n.IP) || n.Contains(slotNet.IP) {
+			t.Errorf("SLOT_NET %s overlaps the host network %s", slotNet, vnet)
+		}
 	}
 }
 

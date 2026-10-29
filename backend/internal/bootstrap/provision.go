@@ -32,8 +32,9 @@ const (
 // sandboxBlockedDestinations are the addresses no sandbox may reach. A sandbox
 // gets the public internet and nothing else: not the VNet (control plane,
 // Postgres, the orchestrator, other workers), not other slots on this host
-// (10.66.0.0/16), not loopback, not Azure's metadata service (169.254.169.254)
-// or wireserver (168.63.129.16), and not CGNAT, multicast or reserved space.
+// (10.64.0.0/10, provision.sh's SLOT_NET), not loopback, not Azure's metadata
+// service (169.254.169.254) or wireserver (168.63.129.16), and not CGNAT,
+// multicast or reserved space.
 // Its model and git proxies listen on 172.16.0.1 inside its own netns (see
 // slotnet.Listen), so they never cross the host and stay reachable.
 const sandboxBlockedDestinations = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, " +

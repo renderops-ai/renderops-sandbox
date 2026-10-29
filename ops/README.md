@@ -324,6 +324,14 @@ WORKER_MAX_TERMINALS_PER_SANDBOX=8
 The orchestrator and worker ratios must agree. Memory should not be
 overcommitted without an explicit workload policy and measured OOM behavior.
 
+Slot addresses: slot `i`'s host-side veth is `10.(66 + i/256).(i % 256).1`, a
+route in the worker's own routing table, and the host NATs `10.64.0.0/10`
+(`SLOT_NET` in `backend/internal/bootstrap/provision.sh`) to the internet. So a
+worker holds at most 15,872 slots, and **no network a worker talks to (VPC or
+VNet subnets, peerings, VPNs) may use any address in `10.64.0.0`–
+`10.127.255.255`**: the host would route that traffic into a sandbox's slot.
+Our networks are `10.0.0.0/16` on both Azure and AWS.
+
 `AGENT_BUSY_GRACE` (default `15m`, a Go duration; `0` turns it off): an idle
 sandbox whose agent state file says `working` and was updated within this
 window is not auto-paused (see "Agent State" in API.md). Unset means the
