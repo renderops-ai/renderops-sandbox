@@ -6,17 +6,20 @@
 //   k6 run -e API_KEYS=... [-e SESSIONS_PER_S=3] [-e DURATION=3h] soak.js
 import exec from 'k6/execution';
 import * as api from './lib/api.js';
+import { cloud } from './lib/cloud.js';
 import { realistic } from './lib/flows.js';
 
 export const options = {
+	cloud: cloud('soak'),
 	scenarios: {
 		soak: {
 			executor: 'constant-arrival-rate',
 			rate: Number(__ENV.SESSIONS_PER_S || 3),
 			timeUnit: '1s',
 			duration: __ENV.DURATION || '3h',
-			preAllocatedVUs: Number(__ENV.VUS || 200),
-			maxVUs: Number(__ENV.MAX_VUS || 2000),
+			preAllocatedVUs: Number(__ENV.VUS || 150),
+			// ~40 s per session: 3/s keeps ~120 in flight.
+			maxVUs: Number(__ENV.MAX_VUS || 400),
 		},
 	},
 	thresholds: {

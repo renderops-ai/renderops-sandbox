@@ -6,17 +6,20 @@
 //   k6 run -e API_KEYS=... [-e SESSIONS_PER_S=5] [-e DURATION=10m] mix.js
 import exec from 'k6/execution';
 import * as api from './lib/api.js';
+import { cloud } from './lib/cloud.js';
 import { realistic } from './lib/flows.js';
 
 export const options = {
+	cloud: cloud('mix'),
 	scenarios: {
 		mix: {
 			executor: 'constant-arrival-rate',
 			rate: Number(__ENV.SESSIONS_PER_S || 5),
 			timeUnit: '1s',
 			duration: __ENV.DURATION || '10m',
-			preAllocatedVUs: Number(__ENV.VUS || 300),
-			maxVUs: Number(__ENV.MAX_VUS || 3000),
+			preAllocatedVUs: Number(__ENV.VUS || 250),
+			// ~40 s per session: 5/s keeps ~200 in flight.
+			maxVUs: Number(__ENV.MAX_VUS || 600),
 		},
 	},
 	thresholds: {

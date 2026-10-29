@@ -8,6 +8,7 @@
 //   k6 run -e API_KEYS=... [-e RATES=10,25,50,100,200] [-e STEP=2m] ramp.js
 import exec from 'k6/execution';
 import * as api from './lib/api.js';
+import { cloud } from './lib/cloud.js';
 import { quick } from './lib/flows.js';
 
 const RATES = (__ENV.RATES || '10,25,50,100,200').split(',').map(Number);
@@ -42,13 +43,15 @@ for (const rate of RATES) {
 }
 
 export const options = {
+	cloud: cloud('ramp'),
 	scenarios: {
 		ramp: {
 			executor: 'ramping-arrival-rate',
 			startRate: 1,
 			timeUnit: '1s',
 			preAllocatedVUs: Number(__ENV.VUS || 200),
-			maxVUs: Number(__ENV.MAX_VUS || 5000),
+			// ~2 s per lifecycle: 200/s needs ~400 VUs in flight.
+			maxVUs: Number(__ENV.MAX_VUS || 600),
 			stages,
 		},
 	},

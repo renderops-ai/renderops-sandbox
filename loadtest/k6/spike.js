@@ -6,12 +6,14 @@
 //   k6 run -e API_KEYS=... [-e SANDBOXES=1000] [-e HOLD=30] spike.js
 import exec from 'k6/execution';
 import * as api from './lib/api.js';
+import { cloud } from './lib/cloud.js';
 import { quick } from './lib/flows.js';
 
 const SANDBOXES = Number(__ENV.SANDBOXES || 1000);
 const HOLD = Number(__ENV.HOLD || 30);
 
 export const options = {
+	cloud: cloud('spike'),
 	scenarios: {
 		spike: {
 			// Every VU is initialised before the scenario starts, then all start

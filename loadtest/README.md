@@ -32,24 +32,46 @@ Pass criteria are the thresholds at the top of each script (for example create
 p95 under 3 s and under 1% failed requests per ramp step). The highest ramp
 step that passes is the stack's capacity.
 
+## How much load
+
+k6 VUs are requests in flight at once, so each test's VU need follows from its
+shape (defaults; every one is an `-e` override):
+
+| Test | Target | VUs |
+|---|---|---|
+| ramp | up to 200 lifecycles/s (~2 s each) | ~400 (`MAX_VUS` 600) |
+| spike | 1,000 creates at once, then 2,000 | = `SANDBOXES` |
+| mix | 5 sessions/s (~40 s each) | ~200 (`MAX_VUS` 600) |
+| soak | 3 sessions/s for 3 h | ~120 (`MAX_VUS` 400) |
+
 ## Running
 
-Load generator: an EC2 instance in the same region (us-east-1), not a laptop,
-so the generator's own network and CPU are never the bottleneck. 8 vCPUs
-handle thousands of VUs. Install k6 (https://grafana.com/docs/k6/latest/set-up/install-k6/),
-copy this directory, then:
+`run-k6.sh <mode> <test>` runs one test (or `smoke`: each test, tiny) and then
+`cleanup.js`. The same scripts run three ways, chosen per run, so no test
+depends on one provider's limits:
+
+| Mode | Load comes from | Results |
+|---|---|---|
+| `local` | this machine (k6 CLI) | HTML report + JSON summary in `loadtest/results/` |
+| `stream` | this machine | streamed to Grafana Cloud k6 (counted at 75% of cloud VUh) |
+| `cloud` | Grafana Cloud k6, Ashburn (`LOAD_ZONE`) | Grafana Cloud k6 |
+
+Grafana Cloud's free plan has 500 VU-hours a month and per-test VU caps shown
+under Performance > Settings > Stack limits; runs above them (big spikes, the
+soak) go `local` from a machine in us-east-1, so the generator's own network
+and CPU are never the bottleneck (8 vCPUs handle thousands of VUs).
 
 ```bash
-export API_KEYS='ro_live_...,ro_live_...'   # test accounts; never commit keys
-cd loadtest/k6
-# A live HTML report next to the console summary:
-export K6_WEB_DASHBOARD=true K6_WEB_DASHBOARD_EXPORT=report-ramp.html
-k6 run --summary-export summary-ramp.json ramp.js
-k6 run cleanup.js
+# once: install k6, and for stream/cloud store the Grafana token
+k6 cloud login --token <grafana-token>
+export K6_CLOUD_PROJECT_ID=<project id>      # stream/cloud only
+
+loadtest/run-k6.sh local smoke                # asks for the API key (hidden)
+loadtest/run-k6.sh cloud ramp
+loadtest/run-k6.sh local spike -e SANDBOXES=2000
 ```
 
-Order for a full round: a 1-VU smoke run of each script, then ramp, spike,
-mix, and soak last. Run `cleanup.js` after every test.
+Order for a full round: smoke, then ramp, spike, mix, and soak last.
 
 During each run, sample the worker (`sudo bash monitor-worker.sh > worker.csv`
 on the worker host) and note the start and end times so RDS (CPU, database
