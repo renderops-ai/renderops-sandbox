@@ -549,6 +549,8 @@ type fakeSessionService struct {
 	execTimeouts  []int    // timeoutSec of each Exec call
 	quietCommands []string // command of each ExecQuiet call
 	destroyReason string
+	destroying    map[string]string // id -> owner of a row whose destroy failed partway
+	destroyErr    error
 }
 
 func newFakeSessionService() *fakeSessionService {
@@ -643,11 +645,25 @@ func (f *fakeSessionService) Destroy(ctx context.Context, sessionID string) erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.destroyReason = exitreason.From(ctx)
+	if f.destroyErr != nil {
+		return f.destroyErr
+	}
+	if _, ok := f.destroying[sessionID]; ok {
+		delete(f.destroying, sessionID)
+		return nil
+	}
 	if _, ok := f.sessions[sessionID]; !ok {
 		return fmt.Errorf("session %s not found", sessionID)
 	}
 	delete(f.sessions, sessionID)
 	return nil
+}
+
+func (f *fakeSessionService) DestroyingSandbox(_ context.Context, id string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	owner, ok := f.destroying[id]
+	return owner, ok
 }
 
 func (f *fakeSessionService) GetSession(ctx context.Context, id string) (*plane.SessionInfo, bool) {

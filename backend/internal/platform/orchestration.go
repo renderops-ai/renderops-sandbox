@@ -42,6 +42,34 @@ func (c *Client) FailStaleUnplacedSandboxes(ctx context.Context, olderThan time.
 	return tag.RowsAffected(), nil
 }
 
+// ListStuckDestroys returns sandboxes "destroying" for longer than olderThan
+// on workers that heartbeat after healthyAfter. A placement keeps its host_id
+// until the destroy completes, so the host_id index narrows the scan to live
+// placements. The age is measured by the database's clock, which stamped
+// updated_at.
+func (c *Client) ListStuckDestroys(ctx context.Context, olderThan time.Duration, healthyAfter time.Time, limit int) ([]string, error) {
+	rows, err := c.pool.Query(ctx, `
+		SELECT s.id::text
+		FROM sandboxes s
+		JOIN worker_hosts w ON w.id = s.host_id
+		WHERE s.host_id IS NOT NULL
+		  AND s.state='destroying'
+		  AND s.updated_at < now() - $1::float8 * interval '1 second'
+		  AND w.last_heartbeat_at >= $2
+		ORDER BY s.updated_at
+		LIMIT $3`,
+		olderThan.Seconds(), healthyAfter.UTC(), limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list stuck destroys: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("list stuck destroys: %w", err)
+	}
+	return ids, nil
+}
+
 func (c *Client) RegisterWorker(ctx context.Context, worker orchestrator.WorkerRegistration, heartbeatAt time.Time) error {
 	_, err := c.pool.Exec(ctx, `
 		INSERT INTO worker_hosts (

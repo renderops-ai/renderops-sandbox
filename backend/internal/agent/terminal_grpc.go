@@ -3,28 +3,22 @@ package agent
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"sync"
 	"time"
 
 	workerv1 "backend/internal/rpc/worker/v1"
 	"backend/internal/terminal"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
 )
 
-const workerTokenMetadata = "x-worker-token"
-
+// TerminalPool opens and attaches guest terminals on workers, over the pool's
+// connection to each worker.
 type TerminalPool struct {
-	mu          sync.Mutex
-	workerToken string
-	connections map[string]*grpc.ClientConn
+	workers *Pool
 }
 
-func NewTerminalPool(workerToken string) *TerminalPool {
-	return &TerminalPool{workerToken: workerToken, connections: make(map[string]*grpc.ClientConn)}
+func NewTerminalPool(workers *Pool) *TerminalPool {
+	return &TerminalPool{workers: workers}
 }
 
 // OpenTerminal has the worker open a guest PTY. A non-zero start runs a
@@ -36,7 +30,7 @@ func (p *TerminalPool) OpenTerminal(ctx context.Context, endpoint, sandboxID, te
 	if err != nil {
 		return err
 	}
-	response, err := client.OpenTerminal(metadata.AppendToOutgoingContext(ctx, workerTokenMetadata, p.workerToken), &workerv1.OpenTerminalRequest{
+	response, err := client.OpenTerminal(ctx, &workerv1.OpenTerminalRequest{
 		TerminalId: terminalID,
 		SandboxId:  sandboxID,
 		Shell:      shell,
@@ -68,7 +62,6 @@ func (p *TerminalPool) CloseTerminal(ctx context.Context, endpoint, sandboxID, t
 	if err != nil {
 		return err
 	}
-	ctx = metadata.AppendToOutgoingContext(ctx, workerTokenMetadata, p.workerToken)
 	_, err = client.CloseTerminal(ctx, &workerv1.CloseTerminalRequest{TerminalId: terminalID, SandboxId: sandboxID})
 	if err != nil {
 		return fmt.Errorf("worker close terminal: %w", err)
@@ -81,7 +74,6 @@ func (p *TerminalPool) AttachTerminal(ctx context.Context, endpoint, sandboxID, 
 	if err != nil {
 		return nil, err
 	}
-	ctx = metadata.AppendToOutgoingContext(ctx, workerTokenMetadata, p.workerToken)
 	stream, err := client.AttachTerminal(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("worker attach terminal: %w", err)
@@ -104,35 +96,12 @@ func (p *TerminalPool) AttachTerminal(ctx context.Context, endpoint, sandboxID, 
 	return attachment, nil
 }
 
-func (p *TerminalPool) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var first error
-	for endpoint, connection := range p.connections {
-		if err := connection.Close(); err != nil && first == nil {
-			first = fmt.Errorf("close terminal connection %s: %w", endpoint, err)
-		}
-		delete(p.connections, endpoint)
-	}
-	return first
-}
-
 func (p *TerminalPool) client(endpoint string) (workerv1.WorkerTerminalServiceClient, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if connection := p.connections[endpoint]; connection != nil {
-		return workerv1.NewWorkerTerminalServiceClient(connection), nil
-	}
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme != "http" || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid private worker endpoint %q", endpoint)
-	}
-	connection, err := grpc.NewClient(parsed.Host, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := p.workers.conn(endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("create worker gRPC client: %w", err)
+		return nil, err
 	}
-	p.connections[endpoint] = connection
-	return workerv1.NewWorkerTerminalServiceClient(connection), nil
+	return workerv1.NewWorkerTerminalServiceClient(conn), nil
 }
 
 type terminalClientStream struct {

@@ -32,6 +32,11 @@ const (
 	maxPlacementAttempts  = 9
 	initialContentionWait = 5 * time.Millisecond
 	maxContentionWait     = 100 * time.Millisecond
+	// destroyTimeout bounds a destroy: the worker call (up to a minute) and
+	// the state updates around it.
+	destroyTimeout = 2 * time.Minute
+	// stuckDestroyBatch bounds one RetryStuckDestroys pass.
+	stuckDestroyBatch = 100
 )
 
 type WorkerRegistration struct {
@@ -98,6 +103,10 @@ type Store interface {
 	// releases its placement and records the reason. It reports whether it
 	// changed the row.
 	MarkPlacementLost(ctx context.Context, sandboxID, workerID string, fromStates []string, unchangedSince time.Time, reason string) (bool, error)
+	// ListStuckDestroys returns up to limit sandboxes "destroying" for longer
+	// than olderThan (by the database's clock) on a worker that heartbeat
+	// after healthyAfter, oldest first.
+	ListStuckDestroys(ctx context.Context, olderThan time.Duration, healthyAfter time.Time, limit int) ([]string, error)
 }
 
 type Service struct {
@@ -524,6 +533,10 @@ func (s *Service) Resume(ctx context.Context, sandboxID string) (resultErr error
 }
 
 func (s *Service) Destroy(ctx context.Context, sandboxID string) (resultErr error) {
+	// Finish even if the caller goes away: stopping between the state change
+	// and the worker call leaves the row "destroying" until RetryStuckDestroys.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), destroyTimeout)
+	defer cancel()
 	startedAt := time.Now()
 	workerID := ""
 	logOrchestrator(ctx, slog.LevelInfo, "sandbox lifecycle started",
@@ -556,10 +569,40 @@ func (s *Service) Destroy(ctx context.Context, sandboxID string) (resultErr erro
 		}
 	}
 	if err := s.workerClient(placement.Endpoint).Destroy(ctx, sandboxID); err != nil &&
-		!strings.Contains(strings.ToLower(err.Error()), "not found") {
+		!errors.Is(err, plane.ErrSandboxNotFound) {
 		return fmt.Errorf("destroy sandbox on worker: %w", err)
 	}
 	return s.store.ReleasePlacement(ctx, sandboxID, "destroyed")
+}
+
+// RetryStuckDestroys finishes destroys that failed partway. A destroy whose
+// worker call failed leaves the row "destroying" and its VM possibly still
+// running, holding the worker's capacity. Destroying it again is safe: the row
+// is already in that state, and a worker that no longer has the sandbox counts
+// as done. olderThan must exceed destroyTimeout so a retry never overlaps a
+// destroy still in flight. Only healthy workers' sandboxes are retried; a
+// down worker's wait until it heartbeats again. A retried destroy's exit
+// reason is unknown (the original is not stored). A paused sandbox whose
+// destroy failed stays paused and is not retried: its owner can delete it
+// again, and the worker removes it when its pause expires.
+//
+// It stops starting destroys once ctx is done and returns how many it
+// finished; Destroy logs each outcome.
+func (s *Service) RetryStuckDestroys(ctx context.Context, olderThan time.Duration) (int, error) {
+	ids, err := s.store.ListStuckDestroys(ctx, olderThan, time.Now().Add(-s.heartbeatTTL), stuckDestroyBatch)
+	if err != nil {
+		return 0, fmt.Errorf("list stuck destroys: %w", err)
+	}
+	finished := 0
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := s.Destroy(ctx, id); err == nil {
+			finished++
+		}
+	}
+	return finished, nil
 }
 
 func (s *Service) ReportWorkerState(ctx context.Context, workerID, sandboxID, state string) error {

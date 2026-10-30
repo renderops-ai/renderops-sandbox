@@ -2,14 +2,11 @@ package controlplane
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
+	"fmt"
 	"strings"
 	"testing"
 
-	"backend/internal/agent"
 	"backend/internal/orchestrator"
 	"backend/internal/plane"
 )
@@ -64,31 +61,19 @@ func TestExecIfActiveRunsOnTheSandboxWorker(t *testing.T) {
 	}
 }
 
-// The worker refuses a sandbox that paused after the placement check; the
-// real worker client turns its 409 back into ErrSandboxNotActive.
+// The worker refuses a sandbox that paused after the placement check; its
+// typed refusal comes back as ErrSandboxNotActive.
 func TestExecIfActiveReportsAWorkerThatSawThePause(t *testing.T) {
-	var got plane.ExecRequest
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-			t.Errorf("decode exec request: %v", err)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusConflict)
-		if err := json.NewEncoder(w).Encode(plane.ErrorResponse{Code: "sandbox_not_active", Error: "session sandbox-1 is paused"}); err != nil {
-			t.Errorf("encode: %v", err)
-		}
-	}))
-	defer worker.Close()
 	orch := &fakeOrchestrator{placement: orchestrator.Placement{
-		SandboxID: "sandbox-1", WorkerID: "worker-1", Endpoint: worker.URL, State: "active",
+		SandboxID: "sandbox-1", WorkerID: "worker-1", Endpoint: "http://worker-1:19876", State: "active",
 	}}
-	_, err := execIfActive(context.Background(), orch, func(endpoint string) workerExecer {
-		return agent.NewClient(endpoint, "secret")
-	}, "sandbox-1", plane.ExecRequest{Command: "true", ActiveOnly: true, Passive: true, Quiet: true})
+	worker := &fakeWorkerExecer{err: fmt.Errorf("%w: session sandbox-1 is paused", plane.ErrSandboxNotActive)}
+	req := plane.ExecRequest{Command: "true", ActiveOnly: true, Passive: true, Quiet: true}
+	_, err := execIfActive(context.Background(), orch, func(string) workerExecer { return worker }, "sandbox-1", req)
 	if !errors.Is(err, plane.ErrSandboxNotActive) {
 		t.Fatalf("error = %v, want ErrSandboxNotActive", err)
 	}
-	if !got.ActiveOnly || !got.Passive || !got.Quiet {
-		t.Fatalf("worker got %+v, want active_only, passive and quiet", got)
+	if len(worker.requests) != 1 || worker.requests[0] != req {
+		t.Fatalf("worker got %+v, want %+v", worker.requests, req)
 	}
 }

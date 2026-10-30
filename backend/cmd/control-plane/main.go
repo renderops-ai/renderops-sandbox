@@ -98,9 +98,14 @@ func main() {
 		slog.Info("orchestrator reachable", "url", cfg.OrchestratorURL)
 	}
 
-	svc := controlplane.NewService(platformClient, orchestratorClient, cfg.WorkerToken)
-	terminalWorkers := agent.NewTerminalPool(cfg.WorkerToken)
-	defer terminalWorkers.Close()
+	// One connection per worker, shared by every call the control plane makes
+	// to workers: commands, terminals, IDEs, model access and agent sessions.
+	workers := agent.NewPool(cfg.WorkerToken)
+	defer workers.Close()
+	svc := controlplane.NewService(platformClient, orchestratorClient, func(endpoint string) controlplane.Worker {
+		return workers.Worker(endpoint)
+	})
+	terminalWorkers := agent.NewTerminalPool(workers)
 	terminalManager, err := terminal.NewManager(terminal.DeriveSigningSecret(cfg.WorkerToken), 60*time.Second)
 	if err != nil {
 		slog.Error("terminal token initialization failed", "err", err)
@@ -116,7 +121,7 @@ func main() {
 		slog.Error("IDE token initialization failed", "err", err)
 		os.Exit(1)
 	}
-	ideWorkers := agent.NewIDEClient(cfg.WorkerToken)
+	ideWorkers := agent.NewIDEClient(workers)
 
 	// Model access: sandboxes call their agent's model through the worker's model
 	// proxy and this relay, which adds the owner's saved provider key.
@@ -129,7 +134,7 @@ func main() {
 	} else {
 		slog.Warn("SECRETS_ENCRYPTION_KEY not set; model access for agent sessions is disabled")
 	}
-	modelWorkers := agent.NewModelAccessClient(cfg.WorkerToken)
+	modelWorkers := agent.NewModelAccessClient(workers)
 
 	// Agent sessions: claim sessions from the platform's queue and run each
 	// one's Claude Code turns in its sandbox (off unless AGENT_RUNNER_ENABLED).
@@ -137,7 +142,7 @@ func main() {
 	defer stopRunner()
 	runnerDone := make(chan struct{})
 	if cfg.AgentRunner.Enabled {
-		pool := newAgentPool(cfg, svc, orchestratorClient, modelWorkers, platformClient, secretsKey, billingConfig.Model)
+		pool := newAgentPool(cfg, svc, orchestratorClient, workers, modelWorkers, platformClient, secretsKey, billingConfig.Model)
 		go func() {
 			defer close(runnerDone)
 			pool.Run(runnerCtx)

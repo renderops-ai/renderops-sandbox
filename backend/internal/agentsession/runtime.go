@@ -542,8 +542,8 @@ type placementLookup interface {
 
 // PlacementWorkers resolves a sandbox's worker client for gitworkspace.Prepare.
 type PlacementWorkers struct {
-	Placements  placementLookup
-	WorkerToken string
+	Placements placementLookup
+	Workers    *agent.Pool
 }
 
 // Worker returns a client for the worker that runs sandboxID.
@@ -552,5 +552,5 @@ func (p PlacementWorkers) Worker(ctx context.Context, sandboxID string) (gitwork
 	if err != nil {
 		return nil, fmt.Errorf("resolve sandbox %s placement: %w", sandboxID, err)
 	}
-	return agent.NewClient(placement.Endpoint, p.WorkerToken), nil
+	return p.Workers.Worker(placement.Endpoint), nil
 }

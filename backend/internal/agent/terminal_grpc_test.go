@@ -61,8 +61,7 @@ func startTerminalWorker(t *testing.T, worker *fakeTerminalWorker) string {
 func TestTerminalPoolSendsTheCommand(t *testing.T) {
 	worker := &fakeTerminalWorker{}
 	endpoint := startTerminalWorker(t, worker)
-	pool := NewTerminalPool("worker-secret")
-	t.Cleanup(func() { _ = pool.Close() })
+	pool := NewTerminalPool(newTestPool(t))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -90,8 +89,7 @@ func TestTerminalPoolSendsTheCommand(t *testing.T) {
 func TestTerminalPoolClosesAPlainShellFromAnOldWorker(t *testing.T) {
 	worker := &fakeTerminalWorker{ignoreCommands: true}
 	endpoint := startTerminalWorker(t, worker)
-	pool := NewTerminalPool("worker-secret")
-	t.Cleanup(func() { _ = pool.Close() })
+	pool := NewTerminalPool(newTestPool(t))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

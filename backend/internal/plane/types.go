@@ -7,6 +7,10 @@ import (
 
 var ErrNoCapacity = errors.New("worker has insufficient capacity")
 
+// ErrSandboxNotFound means the worker holds no sandbox with that id: it was
+// destroyed, or the worker restarted without it.
+var ErrSandboxNotFound = errors.New("sandbox not found")
+
 // ErrSandboxNotActive means the sandbox is not running (paused, resuming, ...)
 // and the command asked not to resume it (ExecRequest.ActiveOnly).
 var ErrSandboxNotActive = errors.New("sandbox is not active")

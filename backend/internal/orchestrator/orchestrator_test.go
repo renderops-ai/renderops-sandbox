@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -36,6 +37,9 @@ type fakeStore struct {
 	listedWorker   string
 	listedStates   []string
 	lostMarks      []lostMark
+	stuck          []string
+	stuckAge       time.Duration
+	stuckHealthy   time.Time
 	err            error
 }
 
@@ -117,6 +121,11 @@ func (f *fakeStore) MarkPlacementLost(_ context.Context, sandboxID, workerID str
 	return true, f.err
 }
 
+func (f *fakeStore) ListStuckDestroys(_ context.Context, olderThan time.Duration, healthyAfter time.Time, _ int) ([]string, error) {
+	f.stuckAge, f.stuckHealthy = olderThan, healthyAfter
+	return f.stuck, f.err
+}
+
 type lostMark struct {
 	sandboxID, workerID string
 	from                []string
@@ -125,14 +134,17 @@ type lostMark struct {
 }
 
 type fakeWorkerClient struct {
-	response  plane.CreateResponse
-	createErr error
-	created   plane.CreateRequest
-	paused    string
-	resumed   string
-	destroyed string
-	pauseErr  error
-	resumeErr error
+	response   plane.CreateResponse
+	createErr  error
+	created    plane.CreateRequest
+	paused     string
+	resumed    string
+	destroyed  string
+	pauseErr   error
+	resumeErr  error
+	destroyErr error
+	// destroyCtxErr is the destroy context's error when the call arrived.
+	destroyCtxErr error
 }
 
 func (f *fakeWorkerClient) Create(_ context.Context, request plane.CreateRequest) (plane.CreateResponse, error) {
@@ -150,9 +162,9 @@ func (f *fakeWorkerClient) Resume(_ context.Context, id string) error {
 	return f.resumeErr
 }
 
-func (f *fakeWorkerClient) Destroy(_ context.Context, id string) error {
-	f.destroyed = id
-	return nil
+func (f *fakeWorkerClient) Destroy(ctx context.Context, id string) error {
+	f.destroyed, f.destroyCtxErr = id, ctx.Err()
+	return f.destroyErr
 }
 
 func TestRegisterWorkerNormalizesRegistration(t *testing.T) {
@@ -546,5 +558,64 @@ func TestDestroyPausedPlacementSkipsComputeDestroyingTransition(t *testing.T) {
 	}
 	if store.releaseState != "destroyed" {
 		t.Fatalf("release state=%q", store.releaseState)
+	}
+}
+
+// A destroy whose worker call failed leaves its row "destroying". The retry
+// destroys it again and releases it once the worker has removed it, or no
+// longer has it; a worker still unreachable leaves it for the next pass.
+func TestRetryStuckDestroysFinishesFailedDestroys(t *testing.T) {
+	for name, test := range map[string]struct {
+		workerErr    error
+		wantFinished int
+		wantRelease  string
+	}{
+		"worker removes it":        {wantFinished: 1, wantRelease: "destroyed"},
+		"worker no longer has it":  {workerErr: fmt.Errorf("%w: session sandbox-1 not found", plane.ErrSandboxNotFound), wantFinished: 1, wantRelease: "destroyed"},
+		"worker still unreachable": {workerErr: errors.New("agent unreachable: connection refused")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeStore{
+				stuck: []string{"sandbox-1"},
+				placement: Placement{
+					SandboxID: "sandbox-1", WorkerID: "worker-1",
+					Endpoint: "http://worker-1.internal:9876", State: "destroying",
+				},
+			}
+			worker := &fakeWorkerClient{destroyErr: test.workerErr}
+			service := NewService(store, time.Minute, WithWorkerClientFactory(func(string) WorkerClient { return worker }))
+
+			finished, err := service.RetryStuckDestroys(context.Background(), 3*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if finished != test.wantFinished || worker.destroyed != "sandbox-1" || store.releaseState != test.wantRelease {
+				t.Fatalf("finished=%d destroyed=%q release=%q", finished, worker.destroyed, store.releaseState)
+			}
+			// Only rows older than the age, on workers inside the heartbeat TTL.
+			if heartbeatAge := time.Since(store.stuckHealthy); store.stuckAge != 3*time.Minute || heartbeatAge < time.Minute || heartbeatAge > time.Minute+5*time.Second {
+				t.Fatalf("listed rows destroying for %v on workers heartbeating within %v", store.stuckAge, heartbeatAge)
+			}
+		})
+	}
+}
+
+// A caller that goes away (a client disconnecting mid-DELETE) does not stop
+// a destroy between the state change and the worker call.
+func TestDestroyFinishesAfterTheCallerCancels(t *testing.T) {
+	store := &fakeStore{placement: Placement{
+		SandboxID: "sandbox-1", WorkerID: "worker-1",
+		Endpoint: "http://worker-1.internal:9876", State: "active",
+	}}
+	worker := &fakeWorkerClient{}
+	service := NewService(store, time.Minute, WithWorkerClientFactory(func(string) WorkerClient { return worker }))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := service.Destroy(ctx, "sandbox-1"); err != nil {
+		t.Fatal(err)
+	}
+	if worker.destroyed != "sandbox-1" || worker.destroyCtxErr != nil || store.releaseState != "destroyed" {
+		t.Fatalf("destroyed=%q with ctx err %v, release=%q", worker.destroyed, worker.destroyCtxErr, store.releaseState)
 	}
 }

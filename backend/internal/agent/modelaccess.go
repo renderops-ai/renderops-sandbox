@@ -8,17 +8,17 @@ import (
 
 // ModelAccessClient reaches whichever worker a sandbox is placed on.
 type ModelAccessClient struct {
-	workerToken string
+	workers *Pool
 }
 
-func NewModelAccessClient(workerToken string) *ModelAccessClient {
-	return &ModelAccessClient{workerToken: workerToken}
+func NewModelAccessClient(workers *Pool) *ModelAccessClient {
+	return &ModelAccessClient{workers: workers}
 }
 
 func (c *ModelAccessClient) GrantModelAccess(ctx context.Context, endpoint, sandboxID string, req plane.ModelAccessRequest) (plane.ModelAccessResponse, error) {
-	return NewClient(endpoint, c.workerToken).GrantModelAccess(ctx, sandboxID, req)
+	return c.workers.Worker(endpoint).GrantModelAccess(ctx, sandboxID, req)
 }
 
 func (c *ModelAccessClient) RevokeModelAccess(ctx context.Context, endpoint, sandboxID string) error {
-	return NewClient(endpoint, c.workerToken).RevokeModelAccess(ctx, sandboxID)
+	return c.workers.Worker(endpoint).RevokeModelAccess(ctx, sandboxID)
 }

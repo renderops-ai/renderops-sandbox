@@ -9,8 +9,9 @@ package plane
 // whole output, or a file the dashboard reads or writes, travels in one.
 const MaxMessageBytes = 64 << 20
 
-// The agent binds loopback only; the control plane reaches it through an SSH
-// tunnel and authenticates every call with the AuthHeader shared secret.
+// A worker serves its gRPC API and its HTTP routes on one port
+// (DefaultAgentAddr unless configured). Every call presents the worker token:
+// the AuthHeader over HTTP, x-worker-token metadata over gRPC.
 const (
 	DefaultAgentAddr = "127.0.0.1:9876"
 

@@ -21,6 +21,12 @@ import (
 const (
 	staleSchedulingThreshold = 5 * time.Minute
 	staleSchedulingInterval  = time.Minute
+	// A destroy that failed partway is retried once its row has been
+	// "destroying" longer than any destroy may run (two minutes). A pass
+	// starts no new destroy after its timeout.
+	stuckDestroyAge         = 3 * time.Minute
+	stuckDestroyInterval    = time.Minute
+	stuckDestroyPassTimeout = 50 * time.Second
 )
 
 func main() {
@@ -45,6 +51,8 @@ func main() {
 	}
 	cleanupCancel()
 
+	workers := agent.NewPool(cfg.WorkerToken)
+	defer workers.Close()
 	service := orchestrator.NewService(
 		db,
 		cfg.HeartbeatTTL,
@@ -53,7 +61,7 @@ func main() {
 			MemoryOvercommitRatio: cfg.MemoryOvercommitRatio,
 		}),
 		orchestrator.WithWorkerClientFactory(func(endpoint string) orchestrator.WorkerClient {
-			return agent.NewClient(endpoint, cfg.WorkerToken)
+			return workers.Worker(endpoint)
 		}),
 	)
 	server := &http.Server{
@@ -94,6 +102,27 @@ func main() {
 					slog.Warn("stale scheduling cleanup failed", "err", err)
 				} else if count > 0 {
 					slog.Info("marked stale unplaced sandboxes as error", "count", count)
+				}
+			case <-cleanupStop:
+				return
+			}
+		}
+	}()
+	// Its own loop: a pass waits on workers and must not hold up the cleanup
+	// above.
+	go func() {
+		ticker := time.NewTicker(stuckDestroyInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), stuckDestroyPassTimeout)
+				finished, err := service.RetryStuckDestroys(ctx, stuckDestroyAge)
+				cancel()
+				if err != nil {
+					slog.Warn("stuck destroy retry failed", "err", err)
+				} else if finished > 0 {
+					slog.Info("finished stuck destroys", "count", finished)
 				}
 			case <-cleanupStop:
 				return

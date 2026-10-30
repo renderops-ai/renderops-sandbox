@@ -509,8 +509,10 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 		case r.Method == http.MethodDelete && path != "":
 			sessionID := path
 			if !ownsSession(r.Context(), mgr, sessionID, auth.TenantID) {
-				// A lost sandbox can still be removed.
-				if _, lost := lostOwnedSandbox(r.Context(), mgr, sessionID, auth.TenantID); !lost {
+				// A lost sandbox can still be removed, and a delete that failed
+				// partway can be retried.
+				_, lost := lostOwnedSandbox(r.Context(), mgr, sessionID, auth.TenantID)
+				if !lost && !destroyingOwnedSandbox(r.Context(), mgr, sessionID, auth.TenantID) {
 					http.Error(w, "session not found", http.StatusNotFound)
 					return
 				}
@@ -519,8 +521,14 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			// Debit remaining wall-clock before destroy (sync so we don't lose the charge).
 			usageLogger.BillSandboxRuntime(r.Context(), sessionID, auth.Billing)
 			if err := mgr.Destroy(exitreason.With(r.Context(), exitreason.Deleted), sessionID); err != nil {
+				if errors.Is(err, orchestrator.ErrSandboxNotFound) {
+					http.Error(w, "session not found", http.StatusNotFound)
+					return
+				}
+				// The cause names worker internals; it stays in this log. The
+				// orchestrator retries the destroy, and so may the caller.
 				slog.Error("session destroy failed", "session_id", sessionID, "err", err)
-				http.Error(w, err.Error(), http.StatusNotFound)
+				http.Error(w, "the sandbox could not be deleted yet; it will finish deleting on its own, or retry", http.StatusServiceUnavailable)
 				return
 			}
 			// state + timeline sync to the DB is handled by the manager's state hook

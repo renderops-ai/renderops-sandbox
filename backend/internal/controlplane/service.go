@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"backend/internal/agent"
 	"backend/internal/orchestrator"
 	"backend/internal/plane"
 	"backend/internal/platform"
@@ -25,13 +24,23 @@ import (
 type Service struct {
 	db           *platform.Client
 	orchestrator *orchestrator.Client
-	workerToken  string
+	workers      WorkerFactory
 }
+
+// Worker is the part of a worker's API the control plane calls directly;
+// everything else goes through the orchestrator.
+type Worker interface {
+	Run(ctx context.Context, sandboxID string, req plane.RunRequest) (plane.ExecResult, error)
+	Exec(ctx context.Context, sandboxID string, req plane.ExecRequest) (plane.ExecResult, error)
+}
+
+// WorkerFactory returns the client for the worker at a placement's endpoint.
+type WorkerFactory func(endpoint string) Worker
 
 var _ plane.Service = (*Service)(nil)
 
-func NewService(db *platform.Client, orchestrationClient *orchestrator.Client, workerToken string) *Service {
-	return &Service{db: db, orchestrator: orchestrationClient, workerToken: workerToken}
+func NewService(db *platform.Client, orchestrationClient *orchestrator.Client, workers WorkerFactory) *Service {
+	return &Service{db: db, orchestrator: orchestrationClient, workers: workers}
 }
 
 // Create writes the scheduling row first, then asks the orchestrator to reserve
@@ -302,7 +311,7 @@ func (s *Service) exec(ctx context.Context, sessionID string, req plane.ExecRequ
 // so the sandbox's idle timer is left alone. A quiet command's output stays
 // out of the sandbox's log stream.
 func (s *Service) ExecIfActive(ctx context.Context, sandboxID, command string, timeoutSec int, opts plane.ExecOptions) (plane.ExecResult, error) {
-	worker := func(endpoint string) workerExecer { return agent.NewClient(endpoint, s.workerToken) }
+	worker := func(endpoint string) workerExecer { return s.workers(endpoint) }
 	res, err := execIfActive(ctx, s.orchestrator, worker, sandboxID, plane.ExecRequest{
 		Command: command, TimeoutS: timeoutSec, ActiveOnly: true, Passive: opts.Passive, Quiet: opts.Quiet,
 	})
@@ -352,8 +361,8 @@ func (s *Service) reconcile(ctx context.Context, sessionID string, err error) er
 		s.db.TouchSandbox(ctx, sessionID)
 		return nil
 	}
-	// The worker lost the VM and reports it; the row becomes "lost", not destroyed.
-	if errors.Is(err, plane.ErrSandboxLost) || !strings.Contains(err.Error(), "not found") {
+	// A lost VM is reported by the worker; the row becomes "lost", not destroyed.
+	if !errors.Is(err, plane.ErrSandboxNotFound) {
 		return err
 	}
 	_ = s.orchestrator.Destroy(ctx, sessionID)
@@ -374,12 +383,12 @@ func (s *Service) Destroy(ctx context.Context, sessionID string) error {
 
 // worker returns a client for the worker running the sandbox, resuming the
 // sandbox first if it is paused (see activePlacement).
-func (s *Service) worker(ctx context.Context, sandboxID string) (*agent.Client, error) {
+func (s *Service) worker(ctx context.Context, sandboxID string) (Worker, error) {
 	placement, err := activePlacement(ctx, s.orchestrator, sandboxID)
 	if err != nil {
 		return nil, err
 	}
-	return agent.NewClient(placement.Endpoint, s.workerToken), nil
+	return s.workers(placement.Endpoint), nil
 }
 
 // placementResumer is the part of the orchestrator client activePlacement needs.
@@ -440,6 +449,20 @@ func lostSandbox(ctx context.Context, rows lostReasonReader, id string) (string,
 		reason = "VM is gone"
 	}
 	return ref.UserID, reason, true
+}
+
+// DestroyingSandbox reports whether id is a sandbox whose destroy failed
+// partway, and its owner. Deleting it again finishes the destroy.
+func (s *Service) DestroyingSandbox(ctx context.Context, id string) (userID string, destroying bool) {
+	ref, ok, err := s.db.GetSandbox(ctx, id)
+	if err != nil {
+		slog.Warn("read sandbox for destroying check failed", "sandbox_id", id, "err", err)
+		return "", false
+	}
+	if !ok || ref.State != "destroying" {
+		return "", false
+	}
+	return ref.UserID, true
 }
 
 // GetSession reads the sandbox row; destroyed sandboxes read as gone.

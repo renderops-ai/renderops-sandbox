@@ -6,14 +6,15 @@ import (
 	"backend/internal/plane"
 )
 
+// IDEClient starts a sandbox's browser IDE on whichever worker it is placed on.
 type IDEClient struct {
-	workerToken string
+	workers *Pool
 }
 
-func NewIDEClient(workerToken string) *IDEClient {
-	return &IDEClient{workerToken: workerToken}
+func NewIDEClient(workers *Pool) *IDEClient {
+	return &IDEClient{workers: workers}
 }
 
 func (c *IDEClient) StartIDE(ctx context.Context, endpoint, sandboxID string) (plane.IDEInstance, error) {
-	return NewClient(endpoint, c.workerToken).StartIDE(ctx, sandboxID)
+	return c.workers.Worker(endpoint).StartIDE(ctx, sandboxID)
 }

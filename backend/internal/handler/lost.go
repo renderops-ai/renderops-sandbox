@@ -19,6 +19,23 @@ type lostSandboxes interface {
 	LostSandbox(ctx context.Context, id string) (userID, reason string, lost bool)
 }
 
+// destroyingSandboxes finds sandboxes whose destroy failed partway
+// (controlplane.Service).
+type destroyingSandboxes interface {
+	DestroyingSandbox(ctx context.Context, id string) (userID string, destroying bool)
+}
+
+// destroyingOwnedSandbox reports whether sessionID is the tenant's sandbox
+// whose destroy failed partway; deleting it again finishes the destroy.
+func destroyingOwnedSandbox(ctx context.Context, mgr plane.Service, sessionID, tenantID string) bool {
+	reader, ok := mgr.(destroyingSandboxes)
+	if !ok {
+		return false
+	}
+	userID, destroying := reader.DestroyingSandbox(ctx, sessionID)
+	return destroying && userID == tenantID
+}
+
 // SandboxLostResponse is the 410 body for a command on a lost sandbox.
 type SandboxLostResponse struct {
 	Status    string `json:"status"`

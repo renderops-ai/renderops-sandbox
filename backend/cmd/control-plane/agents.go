@@ -17,7 +17,7 @@ import (
 
 // newAgentPool wires the agent-session runner to this control plane's
 // sandboxes, model access and worker clients.
-func newAgentPool(cfg *controlconfig.Config, svc *controlplane.Service, orch *orchestrator.Client,
+func newAgentPool(cfg *controlconfig.Config, svc *controlplane.Service, orch *orchestrator.Client, workers *agent.Pool,
 	modelWorkers *agent.ModelAccessClient, store *platform.Client, secretsKey []byte, billingModel string) *agentsession.Pool {
 	queue := agentsession.NewHTTPQueue(cfg.AgentRunner.PlatformInternalURL, cfg.AgentRunner.WorkerToken)
 	runtime := &agentsession.SandboxRuntime{
@@ -26,7 +26,7 @@ func newAgentPool(cfg *controlconfig.Config, svc *controlplane.Service, orch *or
 			Sandboxes: svc, Placements: orch, Workers: modelWorkers, Store: store, SecretsKey: secretsKey,
 		},
 		Workspaces:    queue,
-		Workers:       agentsession.PlacementWorkers{Placements: orch, WorkerToken: cfg.WorkerToken},
+		Workers:       agentsession.PlacementWorkers{Placements: orch, Workers: workers},
 		BillingModel:  billingModel,
 		TokenKey:      agentsession.DeriveTokenKey(cfg.WorkerToken),
 		TurnTimeout:   cfg.AgentRunner.TurnTimeout,
