@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/metadata"
 )
 
 type contextKey int
@@ -51,6 +52,9 @@ func Logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := uuid.New().String()
 		ctx := context.WithValue(r.Context(), requestIDKey, requestID)
+		// gRPC calls made for this request carry its id, and the orchestrator
+		// logs with it (orchestrator.RequestID).
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-request-id", requestID)
 		w.Header().Set("X-Request-ID", requestID)
 
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
