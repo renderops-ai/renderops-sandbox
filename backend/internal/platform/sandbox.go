@@ -325,11 +325,17 @@ func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sampl
 }
 
 // sandboxKey returns id for a lookup on the sandboxes primary key, or
-// ok=false when id is not a sandbox id. Matching id::text instead can use no
-// index and reads the whole table on every call (98% RDS CPU at ~130
-// lifecycles/s, Oct 2026 load test). Only the canonical lowercase form is
-// accepted: it is the only form id::text ever matched.
+// ok=false when id is not a sandbox id (see uuidKey).
 func sandboxKey(id string) (string, bool) {
+	return uuidKey(id)
+}
+
+// uuidKey returns id for a lookup on a uuid column's index, or ok=false when
+// id is not a uuid. Matching column::text instead can use no index and reads
+// the whole table on every call (98% RDS CPU at ~130 lifecycles/s, Oct 2026
+// load test). Only the canonical lowercase form is accepted: it is the only
+// form column::text ever matched.
+func uuidKey(id string) (string, bool) {
 	parsed, err := uuid.Parse(id)
 	if err != nil || parsed.String() != id {
 		return "", false

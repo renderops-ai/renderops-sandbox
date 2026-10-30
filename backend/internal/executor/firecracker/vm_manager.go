@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -549,7 +550,7 @@ func (f *FireCrackerManager) Boot(ctx context.Context, vmID string) error {
 	f.mu.RUnlock()
 
 	if !exists {
-		return fmt.Errorf("VM %s not found", vmID)
+		return fmt.Errorf("VM %s %w", vmID, ErrVMNotFound)
 	}
 
 	// Cold boot also spawns Firecracker, so it shares the host provisioning bound.
@@ -720,7 +721,7 @@ func (f *FireCrackerManager) Stop(ctx context.Context, vmID string) error {
 	f.mu.RUnlock()
 
 	if !exists {
-		return fmt.Errorf("VM %s not found", vmID)
+		return fmt.Errorf("VM %s %w", vmID, ErrVMNotFound)
 	}
 
 	client := &http.Client{
@@ -741,6 +742,10 @@ func (f *FireCrackerManager) Stop(ctx context.Context, vmID string) error {
 	return nil
 }
 
+// ErrVMNotFound means the manager holds no VM with that id: it was torn down
+// already, or never started. Errors wrapping it read "VM <id> not found".
+var ErrVMNotFound = errors.New("not found")
+
 func (f *FireCrackerManager) Destroy(ctx context.Context, vmID string) error {
 	return f.teardown(ctx, vmID, false)
 }
@@ -760,7 +765,7 @@ func (f *FireCrackerManager) teardown(ctx context.Context, vmID string, keepDisk
 	vm, exists := f.Vms[vmID]
 	if !exists {
 		f.mu.Unlock()
-		return fmt.Errorf("VM %s not found", vmID)
+		return fmt.Errorf("VM %s %w", vmID, ErrVMNotFound)
 	}
 	vm.State = VMStateDestroyed
 	delete(f.Vms, vmID)
@@ -806,7 +811,7 @@ func (f *FireCrackerManager) Snapshot(ctx context.Context, vmID, snapPath, memPa
 	vm, exists := f.Vms[vmID]
 	f.mu.RUnlock()
 	if !exists {
-		return fmt.Errorf("VM %s not found", vmID)
+		return fmt.Errorf("VM %s %w", vmID, ErrVMNotFound)
 	}
 
 	client := &http.Client{
@@ -835,7 +840,7 @@ func (f *FireCrackerManager) ResumeLive(ctx context.Context, vmID string) error 
 	vm, exists := f.Vms[vmID]
 	f.mu.RUnlock()
 	if !exists {
-		return fmt.Errorf("VM %s not found", vmID)
+		return fmt.Errorf("VM %s %w", vmID, ErrVMNotFound)
 	}
 	client := &http.Client{
 		Transport: &http.Transport{

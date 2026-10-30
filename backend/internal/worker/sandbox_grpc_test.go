@@ -101,8 +101,10 @@ func TestSandboxGRPCDrainingWorkerRejectsCreates(t *testing.T) {
 	client := sandboxClient(t, ops)
 
 	_, err := client.CreateSandbox(withToken(), &workerv1.CreateSandboxRequest{SandboxId: "sandbox-1"})
-	if status.Code(err) != codes.FailedPrecondition || service.createdID != "" {
-		t.Fatalf("code = %v, created %q", status.Code(err), service.createdID)
+	// No capacity, so the orchestrator places the sandbox on another worker.
+	reason, _ := errorReason(err)
+	if reason != workerv1.WorkerErrorReason_WORKER_ERROR_REASON_NO_CAPACITY || service.createdID != "" {
+		t.Fatalf("err = %v, created %q", err, service.createdID)
 	}
 }
 
@@ -348,7 +350,8 @@ func TestSandboxGRPCPauseAndResumeKeepReservationsRight(t *testing.T) {
 	if err := admission.ReserveCreate(plane.CreateRequest{SandboxID: "sandbox-1", VCPUs: 1, MemoryMB: 128, DiskGB: 1}); err != nil {
 		t.Fatal(err)
 	}
-	client := sandboxClient(t, NewServerWithAdmission(&resumeFailing{}, testWorkerToken, admission))
+	held := &resumeFailing{fakeSessionService{session: &session.Session{ID: "sandbox-1", State: session.StatePaused}}}
+	client := sandboxClient(t, NewServerWithAdmission(held, testWorkerToken, admission))
 
 	if _, err := client.PauseSandbox(withToken(), &workerv1.PauseSandboxRequest{SandboxId: "sandbox-1"}); err != nil {
 		t.Fatalf("pause: %v", err)
@@ -496,5 +499,16 @@ func TestSandboxGRPCModelAccess(t *testing.T) {
 	_, err = noProxy.GrantModelAccess(withToken(), &workerv1.GrantModelAccessRequest{SandboxId: "sandbox-1", Token: token, ExpiresAt: timestamppb.New(expires)})
 	if status.Code(err) != codes.Unimplemented {
 		t.Fatalf("without a model proxy: code = %v, want Unimplemented", status.Code(err))
+	}
+}
+
+// A resume of a sandbox the worker does not hold is not found, not a
+// reservation conflict.
+func TestSandboxGRPCResumeOfAnUnknownSandboxIsNotFound(t *testing.T) {
+	client := sandboxClient(t, NewServerWithAdmission(&fakeSessionService{}, testWorkerToken, NewAdmission(4, 4096, 10, 4, 1, 1)))
+	_, err := client.ResumeSandbox(withToken(), &workerv1.ResumeSandboxRequest{SandboxId: "sandbox-9"})
+	reason, _ := errorReason(err)
+	if status.Code(err) != codes.NotFound || reason != workerv1.WorkerErrorReason_WORKER_ERROR_REASON_SANDBOX_NOT_FOUND {
+		t.Fatalf("err = %v, want not found", err)
 	}
 }

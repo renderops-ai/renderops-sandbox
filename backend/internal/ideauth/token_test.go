@@ -83,12 +83,12 @@ func TestRenewalDoesNotExtendAbsoluteLifetime(t *testing.T) {
 	nonces := NewMemoryNonceStore()
 	nonces.now = func() time.Time { return now }
 	handoff, _, _ := signer.IssueHandoff("sandbox-1", "user-1", "", "owner", 3001, time.Minute)
-	session, claims, err := signer.Redeem(context.Background(), handoff, "sandbox-1", 3001, nonces)
+	_, claims, err := signer.Redeem(context.Background(), handoff, "sandbox-1", 3001, nonces)
 	if err != nil {
 		t.Fatal(err)
 	}
 	claims.ExpiresAt = claims.AbsoluteExpiry
-	session, err = signer.sign(claims)
+	session, err := signer.sign(claims)
 	if err != nil {
 		t.Fatal(err)
 	}

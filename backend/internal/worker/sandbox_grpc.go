@@ -244,8 +244,6 @@ func sandboxStatus(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, errReservationConflict):
 		return status.Error(codes.Aborted, err.Error())
-	case errors.Is(err, errDraining):
-		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, errUnsupported):
 		return status.Error(codes.Unimplemented, err.Error())
 	default:

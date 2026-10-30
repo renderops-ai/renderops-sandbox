@@ -12,7 +12,11 @@ import (
 // provider on the Secrets page (decrypt with internal/secrets). found is false
 // when there are none.
 func (c *Client) ProviderSecret(ctx context.Context, userID, kind string) (ciphertext string, found bool, err error) {
-	err = c.pool.QueryRow(ctx, `SELECT ciphertext FROM secrets WHERE user_id::text=$1 AND kind=$2`, userID, kind).Scan(&ciphertext)
+	key, ok := uuidKey(userID)
+	if !ok {
+		return "", false, nil
+	}
+	err = c.pool.QueryRow(ctx, `SELECT ciphertext FROM secrets WHERE user_id=$1::uuid AND kind=$2`, key, kind).Scan(&ciphertext)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}

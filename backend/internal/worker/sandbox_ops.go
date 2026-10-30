@@ -19,7 +19,6 @@ import (
 // status (sandboxStatus for gRPC). Besides the plane errors (ErrNoCapacity,
 // ErrSandboxNotActive, *LostError) and session.ErrNotFound, they fail with:
 var (
-	errDraining            = errors.New("worker is draining")
 	errReservationConflict = errors.New("reservation conflict")
 	errInvalidRequest      = errors.New("invalid request")
 	errUnsupported         = errors.New("not supported by this worker")
@@ -42,8 +41,10 @@ type lostReasoner interface {
 }
 
 func (s *Server) createSandbox(ctx context.Context, req plane.CreateRequest) (plane.CreateResponse, error) {
+	// A draining worker has no capacity for new sandboxes: the orchestrator
+	// then places the sandbox on another worker instead of failing it.
 	if s.draining.Load() {
-		return plane.CreateResponse{}, errDraining
+		return plane.CreateResponse{}, fmt.Errorf("%w: worker is draining", plane.ErrNoCapacity)
 	}
 	// A size this worker has no pool for (WORKER_AGENT_SIZES, or its template
 	// failed) is no capacity here: the orchestrator then tries another worker.
@@ -129,6 +130,10 @@ func (s *Server) resumeSandbox(ctx context.Context, sandboxID string) error {
 		if reason, isLost := lost.LostReason(sandboxID); isLost {
 			return &plane.LostError{Reason: reason}
 		}
+	}
+	// Nor does one this worker does not hold: it is not found, not a conflict.
+	if _, held := s.svc.GetSession(sandboxID); !held {
+		return fmt.Errorf("session %s %w", sandboxID, session.ErrNotFound)
 	}
 	if s.admission != nil {
 		if err := s.admission.ReserveResume(sandboxID); err != nil {

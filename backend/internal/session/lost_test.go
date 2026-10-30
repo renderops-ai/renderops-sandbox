@@ -13,6 +13,7 @@ import (
 	"backend/internal/cgroup"
 	"backend/internal/checkpoint"
 	"backend/internal/executor/firecracker"
+	"backend/internal/exitreason"
 	"backend/internal/plane"
 	"backend/internal/writabledisk"
 )
@@ -316,5 +317,27 @@ func TestLostSandboxKeepsItsCheckpoint(t *testing.T) {
 	}
 	if sess.State != StateLost {
 		t.Fatalf("state = %s, want lost", sess.State)
+	}
+}
+
+// A sandbox whose VM is already gone (the VM manager tore it down when it
+// exited) is still destroyed: its cleanup runs and its exit is reported,
+// instead of failing on the missing VM and leaving the report to a retry.
+func TestDestroyOfASandboxWhoseVMIsGoneReportsTheExit(t *testing.T) {
+	m, sess, _ := newLostTestManager(t, writeMemoryEvents(t, "0"))
+	var exits []string
+	m.SetExitHook(func(id, _, reason string) error {
+		exits = append(exits, id+" "+reason)
+		return nil
+	})
+
+	if err := m.Destroy(exitreason.With(context.Background(), exitreason.Deleted), sess.ID); err != nil {
+		t.Fatalf("destroy: %v", err)
+	}
+	if len(exits) != 1 || exits[0] != sess.ID+" "+exitreason.Deleted {
+		t.Fatalf("exit reports = %v", exits)
+	}
+	if _, held := m.GetSession(sess.ID); held {
+		t.Fatal("the destroyed sandbox is still held")
 	}
 }

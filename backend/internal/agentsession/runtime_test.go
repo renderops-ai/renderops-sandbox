@@ -626,7 +626,8 @@ func TestDerivedIdentifiersAreStable(t *testing.T) {
 		t.Fatalf("derived ids %q %q %q", a, b, c)
 	}
 	key := DeriveTokenKey("w")
-	if modelToken(key, sessionID, a) != modelToken(key, sessionID, a) || modelToken(key, sessionID, a) == modelToken(DeriveTokenKey("x"), sessionID, a) {
+	first, again := modelToken(key, sessionID, a), modelToken(key, sessionID, a)
+	if first != again || first == modelToken(DeriveTokenKey("x"), sessionID, a) {
 		t.Fatal("model token is not a stable keyed derivation")
 	}
 	if branchName(sessionID) != "spawn/6a1f0c2e" {

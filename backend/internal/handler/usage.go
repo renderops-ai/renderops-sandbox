@@ -87,13 +87,10 @@ func billRuntimeAsync(logger platform.UsageLogger, sandboxID string, rates billi
 	}()
 }
 
-// recordRunAsync writes the run-history summary (sandbox_runs) and its output lines
-// (sandbox_logs, tagged with the run id) so the dashboard can list runs and, per run,
-// show its stdout/stderr. Best-effort, off the request path.
-func recordRunAsync(w platform.UsageLogger, run platform.SandboxRun, stdout, stderr string) {
-	recordRunOutputAsync(w, run, stdout, stderr, false)
-}
-
+// recordRunOutputAsync writes the run-history summary (sandbox_runs) and, unless
+// the worker already captured it, its output lines (sandbox_logs, tagged with the
+// run id) so the dashboard can list runs and, per run, show its stdout/stderr.
+// Best-effort, off the request path.
 func recordRunOutputAsync(w platform.UsageLogger, run platform.SandboxRun, stdout, stderr string, captured bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)

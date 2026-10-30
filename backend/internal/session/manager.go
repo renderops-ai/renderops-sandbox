@@ -870,8 +870,10 @@ func (m *Manager) Destroy(ctx context.Context, sessionID string) error {
 		if sess.Cgroup != nil {
 			sess.Cgroup.Destroy()
 		}
+		// A VM the manager no longer holds was torn down already (it exited);
+		// the sandbox's own cleanup and exit report below still have to run.
 		if sess.VM != nil {
-			if err := m.vmManager.Destroy(ctx, sess.VM.ID); err != nil {
+			if err := m.vmManager.Destroy(ctx, sess.VM.ID); err != nil && !errors.Is(err, firecracker.ErrVMNotFound) {
 				return fmt.Errorf("failed to destroy VM: %w", err)
 			}
 		}

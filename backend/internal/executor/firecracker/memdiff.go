@@ -41,7 +41,7 @@ func (f *FireCrackerManager) SnapshotMemory(ctx context.Context, vmID, snapPath,
 	vm, exists := f.Vms[vmID]
 	f.mu.RUnlock()
 	if !exists {
-		return fmt.Errorf("VM %s not found", vmID)
+		return fmt.Errorf("VM %s %w", vmID, ErrVMNotFound)
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
