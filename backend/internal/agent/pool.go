@@ -3,21 +3,15 @@
 package agent
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
 	"sync"
-	"time"
 
 	"backend/internal/plane"
+	"backend/internal/rpc"
 	workerv1 "backend/internal/rpc/worker/v1"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/backoff"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/keepalive"
 )
 
 const workerTokenMetadata = "x-worker-token"
@@ -77,30 +71,11 @@ func (p *Pool) conn(endpoint string) (*grpc.ClientConn, error) {
 	if conn := p.conns[address]; conn != nil {
 		return conn, nil
 	}
-	conn, err := grpc.NewClient(address,
-		// Plaintext on the private network, as before; the token
-		// authenticates each call.
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithPerRPCCredentials(workerToken(p.token)),
-		// Ping an idle connection so a dead worker is noticed before a call
-		// waits on it. Workers allow a ping every 10 s.
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time: 30 * time.Second, Timeout: 10 * time.Second, PermitWithoutStream: true,
-		}),
-		// Reconnect to a restarted worker within seconds. gRPC's default
-		// backoff grows to 2 minutes, and while it waits every call fails at
-		// once as unreachable.
-		grpc.WithConnectParams(grpc.ConnectParams{
-			Backoff: backoff.Config{
-				BaseDelay: 250 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 5 * time.Second,
-			},
-			MinConnectTimeout: 5 * time.Second,
-		}),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(plane.MaxMessageBytes),
-			grpc.MaxCallSendMsgSize(plane.MaxMessageBytes),
-		),
-	)
+	options := append(rpc.DialOptions(workerTokenMetadata, p.token), grpc.WithDefaultCallOptions(
+		grpc.MaxCallRecvMsgSize(plane.MaxMessageBytes),
+		grpc.MaxCallSendMsgSize(plane.MaxMessageBytes),
+	))
+	conn, err := grpc.NewClient(address, options...)
 	if err != nil {
 		return nil, fmt.Errorf("create worker connection %s: %w", address, err)
 	}
@@ -108,27 +83,11 @@ func (p *Pool) conn(endpoint string) (*grpc.ClientConn, error) {
 	return conn, nil
 }
 
-// workerAddress is the host:port of a worker's registered endpoint URL; a URL
-// without a port means 80, as it did for HTTP.
+// workerAddress is the host:port of a worker's registered endpoint URL.
 func workerAddress(endpoint string) (string, error) {
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme != "http" || parsed.Hostname() == "" {
-		return "", fmt.Errorf("invalid private worker endpoint %q", endpoint)
+	address, err := rpc.Address(endpoint)
+	if err != nil {
+		return "", fmt.Errorf("invalid private worker endpoint: %w", err)
 	}
-	if parsed.Port() == "" {
-		return net.JoinHostPort(parsed.Hostname(), "80"), nil
-	}
-	return parsed.Host, nil
+	return address, nil
 }
-
-// workerToken presents the worker token on every call, once: the worker
-// refuses a call that carries it twice.
-type workerToken string
-
-func (t workerToken) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return map[string]string{workerTokenMetadata: string(t)}, nil
-}
-
-// RequireTransportSecurity is false: the connection is plaintext on the
-// private network.
-func (workerToken) RequireTransportSecurity() bool { return false }

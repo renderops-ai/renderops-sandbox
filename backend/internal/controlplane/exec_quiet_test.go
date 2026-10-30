@@ -2,10 +2,7 @@ package controlplane
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 
@@ -34,22 +31,12 @@ func (w *recordingWorker) Exec(_ context.Context, _ string, req plane.ExecReques
 // The Service's exec methods send their options to the worker the sandbox is
 // placed on.
 func TestServiceSendsExecOptionsToTheWorker(t *testing.T) {
-	orch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/internal/placements/sandbox-1" {
-			http.Error(w, "unexpected request", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(orchestrator.Placement{
-			SandboxID: "sandbox-1", WorkerID: "worker-1", Endpoint: "http://worker-1:9876", State: "active",
-		}); err != nil {
-			t.Errorf("encode placement: %v", err)
-		}
-	}))
-	defer orch.Close()
+	orch := &fakeOrchestrator{placement: orchestrator.Placement{
+		SandboxID: "sandbox-1", WorkerID: "worker-1", Endpoint: "http://worker-1:9876", State: "active",
+	}}
 	worker := &recordingWorker{}
 	var endpoints []string
-	svc := &Service{orchestrator: orchestrator.NewClient(orch.URL, "secret"), workers: func(endpoint string) Worker {
+	svc := &Service{orchestrator: orch, workers: func(endpoint string) Worker {
 		endpoints = append(endpoints, endpoint)
 		return worker
 	}}

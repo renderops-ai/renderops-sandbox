@@ -7,6 +7,10 @@ import (
 
 var ErrNoCapacity = errors.New("worker has insufficient capacity")
 
+// ErrUnreachable means a call did not reach the service it was for: the
+// service is down, restarting or out of reach. Retrying later can succeed.
+var ErrUnreachable = errors.New("unreachable")
+
 // ErrSandboxNotFound means the worker holds no sandbox with that id: it was
 // destroyed, or the worker restarted without it.
 var ErrSandboxNotFound = errors.New("sandbox not found")

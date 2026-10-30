@@ -92,7 +92,15 @@ func main() {
 	}
 
 	orchestratorClient := orchestrator.NewClient(cfg.OrchestratorURL, cfg.OrchestratorToken)
-	if err := orchestratorClient.Health(context.Background()); err != nil {
+	defer func() {
+		if err := orchestratorClient.Close(); err != nil {
+			slog.Warn("close orchestrator connections failed", "err", err)
+		}
+	}()
+	healthCtx, healthCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err = orchestratorClient.Health(healthCtx)
+	healthCancel()
+	if err != nil {
 		slog.Warn("orchestrator not healthy at startup; lifecycle requests will fail until it is", "url", cfg.OrchestratorURL, "err", err)
 	} else {
 		slog.Info("orchestrator reachable", "url", cfg.OrchestratorURL)
@@ -101,7 +109,11 @@ func main() {
 	// One connection per worker, shared by every call the control plane makes
 	// to workers: commands, terminals, IDEs, model access and agent sessions.
 	workers := agent.NewPool(cfg.WorkerToken)
-	defer workers.Close()
+	defer func() {
+		if err := workers.Close(); err != nil {
+			slog.Warn("close worker connections failed", "err", err)
+		}
+	}()
 	svc := controlplane.NewService(platformClient, orchestratorClient, func(endpoint string) controlplane.Worker {
 		return workers.Worker(endpoint)
 	})

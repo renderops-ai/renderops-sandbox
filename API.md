@@ -98,6 +98,19 @@ restart`. The reason is also recorded as a `sandbox.lost` audit event
 (`metadata.reason`). `GET /session` lists lost sandboxes with `"state":
 "lost"`.
 
+Other failures of run, exec, pause and resume answer the same JSON error with
+one of these codes (the cause stays in the server's logs, under the request
+id):
+
+| Status | `code` | Meaning | Retry? |
+| --- | --- | --- | --- |
+| 404 | `sandbox_not_found` | The sandbox is no longer running (its VM was reclaimed) | no: create a new one |
+| 409 | `sandbox_not_active` | The sandbox is in a state that does not allow the call | after it changes state |
+| 503 | `no_capacity` | No worker can fit the sandbox right now | yes, with backoff |
+| 503 | `scheduler_busy` | Placement is contended | yes, with backoff |
+| 503 | `sandbox_unavailable` | The sandbox's worker or the scheduler could not be reached, or the call timed out | yes, with backoff |
+| 500 | `sandbox_operation_failed` | Anything else | no; report the request id |
+
 ## Health
 
 ### `GET /health`

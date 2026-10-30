@@ -246,10 +246,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			result, err := mgr.Execute(r.Context(), sessionID, req.Code, req.Language, runTimeoutSec)
 			if err != nil {
 				slog.Error("session execute failed", "session_id", sessionID, "err", err)
-				if writeIfLost(w, requestID, sessionID, err) {
-					return
-				}
-				http.Error(w, err.Error(), http.StatusNotFound)
+				writeSandboxCallError(w, requestID, sessionID, err)
 				return
 			}
 			execDurationMs := time.Since(start).Seconds() * 1000
@@ -365,10 +362,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			}
 			if err != nil {
 				slog.Error("session exec failed", "session_id", sessionID, "quiet", req.Quiet, "err", err)
-				if writeIfLost(w, requestID, sessionID, err) {
-					return
-				}
-				http.Error(w, err.Error(), http.StatusNotFound)
+				writeSandboxCallError(w, requestID, sessionID, err)
 				return
 			}
 			execDurationMs := time.Since(start).Seconds() * 1000
@@ -464,10 +458,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				slog.Error("session pause failed", "session_id", sessionID, "err", err)
 				recordAuditOutcomeAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.paused", "sandbox", sessionID, "failure",
 					map[string]any{"error": auditError(err), "duration_ms": time.Since(pauseStarted).Milliseconds()})
-				if writeIfLost(w, requestID, sessionID, err) {
-					return
-				}
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				writeSandboxCallError(w, requestID, sessionID, err)
 				return
 			}
 			// Bill active time up to the pause.
@@ -493,10 +484,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				slog.Error("session resume failed", "session_id", sessionID, "err", err)
 				recordAuditOutcomeAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.resumed", "sandbox", sessionID, "failure",
 					map[string]any{"error": auditError(err), "duration_ms": time.Since(resumeStarted).Milliseconds()})
-				if writeIfLost(w, requestID, sessionID, err) {
-					return
-				}
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				writeSandboxCallError(w, requestID, sessionID, err)
 				return
 			}
 			// state + timeline sync to the DB is handled by the manager's state hook

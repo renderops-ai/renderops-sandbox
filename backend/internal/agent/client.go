@@ -7,6 +7,7 @@ import (
 
 	"backend/internal/exitreason"
 	"backend/internal/plane"
+	"backend/internal/rpc"
 	workerv1 "backend/internal/rpc/worker/v1"
 
 	"google.golang.org/grpc/codes"
@@ -188,24 +189,14 @@ func (c *Client) RevokeModelAccess(ctx context.Context, id string) error {
 	return err
 }
 
-// invoke runs one call within timeout (or ctx's earlier deadline) and turns
-// a failure into the errors callers act on. A call cut short by its own
-// deadline or cancellation fails with that context error.
+// invoke runs one call (rpc.Invoke) and turns a failure into the errors
+// callers act on (workerError).
 func invoke[Response any](ctx context.Context, c *Client, timeout time.Duration, call func(context.Context) (Response, error)) (Response, error) {
-	var zero Response
 	if c.err != nil {
+		var zero Response
 		return zero, c.err
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	response, err := call(ctx)
-	if err == nil {
-		return response, nil
-	}
-	if ctx.Err() != nil {
-		return zero, fmt.Errorf("agent call: %w", ctx.Err())
-	}
-	return zero, workerError(err)
+	return rpc.Invoke(ctx, "agent", timeout, call, workerError)
 }
 
 // workerError maps a failed call's status back to the plane errors callers
@@ -230,7 +221,7 @@ func workerError(err error) error {
 		}
 	}
 	if st.Code() == codes.Unavailable {
-		return fmt.Errorf("agent unreachable: %s", st.Message())
+		return fmt.Errorf("agent %w: %s", plane.ErrUnreachable, st.Message())
 	}
 	return fmt.Errorf("agent %s: %s", st.Code(), st.Message())
 }

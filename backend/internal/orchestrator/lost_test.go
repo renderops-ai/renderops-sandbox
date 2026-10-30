@@ -162,16 +162,3 @@ func TestHTTPServerRecordsLostSandboxAndMaps410(t *testing.T) {
 		t.Fatalf("status=%d body=%v", recorder.Code, body)
 	}
 }
-
-func TestClientMapsSandboxLost(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeServiceError(w, &plane.LostError{Reason: "not found on worker after restart"})
-	}))
-	defer server.Close()
-
-	err := NewClient(server.URL, "token").Pause(context.Background(), "sandbox-1")
-	var lost *plane.LostError
-	if !errors.As(err, &lost) || lost.Reason != "not found on worker after restart" {
-		t.Fatalf("pause error = %v", err)
-	}
-}

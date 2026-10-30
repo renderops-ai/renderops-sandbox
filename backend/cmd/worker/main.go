@@ -16,6 +16,7 @@ import (
 	"backend/internal/modelproxy"
 	"backend/internal/orchestrator"
 	"backend/internal/plane"
+	"backend/internal/rpc"
 	workerv1 "backend/internal/rpc/worker/v1"
 	"backend/internal/sandboximage"
 	"backend/internal/session"
@@ -33,7 +34,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -132,9 +132,8 @@ func reportInventory(ctx context.Context, client *orchestrator.Client, workerID 
 	return nil
 }
 
-func startOrchestratorRegistration(ctx context.Context, maxSessions int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager) {
-	baseURL := os.Getenv("ORCHESTRATOR_URL")
-	if baseURL == "" {
+func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Client, maxSessions int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager) {
+	if client == nil {
 		slog.Warn("ORCHESTRATOR_URL not set; worker registration and heartbeat are disabled")
 		return
 	}
@@ -162,7 +161,6 @@ func startOrchestratorRegistration(ctx context.Context, maxSessions int, physica
 		return
 	}
 
-	client := orchestrator.NewClient(baseURL, os.Getenv("WORKER_TOKEN"))
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
@@ -395,6 +393,18 @@ func main() {
 		slog.Warn("CONTROL_PLANE_INTERNAL_URL or WORKER_ID not set; raw usage reporting is disabled")
 	}
 
+	// One connection to the orchestrator, shared by registration, heartbeats,
+	// sandbox reports and the drain at shutdown.
+	var orchestrationClient *orchestrator.Client
+	if orchestratorURL := os.Getenv("ORCHESTRATOR_URL"); orchestratorURL != "" {
+		orchestrationClient = orchestrator.NewClient(orchestratorURL, os.Getenv("WORKER_TOKEN"))
+		defer func() {
+			if err := orchestrationClient.Close(); err != nil {
+				slog.Warn("close orchestrator connections failed", "err", err)
+			}
+		}()
+	}
+
 	var onState session.StateHook
 	var onExit session.ExitHook
 	// A lost sandbox frees its local reservation; with an orchestrator, its
@@ -403,8 +413,7 @@ func main() {
 		admission.Release(sandboxID)
 		return nil
 	}
-	if orchestratorURL, workerID := os.Getenv("ORCHESTRATOR_URL"), os.Getenv("WORKER_ID"); orchestratorURL != "" && workerID != "" {
-		orchestrationClient := orchestrator.NewClient(orchestratorURL, os.Getenv("WORKER_TOKEN"))
+	if workerID := os.Getenv("WORKER_ID"); orchestrationClient != nil && workerID != "" {
 		onLost = func(sandboxID, _, reason string) error {
 			admission.Release(sandboxID)
 			// Usage is accepted only from the placed worker, so flush before
@@ -571,8 +580,8 @@ func main() {
 	grpcListener := multiplexer.MatchWithWriters(cmux.HTTP2MatchHeaderFieldSendSettings("content-type", "application/grpc"))
 	httpListener := multiplexer.Match(cmux.Any())
 	grpcServer := grpc.NewServer(
-		grpc.UnaryInterceptor(worker.UnaryTokenAuth(token)),
-		grpc.StreamInterceptor(worker.StreamTokenAuth(token)),
+		grpc.ChainUnaryInterceptor(rpc.RecoverUnary(), worker.UnaryTokenAuth(token)),
+		grpc.ChainStreamInterceptor(rpc.RecoverStream(), worker.StreamTokenAuth(token)),
 		// Callers hold one connection per worker and ping it to notice a dead
 		// worker, also while no call is in flight.
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
@@ -584,23 +593,23 @@ func main() {
 
 	go func() {
 		slog.Info("worker HTTP and gRPC listening", "addr", bind)
-		if err := grpcServer.Serve(grpcListener); err != nil {
+		if err := grpcServer.Serve(grpcListener); err != nil && !rpc.ListenerClosed(err) {
 			slog.Error("worker gRPC server failed", "err", err)
 		}
 	}()
 	go func() {
-		if err := srv.Serve(httpListener); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(httpListener); err != nil && err != http.ErrServerClosed && !rpc.ListenerClosed(err) {
 			slog.Error("worker HTTP server failed", "err", err)
 		}
 	}()
 	go func() {
-		if err := multiplexer.Serve(); err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
+		if err := multiplexer.Serve(); err != nil && !rpc.ListenerClosed(err) {
 			slog.Error("worker listener failed", "err", err)
 		}
 	}()
 
 	registrationCtx, stopRegistration := context.WithCancel(context.Background())
-	startOrchestratorRegistration(registrationCtx, maxSessions, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr)
+	startOrchestratorRegistration(registrationCtx, orchestrationClient, maxSessions, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -612,10 +621,9 @@ func main() {
 	// removes this worker from subsequent placement queries.
 	workerServer.BeginDrain()
 	stopRegistration()
-	if orchestratorURL, workerID := os.Getenv("ORCHESTRATOR_URL"), os.Getenv("WORKER_ID"); orchestratorURL != "" && workerID != "" {
+	if workerID := os.Getenv("WORKER_ID"); orchestrationClient != nil && workerID != "" {
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := orchestrator.NewClient(orchestratorURL, os.Getenv("WORKER_TOKEN")).
-			SetWorkerDraining(drainCtx, workerID, true)
+		err := orchestrationClient.SetWorkerDraining(drainCtx, workerID, true)
 		drainCancel()
 		if err != nil {
 			slog.Error("mark worker draining failed", "worker_id", workerID, "err", err)

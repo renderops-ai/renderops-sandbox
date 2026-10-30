@@ -56,7 +56,11 @@ func main() {
 	cleanupCancel()
 
 	workers := agent.NewPool(cfg.WorkerToken)
-	defer workers.Close()
+	defer func() {
+		if err := workers.Close(); err != nil {
+			slog.Warn("close worker connections failed", "err", err)
+		}
+	}()
 	service := orchestrator.NewService(
 		db,
 		cfg.HeartbeatTTL,

@@ -23,8 +23,18 @@ import (
 
 type Service struct {
 	db           *platform.Client
-	orchestrator *orchestrator.Client
+	orchestrator Orchestrator
 	workers      WorkerFactory
+}
+
+// Orchestrator is the part of the orchestrator's API the control plane calls
+// (orchestrator.Client).
+type Orchestrator interface {
+	Provision(ctx context.Context, request orchestrator.ProvisionRequest) (orchestrator.Placement, error)
+	Placement(ctx context.Context, sandboxID string) (orchestrator.Placement, error)
+	Pause(ctx context.Context, sandboxID string) error
+	Resume(ctx context.Context, sandboxID string) error
+	Destroy(ctx context.Context, sandboxID string) error
 }
 
 // Worker is the part of a worker's API the control plane calls directly;
@@ -39,7 +49,7 @@ type WorkerFactory func(endpoint string) Worker
 
 var _ plane.Service = (*Service)(nil)
 
-func NewService(db *platform.Client, orchestrationClient *orchestrator.Client, workers WorkerFactory) *Service {
+func NewService(db *platform.Client, orchestrationClient Orchestrator, workers WorkerFactory) *Service {
 	return &Service{db: db, orchestrator: orchestrationClient, workers: workers}
 }
 
@@ -366,7 +376,7 @@ func (s *Service) reconcile(ctx context.Context, sessionID string, err error) er
 		return err
 	}
 	_ = s.orchestrator.Destroy(ctx, sessionID)
-	return fmt.Errorf("this sandbox is no longer running (its VM was reclaimed) — create a new one")
+	return fmt.Errorf("%w: its VM was reclaimed", plane.ErrSandboxNotFound)
 }
 
 func (s *Service) Pause(ctx context.Context, sessionID string) error {

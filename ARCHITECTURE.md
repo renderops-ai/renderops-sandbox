@@ -40,7 +40,7 @@ usage through authenticated private APIs.
 2. Auth middleware resolves API key or Better Auth session.
 3. Control plane validates canonical size, network, and timeout policy.
 4. Control plane inserts sandboxes(state=scheduling).
-5. Control plane -> POST /internal/sandboxes -> orchestrator.
+5. Control plane -> ProvisionSandbox (orchestrator gRPC) -> orchestrator.
 6. Orchestrator transaction samples healthy compatible worker candidates,
    selects the best score, and writes host_id + state=provisioning.
 7. Orchestrator -> CreateSandbox (worker gRPC) -> selected worker.
@@ -92,8 +92,8 @@ Configured defaults in deployment are CPU overcommit 2x and memory overcommit
 ```text
 Client
   -> control plane authentication and ownership check
-  -> orchestrator GET placement
-  -> selected worker /run or /exec
+  -> orchestrator GetPlacement (gRPC)
+  -> selected worker RunCode or ExecCommand (gRPC)
   -> persistent worker-to-guest vsock connection
   -> guest runtime
   -> worker

@@ -288,7 +288,7 @@ func TestUnreachableWorkerReadsAsUnreachable(t *testing.T) {
 	_ = listener.Close() // nothing listens there now
 
 	_, err = newTestPool(t).Worker(endpoint).Exec(context.Background(), "sandbox-1", plane.ExecRequest{Command: "true"})
-	if err == nil || !strings.HasPrefix(err.Error(), "agent unreachable: ") {
+	if !errors.Is(err, plane.ErrUnreachable) || !strings.HasPrefix(err.Error(), "agent unreachable: ") {
 		t.Fatalf("error = %v, want agent unreachable", err)
 	}
 }

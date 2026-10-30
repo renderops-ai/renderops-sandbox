@@ -1,168 +1,283 @@
 package orchestrator
 
 import (
-	"backend/internal/exitreason"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"time"
 
+	"backend/internal/exitreason"
 	"backend/internal/plane"
+	"backend/internal/rpc"
+	orchestratorv1 "backend/internal/rpc/orchestrator/v1"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/status"
 )
 
+const (
+	// callTimeout bounds a call that has no longer limit of its own.
+	callTimeout = 90 * time.Second
+	// lifecycleTimeout bounds pause and resume: longer than the orchestrator's
+	// own wait on the worker (agent.LifecycleTimeout, 10m), so the worker's
+	// answer or error gets back to the caller instead of a timeout here.
+	lifecycleTimeout = 11 * time.Minute
+)
+
+// Client is how the control plane, the preview gateway and workers reach the
+// orchestrator: its gRPC API over one long-lived connection, shared by every
+// call. Close it when done.
 type Client struct {
-	base      string
-	token     string
-	http      *http.Client
-	lifecycle *http.Client // pause and resume: the worker may need minutes
+	conn      *grpc.ClientConn
+	sandboxes orchestratorv1.OrchestratorSandboxServiceClient
+	workers   orchestratorv1.OrchestratorWorkerServiceClient
+	err       error // the orchestrator's URL is unusable; every call fails with it
 }
 
+// NewClient returns a client for the orchestrator at base (http://host:port),
+// presenting token on every call: the control token or the worker token,
+// whichever API the caller uses. It connects on first use.
 func NewClient(base, token string) *Client {
+	base, token = strings.TrimSpace(base), strings.TrimSpace(token)
+	address, err := orchestratorAddress(base)
+	if err != nil {
+		return &Client{err: err}
+	}
+	conn, err := grpc.NewClient(address, rpc.DialOptions(tokenMetadata, token)...)
+	if err != nil {
+		return &Client{err: fmt.Errorf("create orchestrator connection %s: %w", address, err)}
+	}
 	return &Client{
-		base:  strings.TrimRight(strings.TrimSpace(base), "/"),
-		token: strings.TrimSpace(token),
-		http:  &http.Client{Timeout: 90 * time.Second},
-		// Longer than the orchestrator's own pause/resume timeout towards the
-		// worker (agent.LifecycleTimeout, 10m), so the worker's answer or error
-		// gets back to the caller instead of a timeout here.
-		lifecycle: &http.Client{Timeout: 11 * time.Minute},
+		conn:      conn,
+		sandboxes: orchestratorv1.NewOrchestratorSandboxServiceClient(conn),
+		workers:   orchestratorv1.NewOrchestratorWorkerServiceClient(conn),
 	}
 }
 
-func (c *Client) Provision(ctx context.Context, request ProvisionRequest) (Placement, error) {
-	var placement Placement
-	err := c.do(ctx, http.MethodPost, "/internal/sandboxes", request, &placement)
-	return placement, err
+// Close closes the connection.
+func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
 }
 
+// Health reports whether the orchestrator accepts a connection.
+func (c *Client) Health(ctx context.Context) error {
+	if c.err != nil {
+		return c.err
+	}
+	c.conn.Connect()
+	for state := c.conn.GetState(); state != connectivity.Ready; state = c.conn.GetState() {
+		if !c.conn.WaitForStateChange(ctx, state) {
+			return fmt.Errorf("orchestrator unreachable: %w", ctx.Err())
+		}
+	}
+	return nil
+}
+
+func (c *Client) Provision(ctx context.Context, request ProvisionRequest) (Placement, error) {
+	provisioned, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.ProvisionSandboxResponse, error) {
+		return c.sandboxes.ProvisionSandbox(ctx, &orchestratorv1.ProvisionSandboxRequest{
+			SandboxId:    request.SandboxID,
+			UserId:       request.UserID,
+			Image:        request.Image,
+			BillingModel: request.BillingModel,
+			Env:          request.Env,
+			Vcpus:        int32(request.VCPUs),
+			MemoryMb:     int32(request.MemoryMB),
+			DiskGb:       int32(request.DiskGB),
+			Internet:     request.Internet,
+			IdleTimeoutS: int32(request.IdleTimeoutS),
+			MaxLifetimeS: int32(request.MaxLifetimeS),
+			Pool:         request.Pool,
+		})
+	})
+	if err != nil {
+		return Placement{}, err
+	}
+	return placementFromProto(provisioned.GetPlacement()), nil
+}
+
+// Placement returns where a sandbox runs; ErrSandboxNotFound when it has no
+// placement.
 func (c *Client) Placement(ctx context.Context, sandboxID string) (Placement, error) {
-	var placement Placement
-	err := c.do(ctx, http.MethodGet, "/internal/placements/"+sandboxID, nil, &placement)
-	return placement, err
+	found, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.GetPlacementResponse, error) {
+		return c.sandboxes.GetPlacement(ctx, &orchestratorv1.GetPlacementRequest{SandboxId: sandboxID})
+	})
+	if err != nil {
+		return Placement{}, err
+	}
+	return placementFromProto(found.GetPlacement()), nil
 }
 
 func (c *Client) Pause(ctx context.Context, sandboxID string) error {
-	return c.doWith(ctx, c.lifecycle, http.MethodPost, "/internal/sandboxes/"+sandboxID+"/pause", nil, nil)
+	_, err := invoke(ctx, c, lifecycleTimeout, func(ctx context.Context) (*orchestratorv1.PauseSandboxResponse, error) {
+		return c.sandboxes.PauseSandbox(ctx, &orchestratorv1.PauseSandboxRequest{SandboxId: sandboxID})
+	})
+	return err
 }
 
 func (c *Client) Resume(ctx context.Context, sandboxID string) error {
-	return c.doWith(ctx, c.lifecycle, http.MethodPost, "/internal/sandboxes/"+sandboxID+"/resume", nil, nil)
+	_, err := invoke(ctx, c, lifecycleTimeout, func(ctx context.Context) (*orchestratorv1.ResumeSandboxResponse, error) {
+		return c.sandboxes.ResumeSandbox(ctx, &orchestratorv1.ResumeSandboxRequest{SandboxId: sandboxID})
+	})
+	return err
 }
 
+// Destroy removes the sandbox. The exit reason in ctx (exitreason.With) goes
+// with it.
 func (c *Client) Destroy(ctx context.Context, sandboxID string) error {
-	return c.do(ctx, http.MethodDelete, "/internal/sandboxes/"+sandboxID, nil, nil)
+	_, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.DestroySandboxResponse, error) {
+		return c.sandboxes.DestroySandbox(ctx, &orchestratorv1.DestroySandboxRequest{
+			SandboxId: sandboxID, ExitReason: exitreason.From(ctx),
+		})
+	})
+	return err
 }
 
 func (c *Client) RegisterWorker(ctx context.Context, registration WorkerRegistration) error {
-	return c.do(ctx, http.MethodPut, "/internal/workers/"+registration.ID, registration, nil)
+	_, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.RegisterWorkerResponse, error) {
+		return c.workers.RegisterWorker(ctx, &orchestratorv1.RegisterWorkerRequest{
+			WorkerId:            registration.ID,
+			Endpoint:            registration.Endpoint,
+			Pool:                registration.Pool,
+			AllocatableVcpus:    int32(registration.AllocatableVCPUs),
+			AllocatableMemoryMb: int32(registration.AllocatableMemoryMB),
+			AllocatableDiskGb:   int32(registration.AllocatableDiskGB),
+			MaxSandboxes:        int32(registration.MaxSandboxes),
+			SupportedImages:     registration.SupportedImages,
+		})
+	})
+	return err
 }
 
 func (c *Client) Heartbeat(ctx context.Context, workerID string, capacity plane.Capacity) error {
-	return c.do(ctx, http.MethodPost, "/internal/workers/"+workerID+"/heartbeat", capacity, nil)
+	_, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.HeartbeatResponse, error) {
+		return c.workers.Heartbeat(ctx, &orchestratorv1.HeartbeatRequest{
+			WorkerId: workerID,
+			Capacity: &orchestratorv1.Capacity{
+				FreeSlots:           int32(capacity.FreeSlots),
+				MaxSlots:            int32(capacity.MaxSlots),
+				AllocatableVcpus:    int32(capacity.AllocatableVCPUs),
+				AllocatableMemoryMb: int32(capacity.AllocatableMemoryMB),
+				AllocatableDiskGb:   int32(capacity.AllocatableDiskGB),
+				ReservedVcpus:       int32(capacity.ReservedVCPUs),
+				ReservedMemoryMb:    int32(capacity.ReservedMemoryMB),
+				ReservedDiskGb:      int32(capacity.ReservedDiskGB),
+				ReservedSandboxes:   int32(capacity.ReservedSandboxes),
+			},
+		})
+	})
+	return err
 }
 
 func (c *Client) SetWorkerDraining(ctx context.Context, workerID string, draining bool) error {
-	return c.do(
-		ctx,
-		http.MethodPost,
-		"/internal/workers/"+workerID+"/draining",
-		map[string]bool{"draining": draining},
-		nil,
-	)
+	_, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.SetWorkerDrainingResponse, error) {
+		return c.workers.SetWorkerDraining(ctx, &orchestratorv1.SetWorkerDrainingRequest{WorkerId: workerID, Draining: draining})
+	})
+	return err
 }
 
+// ReportWorkerState reports a sandbox's new state. The exit reason in ctx
+// goes with a "destroyed" report.
 func (c *Client) ReportWorkerState(ctx context.Context, workerID, sandboxID, state string) error {
-	return c.do(
-		ctx,
-		http.MethodPost,
-		"/internal/workers/"+workerID+"/sandboxes/"+sandboxID+"/state",
-		map[string]string{"state": state},
-		nil,
-	)
+	_, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.ReportSandboxStateResponse, error) {
+		return c.workers.ReportSandboxState(ctx, &orchestratorv1.ReportSandboxStateRequest{
+			WorkerId: workerID, SandboxId: sandboxID, State: state, ExitReason: exitreason.From(ctx),
+		})
+	})
+	return err
 }
 
 // ReportWorkerLost reports a sandbox whose VM the worker lost, with the reason.
 func (c *Client) ReportWorkerLost(ctx context.Context, workerID, sandboxID, reason string) error {
-	return c.do(
-		ctx,
-		http.MethodPost,
-		"/internal/workers/"+workerID+"/sandboxes/"+sandboxID+"/state",
-		map[string]string{"state": "lost", "reason": reason},
-		nil,
-	)
+	_, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.ReportSandboxLostResponse, error) {
+		return c.workers.ReportSandboxLost(ctx, &orchestratorv1.ReportSandboxLostRequest{
+			WorkerId: workerID, SandboxId: sandboxID, Reason: reason,
+		})
+	})
+	return err
 }
 
 // ReportInventory sends what the worker holds for the orchestrator to
 // reconcile its placements with.
 func (c *Client) ReportInventory(ctx context.Context, workerID string, inventory WorkerInventory) (ReconcileResult, error) {
-	var result ReconcileResult
-	err := c.do(ctx, http.MethodPost, "/internal/workers/"+workerID+"/inventory", inventory, &result)
-	return result, err
-}
-
-func (c *Client) Health(ctx context.Context) error {
-	return c.do(ctx, http.MethodGet, "/health", nil, nil)
-}
-
-func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
-	return c.doWith(ctx, c.http, method, path, body, out)
-}
-
-func (c *Client) doWith(ctx context.Context, client *http.Client, method, path string, body, out any) error {
-	var reader io.Reader
-	if body != nil {
-		payload, err := json.Marshal(body)
-		if err != nil {
-			return fmt.Errorf("marshal orchestrator request: %w", err)
-		}
-		reader = bytes.NewReader(payload)
+	lost := make([]*orchestratorv1.LostSandbox, 0, len(inventory.Lost))
+	for _, sandbox := range inventory.Lost {
+		lost = append(lost, &orchestratorv1.LostSandbox{SandboxId: sandbox.ID, Reason: sandbox.Reason})
 	}
-	request, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
+	reconciled, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.ReportInventoryResponse, error) {
+		return c.workers.ReportInventory(ctx, &orchestratorv1.ReportInventoryRequest{
+			WorkerId:           workerID,
+			SandboxIds:         inventory.Sandboxes,
+			Lost:               lost,
+			DurableCheckpoints: inventory.DurableCheckpoints,
+			Complete:           inventory.Complete,
+		})
+	})
 	if err != nil {
-		return err
+		return ReconcileResult{}, err
 	}
-	request.Header.Set(AuthHeader, c.token)
-	exitreason.Send(request)
-	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return fmt.Errorf("orchestrator unreachable: %w", err)
-	}
-	defer response.Body.Close()
+	return ReconcileResult{MarkedLost: reconciled.GetMarkedLostSandboxIds()}, nil
+}
 
-	raw, _ := io.ReadAll(response.Body)
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		var apiError map[string]string
-		if json.Unmarshal(raw, &apiError) == nil && apiError["error"] != "" {
-			switch apiError["code"] {
-			case "no_capacity":
-				return fmt.Errorf("%w: %s", ErrNoCapacity, apiError["error"])
-			case "scheduler_busy":
-				return fmt.Errorf("%w: %s", ErrPlacementBusy, apiError["error"])
-			case "sandbox_not_found":
-				return fmt.Errorf("%w: %s", ErrSandboxNotFound, apiError["error"])
-			case "worker_not_found":
-				return fmt.Errorf("%w: %s", ErrWorkerNotFound, apiError["error"])
-			case "invalid_state", "invalid_sandbox_state":
-				return fmt.Errorf("%w: %s", ErrInvalidState, apiError["error"])
-			case "sandbox_lost":
-				return &plane.LostError{Reason: apiError["reason"]}
-			default:
-				return fmt.Errorf("orchestrator %s: %s", apiError["code"], apiError["error"])
-			}
-		}
-		return fmt.Errorf("orchestrator returned %d: %s", response.StatusCode, string(raw))
+// invoke runs one call (rpc.Invoke) and turns a failure into the errors
+// callers act on (clientError).
+func invoke[Response any](ctx context.Context, c *Client, timeout time.Duration, call func(context.Context) (Response, error)) (Response, error) {
+	if c.err != nil {
+		var zero Response
+		return zero, c.err
 	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("decode orchestrator response: %w", err)
+	return rpc.Invoke(ctx, "orchestrator", timeout, call, clientError)
+}
+
+// clientError maps a failed call's status back to the errors callers act on,
+// by the OrchestratorError detail the orchestrator attaches.
+func clientError(err error) error {
+	st := status.Convert(err)
+	for _, detail := range st.Details() {
+		orchestratorErr, ok := detail.(*orchestratorv1.OrchestratorError)
+		if !ok {
+			continue
+		}
+		switch orchestratorErr.GetReason() {
+		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_NO_CAPACITY:
+			return fmt.Errorf("%w: %s", ErrNoCapacity, st.Message())
+		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SCHEDULER_BUSY:
+			return fmt.Errorf("%w: %s", ErrPlacementBusy, st.Message())
+		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_WORKER_NOT_FOUND:
+			return fmt.Errorf("%w: %s", ErrWorkerNotFound, st.Message())
+		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SANDBOX_NOT_FOUND:
+			return fmt.Errorf("%w: %s", ErrSandboxNotFound, st.Message())
+		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_INVALID_STATE:
+			return fmt.Errorf("%w: %s", ErrInvalidState, st.Message())
+		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SANDBOX_LOST:
+			return &plane.LostError{Reason: orchestratorErr.GetLostReason()}
 		}
 	}
-	return nil
+	if st.Code() == codes.Unavailable {
+		return fmt.Errorf("orchestrator %w: %s", plane.ErrUnreachable, st.Message())
+	}
+	return fmt.Errorf("orchestrator %s: %s", st.Code(), st.Message())
+}
+
+func placementFromProto(placement *orchestratorv1.Placement) Placement {
+	return Placement{
+		SandboxID: placement.GetSandboxId(),
+		WorkerID:  placement.GetWorkerId(),
+		Endpoint:  placement.GetEndpoint(),
+		State:     placement.GetState(),
+	}
+}
+
+// orchestratorAddress is the host:port of the orchestrator's URL.
+func orchestratorAddress(base string) (string, error) {
+	address, err := rpc.Address(base)
+	if err != nil {
+		return "", fmt.Errorf("invalid orchestrator URL: %w", err)
+	}
+	return address, nil
 }

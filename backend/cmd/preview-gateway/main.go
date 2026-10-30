@@ -32,7 +32,13 @@ func main() {
 		slog.Error("preview signer initialization failed", "err", err)
 		os.Exit(1)
 	}
-	gateway, err := previewgateway.New(domain, signer, orchestrator.NewClient(orchestratorURL, orchestratorToken), workerToken)
+	placements := orchestrator.NewClient(orchestratorURL, orchestratorToken)
+	defer func() {
+		if err := placements.Close(); err != nil {
+			slog.Warn("close orchestrator connections failed", "err", err)
+		}
+	}()
+	gateway, err := previewgateway.New(domain, signer, placements, workerToken)
 	if err != nil {
 		slog.Error("preview gateway initialization failed", "err", err)
 		os.Exit(1)
