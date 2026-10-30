@@ -1092,48 +1092,51 @@ the private network.
 
 ### Orchestrator (`:8090`)
 
-Worker calls send `X-Orchestrator-Token: $WORKER_TOKEN`:
+The orchestrator's API is gRPC (`backend/api/orchestrator/v1/orchestrator.proto`),
+in two services because two callers hold two tokens; each call presents its
+token as `x-orchestrator-token` metadata, and a call with the other caller's
+token is refused. Callers keep one connection to the orchestrator. Outcomes a
+caller acts on (no capacity, scheduler busy, worker or sandbox not found,
+invalid state, lost with its reason) carry an `OrchestratorError` detail.
+`GET /health` on the same port is unauthenticated, for probes.
 
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `PUT` | `/internal/workers/{workerID}` | Register/update endpoint and allocatable capacity |
-| `POST` | `/internal/workers/{workerID}/heartbeat` | Publish authoritative free/reserved capacity |
-| `POST` | `/internal/workers/{workerID}/draining` | Include/exclude worker from new placement |
-| `POST` | `/internal/workers/{workerID}/sandboxes/{sandboxID}/state` | Report lifecycle state (`{"state":"lost","reason":"..."}` for a VM that died) |
-| `POST` | `/internal/workers/{workerID}/inventory` | Reconcile placements with the sandboxes the worker holds |
+`OrchestratorWorkerService`, for workers (`$WORKER_TOKEN`):
 
-The worker sends its inventory right after registering and every minute:
+| RPC | Purpose |
+| --- | --- |
+| `RegisterWorker` | Register/update endpoint and allocatable capacity |
+| `Heartbeat` | Publish authoritative free/reserved capacity |
+| `SetWorkerDraining` | Include/exclude worker from new placement |
+| `ReportSandboxState` | Report a sandbox `active`, `paused` or `destroyed` (with its exit reason) |
+| `ReportSandboxLost` | Report a sandbox whose VM died, with the reason |
+| `ReportInventory` | Reconcile placements with the sandboxes the worker holds |
 
-```json
-{
-  "sandboxes": ["<running or paused sandbox id>", "..."],
-  "lost": [{"id": "<sandbox id>", "reason": "VM crashed (out of memory)"}],
-  "durable_checkpoints": true,
-  "complete": true
-}
-```
-
-`lost` carries lost sandboxes whose report the orchestrator has not yet
-acknowledged. Rows placed on the worker in `active`, `paused`, `resuming` or
-`provisioning` that are not in `sandboxes` are marked `lost` ("not found on
+The worker sends its inventory right after registering and every minute: the
+ids of every sandbox it runs or keeps paused (`sandbox_ids`), lost sandboxes
+whose report the orchestrator has not yet acknowledged (`lost`, each with its
+reason), whether it checkpoints paused sandboxes to object storage
+(`durable_checkpoints`) and whether it recovered its paused sandboxes at start
+(`complete`). Rows placed on the worker in `active`, `paused`, `resuming` or
+`provisioning` that are not in `sandbox_ids` are marked `lost` ("not found on
 worker after restart") and their placement released, except rows changed in
 the last 2 minutes, `provisioning`/`resuming` rows younger than 15 minutes,
-and `paused` rows when the worker checkpoints to object storage
-(`durable_checkpoints`) or could not recover its paused sandboxes
-(`complete: false`). The response lists the ids marked lost.
+and `paused` rows when the worker checkpoints to object storage or could not
+recover its paused sandboxes. The response lists the ids marked lost
+(`marked_lost_sandbox_ids`).
 
-Control-plane calls send
-`X-Orchestrator-Token: $ORCHESTRATOR_TOKEN`:
+`OrchestratorSandboxService`, for the control plane (`$ORCHESTRATOR_TOKEN`):
 
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `POST` | `/internal/placements` | Reserve a healthy worker placement |
-| `GET` | `/internal/placements/{sandboxID}` | Resolve worker ID and endpoint |
-| `DELETE` | `/internal/placements/{sandboxID}` | Release durable placement |
-| `POST` | `/internal/sandboxes` | Place and provision a sandbox |
-| `POST` | `/internal/sandboxes/{sandboxID}/pause` | Pause on assigned worker and update placement |
-| `POST` | `/internal/sandboxes/{sandboxID}/resume` | Reserve and resume on assigned worker |
-| `DELETE` | `/internal/sandboxes/{sandboxID}` | Destroy and release placement |
+| RPC | Purpose |
+| --- | --- |
+| `ProvisionSandbox` | Place and provision a sandbox |
+| `GetPlacement` | Resolve a sandbox's worker, endpoint and state |
+| `PauseSandbox` | Pause on the assigned worker and update the placement |
+| `ResumeSandbox` | Reserve and resume on the assigned worker |
+| `DestroySandbox` | Destroy (with its exit reason) and release the placement |
+
+A destroy whose worker call fails leaves the sandbox `destroying`; the
+orchestrator destroys it again every minute once it has been `destroying` for
+3 minutes and its worker heartbeats.
 
 ### Worker (`:9876`)
 

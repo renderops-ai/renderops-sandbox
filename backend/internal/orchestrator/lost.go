@@ -41,22 +41,22 @@ var reconcileStates = []string{"active", "paused", "resuming", "provisioning"}
 // WorkerInventory is what a worker holds, sent on start and periodically.
 type WorkerInventory struct {
 	// Sandboxes are the ids of every sandbox the worker runs or keeps paused.
-	Sandboxes []string `json:"sandboxes"`
+	Sandboxes []string
 	// Lost are sandboxes the worker lost whose report it has not had
 	// acknowledged.
-	Lost []LostSandbox `json:"lost,omitempty"`
+	Lost []LostSandbox
 	// DurableCheckpoints is true when the worker checkpoints paused sandboxes
 	// to object storage, so a paused sandbox can outlive its local files.
-	DurableCheckpoints bool `json:"durable_checkpoints"`
+	DurableCheckpoints bool
 	// Complete is false when the worker could not recover its paused
 	// sandboxes at start, so missing paused rows prove nothing.
-	Complete bool `json:"complete"`
+	Complete bool
 }
 
 // LostSandbox is a sandbox a worker lost, with the reason.
 type LostSandbox struct {
-	ID     string `json:"id"`
-	Reason string `json:"reason"`
+	ID     string
+	Reason string
 }
 
 // PlacedSandbox is a sandbox row placed on a worker.
@@ -68,7 +68,7 @@ type PlacedSandbox struct {
 
 // ReconcileResult is what a reconcile changed.
 type ReconcileResult struct {
-	MarkedLost []string `json:"marked_lost"`
+	MarkedLost []string
 }
 
 // ReportWorkerLost records a sandbox the worker lost. A row that is no longer

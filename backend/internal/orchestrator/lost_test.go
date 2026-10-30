@@ -2,12 +2,8 @@ package orchestrator
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -124,41 +120,5 @@ func TestResumeOfLostSandboxSkipsCleanupPause(t *testing.T) {
 	}
 	if len(store.lostMarks) != 1 || !slices.Contains(store.lostMarks[0].from, "resuming") {
 		t.Fatalf("lost marks = %+v", store.lostMarks)
-	}
-}
-
-func TestHTTPServerRecordsLostSandboxAndMaps410(t *testing.T) {
-	store := &fakeStore{}
-	server := NewHTTPServer(NewService(store, time.Minute), "control", "worker").Handler()
-
-	request := httptest.NewRequest(http.MethodPost, "/internal/workers/worker-2/sandboxes/sandbox-1/state",
-		strings.NewReader(`{"state":"lost","reason":"VM crashed (out of memory)"}`))
-	request.Header.Set(AuthHeader, "worker")
-	response := httptest.NewRecorder()
-	server.ServeHTTP(response, request)
-	if response.Code != http.StatusNoContent {
-		t.Fatalf("status = %d body=%s", response.Code, response.Body.String())
-	}
-	if len(store.lostMarks) != 1 || store.lostMarks[0].reason != "VM crashed (out of memory)" || store.lostMarks[0].workerID != "worker-2" {
-		t.Fatalf("lost marks = %+v", store.lostMarks)
-	}
-
-	inventory := httptest.NewRequest(http.MethodPost, "/internal/workers/worker-2/inventory",
-		strings.NewReader(`{"sandboxes":[],"durable_checkpoints":true,"complete":true}`))
-	inventory.Header.Set(AuthHeader, "worker")
-	response = httptest.NewRecorder()
-	server.ServeHTTP(response, inventory)
-	if response.Code != http.StatusOK || store.listedWorker != "worker-2" {
-		t.Fatalf("inventory status = %d body=%s", response.Code, response.Body.String())
-	}
-
-	recorder := httptest.NewRecorder()
-	writeServiceError(recorder, &plane.LostError{Reason: "VM crashed (out of memory)"})
-	var body map[string]string
-	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if recorder.Code != http.StatusGone || body["code"] != "sandbox_lost" || body["reason"] != "VM crashed (out of memory)" {
-		t.Fatalf("status=%d body=%v", recorder.Code, body)
 	}
 }

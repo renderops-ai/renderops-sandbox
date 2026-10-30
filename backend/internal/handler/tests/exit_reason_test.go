@@ -15,7 +15,9 @@ func TestPublicDeleteCannotChooseExitCause(t *testing.T) {
 	server := newTestServer(t, testDeps{sessionSvc: svc, resolver: &fakePlatformService{record: platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10}}})
 	req := httptest.NewRequest(http.MethodDelete, "/session/sandbox-1", nil)
 	req.Header.Set("Authorization", "Bearer ro_live_test-key")
-	req.Header.Set(exitreason.Header, exitreason.MaxLifetime)
+	// The header internal callers once used for the cause; a public caller
+	// sending it, or anything else, still gets "deleted".
+	req.Header.Set("X-Spawn-Exit-Reason", exitreason.MaxLifetime)
 	res := httptest.NewRecorder()
 	server.ServeHTTP(res, req)
 	if res.Code != http.StatusNoContent || svc.destroyReason != exitreason.Deleted {

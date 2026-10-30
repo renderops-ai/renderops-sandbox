@@ -40,20 +40,20 @@ const (
 )
 
 type WorkerRegistration struct {
-	ID                  string   `json:"id"`
-	Endpoint            string   `json:"endpoint"`
-	Pool                string   `json:"pool"`
-	AllocatableVCPUs    int      `json:"allocatable_vcpus"`
-	AllocatableMemoryMB int      `json:"allocatable_memory_mb"`
-	AllocatableDiskGB   int      `json:"allocatable_disk_gb"`
-	MaxSandboxes        int      `json:"max_sandboxes"`
-	SupportedImages     []string `json:"supported_images"`
+	ID                  string
+	Endpoint            string
+	Pool                string
+	AllocatableVCPUs    int
+	AllocatableMemoryMB int
+	AllocatableDiskGB   int
+	MaxSandboxes        int
+	SupportedImages     []string
 }
 
 type PlacementRequest struct {
-	Pool              string   `json:"pool"`
-	Image             string   `json:"image"`
-	ExcludedWorkerIDs []string `json:"-"`
+	Pool              string
+	Image             string
+	ExcludedWorkerIDs []string
 }
 
 // PlacementPolicy is owned by the orchestrator and cannot be overridden by an
@@ -64,14 +64,14 @@ type PlacementPolicy struct {
 }
 
 type Placement struct {
-	SandboxID string `json:"sandbox_id"`
-	WorkerID  string `json:"worker_id"`
-	Endpoint  string `json:"endpoint"`
-	State     string `json:"state,omitempty"`
+	SandboxID string
+	WorkerID  string
+	Endpoint  string
+	State     string
 }
 
 type ProvisionRequest struct {
-	Pool string `json:"pool,omitempty"`
+	Pool string
 	plane.CreateRequest
 }
 
@@ -315,13 +315,6 @@ func (s *Service) Placement(ctx context.Context, sandboxID string) (Placement, b
 		return Placement{}, false, errors.New("sandbox id is required")
 	}
 	return s.store.GetPlacement(ctx, sandboxID)
-}
-
-func (s *Service) Release(ctx context.Context, sandboxID string) error {
-	if strings.TrimSpace(sandboxID) == "" {
-		return errors.New("sandbox id is required")
-	}
-	return s.store.ReleasePlacement(ctx, sandboxID, "")
 }
 
 // Provision reserves capacity before booting and finalizes the sandbox only

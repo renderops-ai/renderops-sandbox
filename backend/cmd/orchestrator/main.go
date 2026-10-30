@@ -73,17 +73,15 @@ func main() {
 		}),
 	)
 	server := &http.Server{
-		Handler:           orchestrator.NewHTTPServer(service, cfg.Token, cfg.WorkerToken).Handler(),
+		Handler:           orchestrator.HealthHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		// Pause and resume wait for the worker for up to agent.LifecycleTimeout.
-		WriteTimeout:   agent.LifecycleTimeout + 30*time.Second,
-		IdleTimeout:    60 * time.Second,
-		MaxHeaderBytes: 1 << 20,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
-	// gRPC and HTTP share the port. Callers move from the REST API to gRPC;
-	// HTTP then keeps the health check.
+	// gRPC (the API) and HTTP (the health check) share the port.
 	listener, err := net.Listen("tcp", ":"+cfg.Port)
 	if err != nil {
 		slog.Error("orchestrator listen failed", "port", cfg.Port, "err", err)

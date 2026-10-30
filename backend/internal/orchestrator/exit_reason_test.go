@@ -2,10 +2,7 @@ package orchestrator
 
 import (
 	"backend/internal/exitreason"
-	"bytes"
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -33,17 +30,5 @@ func TestWorkerExitCauseReachesStore(t *testing.T) {
 		if store.reason != reason {
 			t.Fatalf("store got exit reason %q, want %q", store.reason, reason)
 		}
-	}
-}
-
-func TestInvalidInternalExitCauseRejected(t *testing.T) {
-	server := NewHTTPServer(NewService(&fakeStore{}, time.Minute), "control-secret", "worker-secret")
-	req := httptest.NewRequest(http.MethodPost, "/internal/workers/worker-1/sandboxes/sandbox-1/state", bytes.NewBufferString(`{"state":"destroyed"}`))
-	req.Header.Set(AuthHeader, "worker-secret")
-	req.Header.Set(exitreason.Header, "guessed-oom")
-	res := httptest.NewRecorder()
-	server.Handler().ServeHTTP(res, req)
-	if res.Code != http.StatusBadRequest {
-		t.Fatal(res.Code)
 	}
 }

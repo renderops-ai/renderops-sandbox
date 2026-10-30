@@ -252,6 +252,14 @@ func (tokens serviceTokenMap) admit(ctx context.Context, method string) bool {
 	return want != "" && len(presented) == 1 && subtle.ConstantTimeCompare([]byte(presented[0]), []byte(want)) == 1
 }
 
+type requestIDContextKey struct{}
+
+// requestIDFromContext is the call's request id (RequestID), for its logs.
+func requestIDFromContext(ctx context.Context) string {
+	requestID, _ := ctx.Value(requestIDContextKey{}).(string)
+	return requestID
+}
+
 // RequestID gives each call the request id the orchestrator logs: the
 // caller's x-request-id metadata, or a new one.
 func RequestID() grpc.UnaryServerInterceptor {

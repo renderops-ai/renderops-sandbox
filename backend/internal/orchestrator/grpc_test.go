@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,7 +281,7 @@ func TestGRPCSharesThePortWithHTTP(t *testing.T) {
 	grpcListener := multiplexer.MatchWithWriters(cmux.HTTP2MatchHeaderFieldSendSettings("content-type", "application/grpc"))
 	httpListener := multiplexer.Match(cmux.Any())
 	grpcServer := NewGRPCServer(service, testControlToken, testWorkerToken)
-	httpServer := &http.Server{Handler: NewHTTPServer(service, testControlToken, testWorkerToken).Handler()}
+	httpServer := &http.Server{Handler: HealthHandler()}
 	go func() { _ = grpcServer.Serve(grpcListener) }()
 	go func() { _ = httpServer.Serve(httpListener) }()
 	go func() { _ = multiplexer.Serve() }()
@@ -449,3 +451,22 @@ type fakeServerStream struct {
 }
 
 func (s *fakeServerStream) Context() context.Context { return s.ctx }
+
+func TestGRPCStateReportRejectsAnUnknownExitReason(t *testing.T) {
+	store := &exitStore{}
+	_, workers := grpcClients(t, NewService(store, time.Minute))
+	_, err := workers.ReportSandboxState(withToken(testWorkerToken), &orchestratorv1.ReportSandboxStateRequest{
+		WorkerId: "worker-1", SandboxId: "sandbox-1", State: "destroyed", ExitReason: "guessed-oom",
+	})
+	if status.Code(err) != codes.InvalidArgument || store.releaseState != "" {
+		t.Fatalf("err = %v, released %q", err, store.releaseState)
+	}
+}
+
+func TestHealthHandler(t *testing.T) {
+	rec := httptest.NewRecorder()
+	HealthHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"role":"orchestrator"`) {
+		t.Fatalf("health = %d %s", rec.Code, rec.Body.String())
+	}
+}
