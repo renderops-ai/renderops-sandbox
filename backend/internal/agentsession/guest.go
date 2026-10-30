@@ -26,7 +26,7 @@ import (
 //	  prompts/<seq>.jsonl  the turn's input for user message <seq>: one
 //	                       stream-json user message (text + images)
 //	  attachments/<seq>/   the turn's images as files, for the agent to use
-//	  turns/<seq>/         mkdir = the turn's start lock; pid, stopped
+//	  turns/<seq>/         mkdir = the turn's start lock; claim, pid, stopped
 //	  events.jsonl         the journal: stream-json + spawn markers
 //	  stderr.log           Claude Code's stderr (never published)
 //	  turn.pgid            "<pid> <seq> <starttime>" while a turn runs
@@ -58,12 +58,19 @@ type guestPaths struct {
 	Repo string
 	Proc string
 	Tmp  string
-	// StartTicks is how many 0.2 s ticks Deliver waits for the wrapper.
+	// StartTicks is how many 0.2 s ticks Deliver waits for the wrapper while
+	// its launcher still runs (a launcher that exited ends the wait at once).
 	StartTicks int
 }
 
+// defaultStartTicks (10 s) leaves a CPU-starved guest room to fork the
+// wrapper: on a loaded test host it took over 2 s to record itself. Giving
+// up is safe (see deliverScript), and Deliver's exec (deliverTimeoutS) has
+// room for the input and images written before the wait.
+const defaultStartTicks = 50
+
 func defaultPaths(sessionID string) guestPaths {
-	return guestPaths{Base: agentRoot + "/" + sessionID, Repo: defaultRepoDir, Proc: "/proc", Tmp: guestTmpDir, StartTicks: 50}
+	return guestPaths{Base: agentRoot + "/" + sessionID, Repo: defaultRepoDir, Proc: "/proc", Tmp: guestTmpDir, StartTicks: defaultStartTicks}
 }
 
 // shellCommand wraps a script for the guest's persistent shell.
@@ -198,8 +205,10 @@ func envFile(model map[string]string) string {
 }
 
 // turnScript is the turn wrapper, started detached (setsid) per turn with the
-// turn's seq. It records itself in turn.pgid, writes turn_start, runs Claude
-// Code under timeout with the turn's input as streaming input (stdin is
+// turn's seq. It first takes the turn's claim (turns/<seq>/claim), and exits
+// without running the turn if Deliver gave up and took it (deliverScript).
+// It records itself in turn.pgid, writes turn_start, runs Claude Code under
+// timeout with the turn's input as streaming input (stdin is
 // prompts/<seq>.jsonl, a stream-json user message that can carry images),
 // then writes turn_end with the exit status. A turn delivered as
 // prompts/<seq>.txt (before streaming input) runs the old way, stdin from
@@ -218,6 +227,7 @@ proc=%s
 turn_s=%d
 seq=$1
 ev="$base/events.jsonl"
+mkdir "$base/turns/$seq/claim" 2>/dev/null || exit 0
 start=
 st=$(cat "$proc/$$/stat" 2>/dev/null || true)
 if [ -n "$st" ]; then st=${st##*) }; set -- $st; start=${20:-}; fi
@@ -279,7 +289,12 @@ for block in msg["message"]["content"]:
 // deliverScript starts the turn for user message seq, at most once: the
 // turns/<seq> mkdir is the lock. The input is either inline or, when staged,
 // the prompts/<seq>.jsonl.part stageScript wrote. It waits until the wrapper
-// has recorded itself, so the next poll sees the turn.
+// has recorded itself, so the next poll sees the turn. It stops waiting when
+// the launcher exits before the wrapper claimed the turn (it cannot start) or
+// after StartTicks (a starved guest might start it later), and then takes the
+// turn's claim itself before it reports start_failed, so a late wrapper never
+// runs the turn: a turn runs or is start_failed, never both. A wrapper that
+// holds the claim is recording itself: the turn started.
 func deliverScript(p guestPaths, seq int64, input []byte, staged bool) string {
 	write := fmt.Sprintf(`printf %%s %s | base64 -d > "$base/prompts/$seq.jsonl"`, b64(string(input)))
 	if staged {
@@ -295,9 +310,13 @@ if grep -q '"type":"image"' "$base/prompts/$seq.jsonl" 2>/dev/null && command -v
 	python3 -c %s "$base/prompts/$seq.jsonl" "$base/attachments/$seq" 2>>"$base/stderr.log" || true
 fi
 setsid sh "$base/turn.sh" "$seq" </dev/null >/dev/null 2>&1 &
+launcher=$!
 i=0
-while [ ! -f "$base/turns/$seq/pid" ] && [ "$i" -lt %d ]; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done
-if [ -f "$base/turns/$seq/pid" ]; then echo "started"; exit 0; fi
+while [ ! -f "$base/turns/$seq/pid" ] && [ "$i" -lt %d ]; do
+	if [ ! -d "$base/turns/$seq/claim" ] && ! kill -0 "$launcher" 2>/dev/null; then break; fi
+	sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1))
+done
+if [ -f "$base/turns/$seq/pid" ] || ! mkdir "$base/turns/$seq/claim" 2>/dev/null; then echo "started"; exit 0; fi
 printf '\n{"type":"spawn","event":"turn_end","seq":%%s,"exit":127,"reason":"start_failed"}\n' "$seq" >> "$base/events.jsonl"
 echo "start_failed"`, shellQuote(p.Base), seq, write, shellQuote(saveImagesPy), max(p.StartTicks, 1)))
 }

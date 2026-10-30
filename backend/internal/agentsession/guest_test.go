@@ -54,8 +54,10 @@ func newGuest(t *testing.T, shell string) *guestEnv {
 			Repo: filepath.Join(root, "repo"),
 			Proc: filepath.Join(root, "proc"),
 			Tmp:  filepath.Join(root, "tmp"),
-			// Long enough for a real wrapper, short for the start_failed case.
-			StartTicks: 10,
+			// The guest's budget, not a short one: under go test ./... load
+			// a wrapper took over 2 s to record itself. A wrapper that cannot
+			// start is found when its launcher exits.
+			StartTicks: defaultStartTicks,
 		}}
 	for _, dir := range []string{g.bin, g.home, g.paths.Repo, filepath.Join(g.paths.Proc, "net")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -416,9 +418,11 @@ func TestDeliverRunsOneTurnPerSeqAndResumes(t *testing.T) {
 			string(input(g.paths, 2, "Fix issue #2"))+string(input(g.paths, 5, "-also add a test")); got != want {
 			t.Fatalf("%s: claude stdin = %q, want %q", sh, got, want)
 		}
-		if _, err := os.Stat(filepath.Join(g.paths.Base, "turn.pgid")); !os.IsNotExist(err) {
-			t.Fatalf("%s: turn.pgid left behind", sh)
-		}
+		// The wrapper removes turn.pgid just after it writes turn_end.
+		waitFor(t, func() bool {
+			_, err := os.Stat(filepath.Join(g.paths.Base, "turn.pgid"))
+			return os.IsNotExist(err)
+		})
 
 		events, d := decodeAll(t, []byte(g.events()))
 		if d.Busy() || d.Offset() != int64(len(g.events())) {
@@ -469,12 +473,45 @@ func TestDeliverReportsAWrapperThatNeverStarts(t *testing.T) {
 		g := newGuest(t, sh)
 		g.setup()
 		g.script("setsid", "exit 0") // the wrapper never runs
+		// A budget (40 s) past run's 30 s limit: only the launcher's exit
+		// can end the wait in time.
+		g.paths.StartTicks = 200
 		out, _, code := g.run(deliverScript(g.paths, 2, input(g.paths, 2, "hi"), false))
 		if code != 0 || strings.TrimSpace(out) != "start_failed" {
 			t.Fatalf("%s: deliver = %q %d", sh, out, code)
 		}
 		if !strings.Contains(g.events(), `"seq":2,"exit":127,"reason":"start_failed"`) {
 			t.Fatalf("%s: journal %q", sh, g.events())
+		}
+	}
+}
+
+// A wrapper that starts after Deliver gave up on it never runs the turn: the
+// turn is start_failed only, not start_failed and then run.
+func TestDeliverGivesUpOnALateWrapperForGood(t *testing.T) {
+	for _, sh := range shells(t) {
+		g := newGuest(t, sh)
+		g.script("claude", fakeClaude)
+		g.setup()
+		g.paths.StartTicks = 1
+		release, done := filepath.Join(g.root, "release"), filepath.Join(g.root, "done")
+		// The launcher stays alive until released (30 s at most), so only the
+		// budget ends Deliver's wait; then the wrapper runs.
+		g.script("setsid", fmt.Sprintf(`i=0; while [ ! -f %s ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done; "$@"; : > %s`,
+			shellQuote(release), shellQuote(done)))
+		out, _, code := g.run(deliverScript(g.paths, 2, input(g.paths, 2, "hi"), false))
+		if code != 0 || strings.TrimSpace(out) != "start_failed" {
+			t.Fatalf("%s: deliver = %q %d", sh, out, code)
+		}
+		g.write(release, "")
+		waitFor(t, func() bool { _, err := os.Stat(done); return err == nil })
+		if want := "\n" + `{"type":"spawn","event":"turn_end","seq":2,"exit":127,"reason":"start_failed"}` + "\n"; g.events() != want {
+			t.Fatalf("%s: journal %q, want %q", sh, g.events(), want)
+		}
+		for _, name := range []string{filepath.Join(g.home, "claude-args"), filepath.Join(g.paths.Base, "turn.pgid"), filepath.Join(g.paths.Base, "turns", "2", "pid")} {
+			if _, err := os.Stat(name); !os.IsNotExist(err) {
+				t.Fatalf("%s: the late wrapper ran the turn: %s exists (%v)", sh, name, err)
+			}
 		}
 	}
 }
