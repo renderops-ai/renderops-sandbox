@@ -288,9 +288,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeHTTPError(w, http.StatusConflict, "invalid_sandbox_state", err.Error())
 	default:
 		status := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "invalid") ||
-			strings.Contains(err.Error(), "required") ||
-			strings.Contains(err.Error(), "must be") {
+		if isInvalidRequest(err) {
 			status = http.StatusBadRequest
 		}
 		writeHTTPError(w, status, "orchestration_failed", err.Error())

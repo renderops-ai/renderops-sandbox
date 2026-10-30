@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"backend/internal/exitreason"
 	"backend/internal/plane"
 )
 
@@ -145,6 +146,7 @@ type fakeWorkerClient struct {
 	destroyErr error
 	// destroyCtxErr is the destroy context's error when the call arrived.
 	destroyCtxErr error
+	destroyReason string
 }
 
 func (f *fakeWorkerClient) Create(_ context.Context, request plane.CreateRequest) (plane.CreateResponse, error) {
@@ -163,7 +165,7 @@ func (f *fakeWorkerClient) Resume(_ context.Context, id string) error {
 }
 
 func (f *fakeWorkerClient) Destroy(ctx context.Context, id string) error {
-	f.destroyed, f.destroyCtxErr = id, ctx.Err()
+	f.destroyed, f.destroyCtxErr, f.destroyReason = id, ctx.Err(), exitreason.From(ctx)
 	return f.destroyErr
 }
 

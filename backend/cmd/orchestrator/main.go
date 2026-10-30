@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +17,9 @@ import (
 	"backend/internal/orchestrator"
 	orchestratorconfig "backend/internal/orchestrator/config"
 	"backend/internal/platform"
+	"backend/internal/rpc"
+
+	"github.com/soheilhy/cmux"
 )
 
 const (
@@ -65,7 +69,6 @@ func main() {
 		}),
 	)
 	server := &http.Server{
-		Addr:              ":" + cfg.Port,
 		Handler:           orchestrator.NewHTTPServer(service, cfg.Token, cfg.WorkerToken).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -75,15 +78,37 @@ func main() {
 		MaxHeaderBytes: 1 << 20,
 	}
 
+	// gRPC and HTTP share the port. Callers move from the REST API to gRPC;
+	// HTTP then keeps the health check.
+	listener, err := net.Listen("tcp", ":"+cfg.Port)
+	if err != nil {
+		slog.Error("orchestrator listen failed", "port", cfg.Port, "err", err)
+		os.Exit(1)
+	}
+	multiplexer := cmux.New(listener)
+	grpcListener := multiplexer.MatchWithWriters(cmux.HTTP2MatchHeaderFieldSendSettings("content-type", "application/grpc"))
+	httpListener := multiplexer.Match(cmux.Any())
+	grpcServer := orchestrator.NewGRPCServer(service, cfg.Token, cfg.WorkerToken)
+
+	slog.Info(
+		"orchestrator listening",
+		"port", cfg.Port,
+		"cpu_overcommit_ratio", cfg.CPUOvercommitRatio,
+		"memory_overcommit_ratio", cfg.MemoryOvercommitRatio,
+	)
 	go func() {
-		slog.Info(
-			"orchestrator listening",
-			"port", cfg.Port,
-			"cpu_overcommit_ratio", cfg.CPUOvercommitRatio,
-			"memory_overcommit_ratio", cfg.MemoryOvercommitRatio,
-		)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("orchestrator server failed", "err", err)
+		if err := grpcServer.Serve(grpcListener); err != nil && !rpc.ListenerClosed(err) {
+			slog.Error("orchestrator gRPC server failed", "err", err)
+		}
+	}()
+	go func() {
+		if err := server.Serve(httpListener); err != nil && err != http.ErrServerClosed && !rpc.ListenerClosed(err) {
+			slog.Error("orchestrator HTTP server failed", "err", err)
+		}
+	}()
+	go func() {
+		if err := multiplexer.Serve(); err != nil && !rpc.ListenerClosed(err) {
+			slog.Error("orchestrator listener failed", "err", err)
 			os.Exit(1)
 		}
 	}()
@@ -135,9 +160,22 @@ func main() {
 	<-quit
 	close(cleanupStop)
 
+	// Both servers stop taking calls at once, and the calls in flight share
+	// 10 s to finish.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	grpcStopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(grpcStopped)
+	}()
 	if err := server.Shutdown(ctx); err != nil {
 		slog.Warn("orchestrator shutdown failed", "err", err)
+	}
+	select {
+	case <-grpcStopped:
+	case <-ctx.Done():
+		grpcServer.Stop()
+		<-grpcStopped
 	}
 }
