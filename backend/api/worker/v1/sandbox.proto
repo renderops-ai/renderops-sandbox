@@ -1,0 +1,178 @@
+syntax = "proto3";
+
+package renderops.worker.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "backend/internal/rpc/worker/v1;workerv1";
+
+// WorkerSandboxService is the worker's sandbox API. The orchestrator and the
+// control plane call it over one long-lived connection per worker, so any
+// number of concurrent calls share that connection. Every call carries the
+// x-worker-token metadata.
+//
+// A failed call's status carries a WorkerError detail when the caller acts on
+// the outcome (no capacity, not found, not active, lost).
+service WorkerSandboxService {
+  rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse);
+  rpc RunCode(RunCodeRequest) returns (RunCodeResponse);
+  rpc ExecCommand(ExecCommandRequest) returns (ExecCommandResponse);
+  // Pause and resume finish even if the caller goes away: stopping halfway
+  // would leave a sandbox neither running nor checkpointed.
+  rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse);
+  rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+  rpc DestroySandbox(DestroySandboxRequest) returns (DestroySandboxResponse);
+  rpc StartIDE(StartIDERequest) returns (StartIDEResponse);
+  rpc GrantGitAccess(GrantGitAccessRequest) returns (GrantGitAccessResponse);
+  rpc RevokeGitAccess(RevokeGitAccessRequest) returns (RevokeGitAccessResponse);
+  rpc GrantModelAccess(GrantModelAccessRequest) returns (GrantModelAccessResponse);
+  rpc RevokeModelAccess(RevokeModelAccessRequest) returns (RevokeModelAccessResponse);
+}
+
+message CreateSandboxRequest {
+  string sandbox_id = 1;
+  string user_id = 2;
+  string image = 3;
+  string billing_model = 4;
+  map<string, string> env = 5;
+  int32 vcpus = 6;
+  int32 memory_mb = 7;
+  int32 disk_gb = 8;
+  bool internet = 9;
+  int32 idle_timeout_s = 10;
+  int32 max_lifetime_s = 11;
+}
+
+message CreateSandboxResponse {
+  string sandbox_id = 1;
+  string state = 2;
+  string image = 3;
+  int32 vcpus = 4;
+  int32 memory_mb = 5;
+  int32 disk_gb = 6;
+}
+
+// Code, commands and their output are bytes, not strings: proto3 strings must
+// be valid UTF-8, and a call must not fail because a command printed binary.
+message RunCodeRequest {
+  string sandbox_id = 1;
+  bytes code = 2;
+  string language = 3;
+  int32 timeout_s = 4;
+}
+
+message RunCodeResponse {
+  ExecResult result = 1;
+}
+
+message ExecCommandRequest {
+  string sandbox_id = 1;
+  bytes command = 2;
+  int32 timeout_s = 3;
+  // Refuse a sandbox that is not running instead of resuming it first.
+  bool active_only = 4;
+  // Do not count the command as activity (idle timer, run count, exit code).
+  bool passive = 5;
+  // Keep the output out of the sandbox's log stream; it is still returned.
+  bool quiet = 6;
+}
+
+message ExecCommandResponse {
+  ExecResult result = 1;
+}
+
+message ExecResult {
+  bool output_logs_captured = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  // Seconds: the whole call on the worker, and the command in the guest.
+  double duration = 4;
+  double guest_duration = 5;
+  int64 exit_code = 6;
+  string termination_reason = 7;
+}
+
+message PauseSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message PauseSandboxResponse {}
+
+message ResumeSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message ResumeSandboxResponse {}
+
+message DestroySandboxRequest {
+  string sandbox_id = 1;
+  // Why the sandbox ends (exitreason values); empty means unknown.
+  string exit_reason = 2;
+}
+
+message DestroySandboxResponse {}
+
+message StartIDERequest {
+  string sandbox_id = 1;
+}
+
+message StartIDEResponse {
+  uint32 port = 1;
+  string state = 2;
+}
+
+message GrantGitAccessRequest {
+  string sandbox_id = 1;
+  string repository = 2;
+  // Short-lived, repository-scoped token; the worker keeps it in memory only.
+  string token = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message GrantGitAccessResponse {
+  string remote_url = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message RevokeGitAccessRequest {
+  string sandbox_id = 1;
+}
+
+message RevokeGitAccessResponse {}
+
+message GrantModelAccessRequest {
+  string sandbox_id = 1;
+  string provider = 2;
+  string model = 3;
+  // Proxy token the guest presents; never a provider key.
+  string token = 4;
+  google.protobuf.Timestamp expires_at = 5;
+}
+
+message GrantModelAccessResponse {
+  string base_url = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message RevokeModelAccessRequest {
+  string sandbox_id = 1;
+}
+
+message RevokeModelAccessResponse {}
+
+enum WorkerErrorReason {
+  WORKER_ERROR_REASON_UNSPECIFIED = 0;
+  // The worker cannot fit the sandbox; the orchestrator tries another worker.
+  WORKER_ERROR_REASON_NO_CAPACITY = 1;
+  WORKER_ERROR_REASON_SANDBOX_NOT_FOUND = 2;
+  // The sandbox is not running and the call asked not to resume it.
+  WORKER_ERROR_REASON_SANDBOX_NOT_ACTIVE = 3;
+  // The sandbox's VM is gone; it can only be removed.
+  WORKER_ERROR_REASON_SANDBOX_LOST = 4;
+}
+
+message WorkerError {
+  WorkerErrorReason reason = 1;
+  // Why the VM is gone, for WORKER_ERROR_REASON_SANDBOX_LOST.
+  string lost_reason = 2;
+}

@@ -39,6 +39,7 @@ import (
 
 	"github.com/soheilhy/cmux"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 )
 
 func setupLogger() {
@@ -575,8 +576,14 @@ func main() {
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(worker.UnaryTokenAuth(token)),
 		grpc.StreamInterceptor(worker.StreamTokenAuth(token)),
+		// Callers hold one connection per worker and ping it to notice a dead
+		// worker, also while no call is in flight.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
+		grpc.MaxRecvMsgSize(plane.MaxMessageBytes),
+		grpc.MaxSendMsgSize(plane.MaxMessageBytes),
 	)
 	workerv1.RegisterWorkerTerminalServiceServer(grpcServer, worker.NewTerminalGRPCServer(sessionMgr))
+	workerv1.RegisterWorkerSandboxServiceServer(grpcServer, worker.NewSandboxGRPCServer(workerServer, ideManager))
 
 	go func() {
 		slog.Info("worker HTTP and gRPC listening", "addr", bind)
@@ -622,19 +629,16 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		slog.Error("worker HTTP shutdown failed", "err", err)
 	}
+	cancel()
+	// Refuse new gRPC calls but let those in flight (an exec, a pause, a
+	// resume) finish while sandboxes are paused, like HTTP handlers. Terminal
+	// streams end as their sandboxes pause; whatever is still open after
+	// that is closed.
 	grpcStopped := make(chan struct{})
 	go func() {
 		grpcServer.GracefulStop()
 		close(grpcStopped)
 	}()
-	select {
-	case <-grpcStopped:
-	case <-time.After(5 * time.Second):
-		slog.Warn("forcing worker gRPC streams closed during drain")
-		grpcServer.Stop()
-		<-grpcStopped
-	}
-	cancel()
 
 	pauseTimeout := time.Duration(envInt("SHUTDOWN_GRACE_PERIOD_SECONDS", 300)) * time.Second
 	pauseCtx, pauseCancel := context.WithTimeout(context.Background(), pauseTimeout)
@@ -645,6 +649,13 @@ func main() {
 		slog.Error("worker drained with unpaused sessions", "err", err)
 	}
 	pauseCancel()
+	select {
+	case <-grpcStopped:
+	case <-time.After(5 * time.Second):
+		slog.Warn("forcing worker gRPC calls closed during drain")
+		grpcServer.Stop()
+		<-grpcStopped
+	}
 	// Whatever is still running dies with this process: report it lost now so
 	// its row does not stay active.
 	loseCtx, loseCancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -33,14 +33,14 @@ func (m *Manager) revokeSlotGrants(id string) {
 func (m *Manager) BindSlotGrant(id string, bind func(slot int) error) error {
 	sess, ok := m.store.Get(id)
 	if !ok {
-		return fmt.Errorf("session %s not found", id)
+		return fmt.Errorf("session %s %w", id, ErrNotFound)
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	m.slotBindMu.Lock()
 	defer m.slotBindMu.Unlock()
 	if current, ok := m.store.Get(id); !ok || current != sess {
-		return fmt.Errorf("session %s not found", id)
+		return fmt.Errorf("session %s %w", id, ErrNotFound)
 	}
 	if sess.State != StateActive || sess.VM == nil || sess.VM.Slot < 0 {
 		return fmt.Errorf("session %s is not active", id)

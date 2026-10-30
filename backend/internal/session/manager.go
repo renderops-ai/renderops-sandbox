@@ -551,7 +551,7 @@ func (m *Manager) OpenTerminal(ctx context.Context, sessionID, terminalID, shell
 func (m *Manager) OpenTerminalWithEnv(ctx context.Context, sessionID, terminalID, shell string, columns, rows uint16, env map[string]string) error {
 	sess, ok := m.store.Get(sessionID)
 	if !ok {
-		return fmt.Errorf("session %s not found", sessionID)
+		return fmt.Errorf("session %s %w", sessionID, ErrNotFound)
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -611,7 +611,7 @@ func reseedGuest(client *firecracker.VsockClient, conn net.Conn, sessionID, vmID
 func (m *Manager) CloseTerminal(ctx context.Context, sessionID, terminalID string) error {
 	sess, ok := m.store.Get(sessionID)
 	if !ok {
-		return fmt.Errorf("session %s not found", sessionID)
+		return fmt.Errorf("session %s %w", sessionID, ErrNotFound)
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -639,7 +639,7 @@ func (m *Manager) CloseTerminal(ctx context.Context, sessionID, terminalID strin
 func (m *Manager) AttachTerminal(ctx context.Context, sessionID, terminalID string, stream terminal.Stream) error {
 	sess, ok := m.store.Get(sessionID)
 	if !ok {
-		return fmt.Errorf("session %s not found", sessionID)
+		return fmt.Errorf("session %s %w", sessionID, ErrNotFound)
 	}
 	sess.mu.Lock()
 	if sess.State != StateActive || sess.VM == nil || sess.VsockConn == nil {
@@ -682,6 +682,10 @@ func (m *Manager) lockCreate(sandboxID string) func() {
 // ErrNotActive means the session is not running and the command asked not to
 // resume it (ExecOptions.ActiveOnly).
 var ErrNotActive = errors.New("session is not active")
+
+// ErrNotFound means the worker holds no sandbox with that id. Errors wrapping
+// it read "session <id> not found".
+var ErrNotFound = errors.New("not found")
 
 // ExecOptions changes how ExecWithOptions treats the session's lifecycle and
 // the command's output. The zero value is Exec's behavior.
@@ -829,7 +833,7 @@ func (m *Manager) Destroy(ctx context.Context, sessionID string) error {
 			slog.Info("lost session destroyed", "session_id", sessionID)
 			return nil
 		}
-		return fmt.Errorf("session %s not found", sessionID)
+		return fmt.Errorf("session %s %w", sessionID, ErrNotFound)
 	}
 	m.meterSession(sess, sess.State, time.Now())
 
@@ -1486,7 +1490,7 @@ func (m *Manager) GetSession(id string) (*Session, bool) {
 func (m *Manager) ResolvePortTarget(id string) (int, error) {
 	sess, ok := m.store.Get(id)
 	if !ok {
-		return 0, fmt.Errorf("session %s not found", id)
+		return 0, fmt.Errorf("session %s %w", id, ErrNotFound)
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()

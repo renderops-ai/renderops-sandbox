@@ -5,6 +5,10 @@
 // other).
 package plane
 
+// MaxMessageBytes bounds one gRPC message to or from a worker. A command's
+// whole output, or a file the dashboard reads or writes, travels in one.
+const MaxMessageBytes = 64 << 20
+
 // The agent binds loopback only; the control plane reaches it through an SSH
 // tunnel and authenticates every call with the AuthHeader shared secret.
 const (

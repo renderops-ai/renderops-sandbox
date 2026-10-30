@@ -73,7 +73,7 @@ func (m *Manager) missingErr(sessionID string) error {
 	if rec, ok := m.lostRecord(sessionID); ok {
 		return lostErr(sessionID, rec.reason)
 	}
-	return fmt.Errorf("session %s not found", sessionID)
+	return fmt.Errorf("session %s %w", sessionID, ErrNotFound)
 }
 
 // LostReason returns why a sandbox was lost, while its lost record remains.
