@@ -75,6 +75,11 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates
 	if sandboxID == "" || !rates.Charges() {
 		return
 	}
+	key, ok := sandboxKey(sandboxID)
+	if !ok {
+		slog.Warn("bill runtime: malformed sandbox id", "sandbox_id", sandboxID)
+		return
+	}
 
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
@@ -109,8 +114,8 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates
 		       runtime_billed_until,
 		       CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata->>'last_billed_at' END
 		FROM sandboxes
-		WHERE id::text = $1
-		FOR UPDATE`, sandboxID).Scan(
+		WHERE id = $1::uuid
+		FOR UPDATE`, key).Scan(
 		&userID, &vcpus, &memoryMB, &state, &createdAt, &updatedAt, &lastUsedAt, &pausedAt, &billedUntil, &legacyBilled,
 	)
 	if err != nil {
@@ -168,7 +173,7 @@ func (c *Client) BillSandboxRuntime(ctx context.Context, sandboxID string, rates
 		                 WHEN jsonb_typeof(metadata) = 'object' THEN metadata - 'last_billed_at'
 		                 ELSE metadata
 		               END
-		WHERE id::text = $1`, sandboxID, end.UTC()); err != nil {
+		WHERE id = $1::uuid`, key, end.UTC()); err != nil {
 		slog.Warn("bill runtime: stamp runtime_billed_until failed", "sandbox_id", sandboxID, "err", err)
 		return
 	}

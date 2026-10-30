@@ -92,6 +92,10 @@ func (c *Client) UpsertSandbox(ctx context.Context, sb Sandbox) {
 // It deliberately does not update lifecycle or resource fields, which are owned
 // by the control-plane/orchestrator provisioning transaction.
 func (c *Client) UpdateSandboxDetails(ctx context.Context, sb Sandbox) error {
+	key, ok := sandboxKey(sb.ID)
+	if !ok {
+		return fmt.Errorf("update sandbox details: sandbox %s not found", sb.ID)
+	}
 	metadata, err := marshalSandboxMetadata(sb.Metadata)
 	if err != nil {
 		return fmt.Errorf("marshal sandbox metadata: %w", err)
@@ -106,8 +110,8 @@ func (c *Client) UpdateSandboxDetails(ctx context.Context, sb Sandbox) error {
 		    name=$3,
 		    metadata=$4,
 		    updated_at=now()
-		WHERE id::text=$1`,
-		sb.ID,
+		WHERE id=$1::uuid`,
+		key,
 		apiKeyID,
 		sb.Name,
 		metadata,
@@ -256,12 +260,11 @@ func (c *Client) InsertSandboxLog(ctx context.Context, entry SandboxLog) {
 // from counting twice. Samples repeating a sandbox and minute are folded with
 // max first, because one statement cannot update the same row twice.
 func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sample) error {
-	// Ids are parsed here so the join uses the sandboxes primary key; one
+	// Ids are checked here so the join uses the sandboxes primary key; one
 	// malformed id would otherwise fail the whole statement.
 	valid := make([]metering.Sample, 0, len(samples))
 	for _, sample := range samples {
-		id, err := uuid.Parse(sample.SandboxID)
-		if err != nil {
+		if _, ok := sandboxKey(sample.SandboxID); !ok {
 			slog.Warn(
 				"rejected usage sample with malformed sandbox id",
 				"sandbox_id", sample.SandboxID,
@@ -269,7 +272,6 @@ func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sampl
 			)
 			continue
 		}
-		sample.SandboxID = id.String()
 		valid = append(valid, sample)
 	}
 	if len(valid) == 0 {
@@ -322,6 +324,19 @@ func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sampl
 	return nil
 }
 
+// sandboxKey returns id for a lookup on the sandboxes primary key, or
+// ok=false when id is not a sandbox id. Matching id::text instead can use no
+// index and reads the whole table on every call (98% RDS CPU at ~130
+// lifecycles/s, Oct 2026 load test). Only the canonical lowercase form is
+// accepted: it is the only form id::text ever matched.
+func sandboxKey(id string) (string, bool) {
+	parsed, err := uuid.Parse(id)
+	if err != nil || parsed.String() != id {
+		return "", false
+	}
+	return id, true
+}
+
 type SandboxRef struct {
 	ID            string    `json:"id"`
 	State         string    `json:"state"`
@@ -337,11 +352,15 @@ type SandboxRef struct {
 	LastUsed      time.Time `json:"last_used_at"`
 }
 
-// GetSandbox fetches one sandbox row by id. ok=false when no row matches
-// (the id::text comparison also makes malformed ids a miss, not an error).
+// GetSandbox fetches one sandbox row by id. ok=false when no row matches; a
+// malformed id matches none and never reaches the database.
 func (c *Client) GetSandbox(ctx context.Context, id string) (SandboxRef, bool, error) {
+	key, ok := sandboxKey(id)
+	if !ok {
+		return SandboxRef{}, false, nil
+	}
 	var ref SandboxRef
-	err := c.pool.QueryRow(ctx, `SELECT id::text,state,user_id::text,COALESCE(billing_model,'payg'),COALESCE(image,'alpine'),COALESCE(vcpus,0),COALESCE(memory_mb,0),COALESCE(disk_gb,0),COALESCE(internet,true),idle_timeout_ms,created_at,COALESCE(last_used_at,created_at) FROM sandboxes WHERE id::text=$1`, id).
+	err := c.pool.QueryRow(ctx, `SELECT id::text,state,user_id::text,COALESCE(billing_model,'payg'),COALESCE(image,'alpine'),COALESCE(vcpus,0),COALESCE(memory_mb,0),COALESCE(disk_gb,0),COALESCE(internet,true),idle_timeout_ms,created_at,COALESCE(last_used_at,created_at) FROM sandboxes WHERE id=$1::uuid`, key).
 		Scan(&ref.ID, &ref.State, &ref.UserID, &ref.BillingModel, &ref.Image, &ref.VCPUs, &ref.MemoryMB, &ref.DiskGB, &ref.Internet, &ref.IdleTimeoutMs, &ref.Created, &ref.LastUsed)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -52,3 +52,25 @@ func TestSandboxInsertQueriesCastIdleTimeoutConsistently(t *testing.T) {
 		}
 	}
 }
+
+// Only the form id::text matched before reaches the primary-key lookup, so
+// switching to the index changes no lookup's result.
+func TestSandboxKeyAcceptsOnlyCanonicalIDs(t *testing.T) {
+	const id = "7f17e248-32ea-4c9f-b728-84d005c650e9"
+	if key, ok := sandboxKey(id); !ok || key != id {
+		t.Fatalf("sandboxKey(%q) = %q, %v; want the id, true", id, key, ok)
+	}
+	for _, bad := range []string{
+		"",
+		"sandbox-1",
+		"7F17E248-32EA-4C9F-B728-84D005C650E9",
+		"{7f17e248-32ea-4c9f-b728-84d005c650e9}",
+		"7f17e24832ea4c9fb72884d005c650e9",
+		"urn:uuid:7f17e248-32ea-4c9f-b728-84d005c650e9",
+		"7f17e248-32ea-4c9f-b728-84d005c650e9' OR '1'='1",
+	} {
+		if key, ok := sandboxKey(bad); ok {
+			t.Errorf("sandboxKey(%q) = %q, true; want rejected", bad, key)
+		}
+	}
+}
