@@ -560,10 +560,7 @@ func main() {
 		slog.Error("configure worker IDE service", "err", err)
 		os.Exit(1)
 	}
-	workerMux := http.NewServeMux()
-	workerMux.Handle(plane.RouteSandboxIDE, ide.NewWorkerHandler(ideManager, token))
-	workerMux.Handle("/", workerServer.Handler())
-	srv := &http.Server{Addr: bind, Handler: workerMux}
+	srv := &http.Server{Addr: bind, Handler: workerServer.Handler()}
 	listener, err := net.Listen("tcp", bind)
 	if err != nil {
 		slog.Error("worker listen failed", "addr", bind, "err", err)

@@ -37,14 +37,8 @@ func TestServiceRunsEveryCommandQuietly(t *testing.T) {
 	if _, err := service.Start(context.Background(), "sandbox-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Status(context.Background(), "sandbox-1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := service.Stop(context.Background(), "sandbox-1"); err != nil {
-		t.Fatal(err)
-	}
-	if len(runner.commands) != 3 {
-		t.Fatalf("quiet commands = %d, want start, status and stop", len(runner.commands))
+	if len(runner.commands) != 1 {
+		t.Fatalf("quiet commands = %d, want the start", len(runner.commands))
 	}
 }
 
@@ -205,7 +199,7 @@ func TestServiceReportsCommandFailure(t *testing.T) {
 		t.Fatalf("start error=%v", err)
 	}
 	runner.err = errors.New("sandbox unavailable")
-	if _, err := service.Status(context.Background(), "sandbox-1"); err == nil || !strings.Contains(err.Error(), "sandbox unavailable") {
-		t.Fatalf("status error=%v", err)
+	if _, err := service.Start(context.Background(), "sandbox-1"); err == nil || !strings.Contains(err.Error(), "sandbox unavailable") {
+		t.Fatalf("start error with an unavailable sandbox=%v", err)
 	}
 }

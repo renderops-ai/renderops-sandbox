@@ -53,7 +53,7 @@ func agentClient(t *testing.T, endpoint string) *agent.Client {
 // lost error with the reason, not "operation_failed ... not found".
 func TestLostSandboxCrossesTheWireTyped(t *testing.T) {
 	svc := &lostSessionService{reason: "VM crashed (out of memory)"}
-	client := agentClient(t, startSandboxWorker(t, NewServer(svc, testWorkerToken, 4)))
+	client := agentClient(t, startSandboxWorker(t, NewServer(svc, testWorkerToken)))
 
 	for name, call := range map[string]func() error{
 		"pause":  func() error { return client.Pause(context.Background(), "sandbox-1") },
@@ -71,7 +71,7 @@ func TestLostSandboxCrossesTheWireTyped(t *testing.T) {
 // orchestrator takes as already done.
 func TestMissingSandboxCrossesTheWireTyped(t *testing.T) {
 	svc := &destroyRecorder{err: fmt.Errorf("session sandbox-1 %w", session.ErrNotFound)}
-	client := agentClient(t, startSandboxWorker(t, NewServer(svc, testWorkerToken, 4)))
+	client := agentClient(t, startSandboxWorker(t, NewServer(svc, testWorkerToken)))
 
 	err := client.Destroy(context.Background(), "sandbox-1")
 	if !errors.Is(err, plane.ErrSandboxNotFound) {

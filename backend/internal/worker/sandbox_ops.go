@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
+	"backend/internal/executor"
 	"backend/internal/gitproxy"
 	"backend/internal/modelproxy"
 	"backend/internal/plane"
@@ -22,6 +24,22 @@ var (
 	errInvalidRequest      = errors.New("invalid request")
 	errUnsupported         = errors.New("not supported by this worker")
 )
+
+// sizeServer reports whether the session service has a VM pool for an image
+// at a size (session.Manager).
+type sizeServer interface {
+	Serves(image string, vcpus, memoryMB, diskGB int) bool
+}
+
+// optionsExecer runs a command with exec options (session.Manager).
+type optionsExecer interface {
+	ExecWithOptions(ctx context.Context, sessionID, command string, timeoutSec int, opts session.ExecOptions) (executor.ExecutionResult, error)
+}
+
+// lostReasoner reports why a sandbox was lost (session.Manager).
+type lostReasoner interface {
+	LostReason(sessionID string) (string, bool)
+}
 
 func (s *Server) createSandbox(ctx context.Context, req plane.CreateRequest) (plane.CreateResponse, error) {
 	if s.draining.Load() {
@@ -215,6 +233,8 @@ func (s *Server) bindToSlot(sandboxID string, bind func(slot int) error) error {
 		return fmt.Errorf("%w: %w", plane.ErrSandboxNotActive, err)
 	}
 }
+
+func secs(n int) time.Duration { return time.Duration(n) * time.Second }
 
 func isSandboxStateError(err error) bool {
 	return errors.Is(err, session.ErrNotFound) || errors.Is(err, plane.ErrSandboxNotActive)

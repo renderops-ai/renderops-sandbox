@@ -43,7 +43,7 @@ usage through authenticated private APIs.
 5. Control plane -> POST /internal/sandboxes -> orchestrator.
 6. Orchestrator transaction samples healthy compatible worker candidates,
    selects the best score, and writes host_id + state=provisioning.
-7. Orchestrator -> POST /worker/sandbox -> selected worker.
+7. Orchestrator -> CreateSandbox (worker gRPC) -> selected worker.
 8. Worker atomically reserves CPU, RAM, disk, and a network slot in memory.
 9. Worker restores a template (or builds in development), creates cgroup and
    network state, starts Firecracker, and waits for the guest agent.

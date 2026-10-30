@@ -1124,34 +1124,42 @@ Control-plane calls send
 
 ### Worker (`:9876`)
 
-`GET /worker/health` is unauthenticated for infrastructure health probes. All
-other worker routes require `X-Worker-Token: $WORKER_TOKEN`.
+The worker's sandbox API is gRPC, `WorkerSandboxService` in
+`backend/api/worker/v1/sandbox.proto`, on the same port as its HTTP routes.
+Callers keep one connection per worker and present `x-worker-token` metadata
+on every call. Outcomes a caller acts on (no capacity, sandbox not found, not
+active, lost with its reason) carry a `WorkerError` detail.
 
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `GET` | `/worker/capacity` | Current worker-authoritative capacity snapshot |
-| `POST` | `/worker/sandbox` | Atomically reserve capacity and boot a sandbox |
-| `POST` | `/worker/sandbox/{id}/run` | Execute source code |
-| `POST` | `/worker/sandbox/{id}/exec` | Execute a shell command |
-| `POST` | `/worker/sandbox/{id}/pause` | Snapshot and release active compute |
-| `POST` | `/worker/sandbox/{id}/resume` | Reserve compute and restore |
-| `DELETE` | `/worker/sandbox/{id}` | Destroy local state and release capacity |
+| RPC | Purpose |
+| --- | --- |
+| `CreateSandbox` | Atomically reserve capacity and boot a sandbox |
+| `RunCode` | Execute source code |
+| `ExecCommand` | Execute a shell command |
+| `PauseSandbox` | Snapshot and release active compute |
+| `ResumeSandbox` | Reserve compute and restore |
+| `DestroySandbox` | Destroy local state and release capacity |
+| `StartIDE` | Start the sandbox's browser IDE |
+| `GrantGitAccess` / `RevokeGitAccess` | Read-only fetch access to one repository through the git proxy |
+| `GrantModelAccess` / `RevokeModelAccess` | Calls to one model through the model proxy |
 
-An exec body may set `"active_only": true` (refuse a sandbox that is not
-running with `409 sandbox_not_active` instead of resuming it),
-`"passive": true` (do not reset the idle timer, run count or last exit code)
-and `"quiet": true` (the guest keeps the output out of the sandbox's log
-stream; the output is still returned). The files API sets `active_only` and
+Its HTTP routes: `GET /worker/health` is unauthenticated for infrastructure
+health probes; `/worker/sandbox/{id}/ports/{port}/{path}`, the preview proxy
+into a sandbox's ports, requires `X-Worker-Token: $WORKER_TOKEN`.
+
+An exec may set `active_only` (refuse a sandbox that is not running, as not
+active, instead of resuming it), `passive` (do not reset the idle timer, run
+count or last exit code) and `quiet` (the guest keeps the output out of the
+sandbox's log stream; the output is still returned). The files API sets `active_only` and
 `quiet` for every command and `passive` for reads. Agent-session commands, the
 workspace checkout and the IDE's commands are quiet too. A guest agent built
 before `quiet` ignores it and logs the output as before.
 
-Run, exec, pause and resume of a sandbox whose VM died answer `410
-sandbox_lost` with a `reason` field; the orchestrator passes the same code and
-reason through.
+Run, exec, pause and resume of a sandbox whose VM died fail as lost, with the
+reason; the orchestrator passes it on as `410 sandbox_lost` with a `reason`
+field.
 
-Terminal create/attach/close uses the internal worker gRPC service on the same
-private listener. Preview traffic uses the worker's sandbox-port proxy path.
+Terminal create/attach/close uses `WorkerTerminalService` on the same
+connection.
 
 ### Raw usage ingestion
 

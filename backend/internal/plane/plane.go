@@ -17,11 +17,10 @@ const (
 
 	AuthHeader = "X-Worker-Token"
 
-	RouteHealth        = "/worker/health"
-	RouteCapacity      = "/worker/capacity"
-	RouteSandbox       = "/worker/sandbox"  // POST — create
-	RouteSandboxPrefix = "/worker/sandbox/" // {id}[/run|exec|pause|resume]; PUT|DELETE /{id}/git-access|model-access; DELETE /{id}
-	RouteSandboxIDE    = "/worker/sandbox/{sandboxID}/ide"
+	RouteHealth = "/worker/health"
+	// RouteSandboxPrefix is the preview proxy into a sandbox's ports:
+	// {id}/ports/{port}/{path}. Sandbox operations are gRPC (api/worker/v1).
+	RouteSandboxPrefix = "/worker/sandbox/"
 
 	// RouteModelRelay is the control plane's model relay, called by worker model
 	// proxies with the worker token: /internal/model/{provider}/{api path}.

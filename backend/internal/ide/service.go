@@ -41,12 +41,6 @@ type CommandRunner interface {
 	ExecQuiet(ctx context.Context, sandboxID, command string, timeoutSec int) (executor.ExecutionResult, error)
 }
 
-type Manager interface {
-	Start(context.Context, string) (Instance, error)
-	Status(context.Context, string) (Instance, error)
-	Stop(context.Context, string) error
-}
-
 type Config struct {
 	Binary    string
 	Workspace string
@@ -88,29 +82,6 @@ func (s *Service) Start(ctx context.Context, sandboxID string) (Instance, error)
 		return Instance{}, fmt.Errorf("start IDE: %s", commandError(result))
 	}
 	return Instance{Port: s.config.Port, State: "ready"}, nil
-}
-
-func (s *Service) Status(ctx context.Context, sandboxID string) (Instance, error) {
-	result, err := s.runner.ExecQuiet(ctx, sandboxID, s.statusCommand(), 5)
-	if err != nil {
-		return Instance{}, fmt.Errorf("check IDE status: %w", err)
-	}
-	state := strings.TrimSpace(result.Stdout)
-	if state != "ready" {
-		state = "stopped"
-	}
-	return Instance{Port: s.config.Port, State: state}, nil
-}
-
-func (s *Service) Stop(ctx context.Context, sandboxID string) error {
-	result, err := s.runner.ExecQuiet(ctx, sandboxID, s.stopCommand(), 10)
-	if err != nil {
-		return fmt.Errorf("stop IDE: %w", err)
-	}
-	if result.ExitCode != 0 {
-		return fmt.Errorf("stop IDE: %s", commandError(result))
-	}
-	return nil
 }
 
 func (s *Service) startCommand() string {
@@ -172,14 +143,6 @@ func machineSettingsCommands() []string {
 		"(umask 077 && mkdir -p \"$settings_dir\")",
 		"if [ ! -e \"$settings_file\" ]; then printf '%s' " + shellQuote(encoded) + " | base64 -d >\"$settings_file.tmp\"; mv -f \"$settings_file.tmp\" \"$settings_file\"; fi",
 	}
-}
-
-func (s *Service) statusCommand() string {
-	return `pid_file=/var/lib/renderops/ide/openvscode.pid; if [ -s "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then printf ready; else printf stopped; fi`
-}
-
-func (s *Service) stopCommand() string {
-	return `pid_file=/var/lib/renderops/ide/openvscode.pid; if [ -s "$pid_file" ]; then pid=$(cat "$pid_file"); kill "$pid" 2>/dev/null || true; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 10 ]; do i=$((i + 1)); sleep 1; done; kill -9 "$pid" 2>/dev/null || true; fi; rm -f "$pid_file"`
 }
 
 func commandError(result executor.ExecutionResult) string {

@@ -15,8 +15,9 @@ import (
 	workerv1 "backend/internal/rpc/worker/v1"
 )
 
-// With no token configured the worker API refuses everything instead of
-// running open; with one, only the exact token passes.
+// With no token configured the worker's preview proxy refuses everything
+// instead of running open; with one, only the exact token passes (on to a
+// sandbox port that has nothing listening here).
 func TestWorkerHTTPAuthFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		configured, presented string
@@ -27,10 +28,11 @@ func TestWorkerHTTPAuthFailsClosed(t *testing.T) {
 		{"worker-secret", "", http.StatusUnauthorized},
 		{"worker-secret", "worker-secreT", http.StatusUnauthorized},
 		{"worker-secret", "worker-secret-and-more", http.StatusUnauthorized},
-		{"worker-secret", "worker-secret", http.StatusOK},
+		{"worker-secret", "worker-secret", http.StatusBadGateway},
 	} {
-		server := NewServer(&fakeSessionService{}, tc.configured, 10)
-		req := httptest.NewRequest(http.MethodGet, plane.RouteCapacity, nil)
+		server := NewServer(&fakeSessionService{}, tc.configured)
+		server.dialer = fixedDialer{address: "127.0.0.1:1"}
+		req := httptest.NewRequest(http.MethodGet, plane.RouteSandboxPrefix+"sandbox-1/ports/3000/", nil)
 		if tc.presented != "" {
 			req.Header.Set(plane.AuthHeader, tc.presented)
 		}

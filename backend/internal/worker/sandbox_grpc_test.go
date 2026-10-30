@@ -64,7 +64,7 @@ func errorReason(err error) (workerv1.WorkerErrorReason, string) {
 
 func TestSandboxGRPCCreateUsesControlPlaneSandboxID(t *testing.T) {
 	service := &fakeSessionService{}
-	client := sandboxClient(t, NewServer(service, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(service, testWorkerToken))
 
 	created, err := client.CreateSandbox(withToken(), &workerv1.CreateSandboxRequest{
 		SandboxId: "sandbox-from-control-plane", UserId: "user-1", Image: "alpine",
@@ -83,7 +83,7 @@ func TestSandboxGRPCCreateUsesControlPlaneSandboxID(t *testing.T) {
 
 func TestSandboxGRPCRequiresWorkerToken(t *testing.T) {
 	service := &fakeSessionService{}
-	client := sandboxClient(t, NewServer(service, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(service, testWorkerToken))
 
 	_, err := client.CreateSandbox(context.Background(), &workerv1.CreateSandboxRequest{SandboxId: "sandbox-1"})
 	if status.Code(err) != codes.Unauthenticated {
@@ -96,7 +96,7 @@ func TestSandboxGRPCRequiresWorkerToken(t *testing.T) {
 
 func TestSandboxGRPCDrainingWorkerRejectsCreates(t *testing.T) {
 	service := &fakeSessionService{}
-	ops := NewServer(service, testWorkerToken, 4)
+	ops := NewServer(service, testWorkerToken)
 	ops.BeginDrain()
 	client := sandboxClient(t, ops)
 
@@ -158,7 +158,7 @@ func (f *rawOutputService) Exec(context.Context, string, string, int) (executor.
 
 // Output that is not valid UTF-8 crosses the call unchanged.
 func TestSandboxGRPCExecKeepsOutputBytes(t *testing.T) {
-	client := sandboxClient(t, NewServer(&rawOutputService{}, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(&rawOutputService{}, testWorkerToken))
 
 	executed, err := client.ExecCommand(withToken(), &workerv1.ExecCommandRequest{SandboxId: "sandbox-1", Command: []byte("cat blob")})
 	if err != nil {
@@ -172,7 +172,7 @@ func TestSandboxGRPCExecKeepsOutputBytes(t *testing.T) {
 
 func TestSandboxGRPCActiveOnlyExecOfPausedSandboxIsNotActive(t *testing.T) {
 	service := &optionsSessionService{optionsErr: session.ErrNotActive}
-	client := sandboxClient(t, NewServer(service, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(service, testWorkerToken))
 
 	_, err := client.ExecCommand(withToken(), &workerv1.ExecCommandRequest{SandboxId: "sandbox-1", Command: []byte("ls"), ActiveOnly: true})
 	reason, _ := errorReason(err)
@@ -185,7 +185,7 @@ func TestSandboxGRPCActiveOnlyExecOfPausedSandboxIsNotActive(t *testing.T) {
 }
 
 func TestSandboxGRPCLostSandboxCarriesReason(t *testing.T) {
-	client := sandboxClient(t, NewServer(&lostSessionService{reason: "VM crashed (out of memory)"}, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(&lostSessionService{reason: "VM crashed (out of memory)"}, testWorkerToken))
 
 	for name, call := range map[string]func() error{
 		"pause": func() error {
@@ -257,7 +257,7 @@ func TestSandboxGRPCDestroyCarriesExitReasonAndReleasesReservation(t *testing.T)
 
 func TestSandboxGRPCDestroyRejectsAnUnknownExitReason(t *testing.T) {
 	service := &destroyRecorder{}
-	client := sandboxClient(t, NewServer(service, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(service, testWorkerToken))
 
 	_, err := client.DestroySandbox(withToken(), &workerv1.DestroySandboxRequest{SandboxId: "sandbox-1", ExitReason: "because"})
 	if status.Code(err) != codes.InvalidArgument || len(service.destroyed) != 0 {
@@ -267,7 +267,7 @@ func TestSandboxGRPCDestroyRejectsAnUnknownExitReason(t *testing.T) {
 
 func TestSandboxGRPCRequiresASandboxID(t *testing.T) {
 	service := &fakeSessionService{}
-	client := sandboxClient(t, NewServer(service, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(service, testWorkerToken))
 
 	_, createErr := client.CreateSandbox(withToken(), &workerv1.CreateSandboxRequest{Image: "alpine"})
 	_, execErr := client.ExecCommand(withToken(), &workerv1.ExecCommandRequest{Command: []byte("ls")})
@@ -280,7 +280,7 @@ func TestSandboxGRPCRequiresASandboxID(t *testing.T) {
 // not logged) take the options path, with each option passed on.
 func TestSandboxGRPCExecTakesTheOptionsPathOnlyWhenAsked(t *testing.T) {
 	service := &optionsSessionService{}
-	client := sandboxClient(t, NewServer(service, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(service, testWorkerToken))
 
 	plain, err := client.ExecCommand(withToken(), &workerv1.ExecCommandRequest{SandboxId: "sandbox-1", Command: []byte("ls")})
 	if err != nil || string(plain.GetResult().GetStdout()) != "plain\n" {
@@ -296,7 +296,7 @@ func TestSandboxGRPCExecTakesTheOptionsPathOnlyWhenAsked(t *testing.T) {
 }
 
 func TestSandboxGRPCExecOptionsNeedAWorkerThatSupportsThem(t *testing.T) {
-	client := sandboxClient(t, NewServer(&fakeSessionService{}, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(&fakeSessionService{}, testWorkerToken))
 
 	_, err := client.ExecCommand(withToken(), &workerv1.ExecCommandRequest{SandboxId: "sandbox-1", Command: []byte("ls"), Quiet: true})
 	if status.Code(err) != codes.Unimplemented {
@@ -318,7 +318,7 @@ func (f *runRecorder) Execute(_ context.Context, _, code, language string, timeo
 
 func TestSandboxGRPCRunCode(t *testing.T) {
 	service := &runRecorder{}
-	client := sandboxClient(t, NewServer(service, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(service, testWorkerToken))
 
 	ran, err := client.RunCode(withToken(), &workerv1.RunCodeRequest{SandboxId: "sandbox-1", Code: []byte("print(1+1)"), Language: "python", TimeoutS: 9})
 	if err != nil {
@@ -376,7 +376,7 @@ func TestSandboxGRPCPauseAndResumeKeepReservationsRight(t *testing.T) {
 }
 
 func TestSandboxGRPCStartIDEWithoutIDEIsUnimplemented(t *testing.T) {
-	client := sandboxClient(t, NewServer(&fakeSessionService{}, testWorkerToken, 4))
+	client := sandboxClient(t, NewServer(&fakeSessionService{}, testWorkerToken))
 
 	_, err := client.StartIDE(withToken(), &workerv1.StartIDERequest{SandboxId: "sandbox-1"})
 	if status.Code(err) != codes.Unimplemented {
@@ -432,7 +432,7 @@ func TestSandboxGRPCGitAccess(t *testing.T) {
 		"no slot binding": {service: &fakeSessionService{}, proxy: &recordingGitProxy{}, request: valid, wantCode: codes.Unimplemented},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ops := NewServer(test.service, testWorkerToken, 4)
+			ops := NewServer(test.service, testWorkerToken)
 			if test.proxy != nil {
 				ops.git = test.proxy
 			}
@@ -470,7 +470,7 @@ func TestSandboxGRPCGitAccess(t *testing.T) {
 func TestSandboxGRPCModelAccess(t *testing.T) {
 	token := strings.Repeat("a", 40)
 	proxy := &recordingModelProxy{}
-	ops := NewServer(&slotSessionService{slot: 7}, testWorkerToken, 4)
+	ops := NewServer(&slotSessionService{slot: 7}, testWorkerToken)
 	ops.model = proxy
 	client := sandboxClient(t, ops)
 
@@ -492,7 +492,7 @@ func TestSandboxGRPCModelAccess(t *testing.T) {
 		t.Fatalf("revoke = %v, unbound %v", err, proxy.unbound)
 	}
 
-	noProxy := sandboxClient(t, NewServer(&slotSessionService{slot: 7}, testWorkerToken, 4))
+	noProxy := sandboxClient(t, NewServer(&slotSessionService{slot: 7}, testWorkerToken))
 	_, err = noProxy.GrantModelAccess(withToken(), &workerv1.GrantModelAccessRequest{SandboxId: "sandbox-1", Token: token, ExpiresAt: timestamppb.New(expires)})
 	if status.Code(err) != codes.Unimplemented {
 		t.Fatalf("without a model proxy: code = %v, want Unimplemented", status.Code(err))
