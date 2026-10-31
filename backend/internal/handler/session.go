@@ -304,8 +304,6 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				Stdout:        truncate(result.Stdout, 64*1024),
 				Stderr:        truncate(result.Stderr, 64*1024),
 			})
-			// Wall-clock sandbox time is what burns credit (not just this command).
-			billRuntimeAsync(usageLogger, sessionID, auth.Billing)
 			recordRunOutputAsync(usageLogger, platform.SandboxRun{
 				ID:         uuid.NewString(),
 				SandboxID:  sessionID,
@@ -426,7 +424,6 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				Stdout:        truncate(recordedStdout, 64*1024),
 				Stderr:        truncate(recordedStderr, 64*1024),
 			})
-			billRuntimeAsync(usageLogger, sessionID, auth.Billing)
 			recordRunOutputAsync(usageLogger, platform.SandboxRun{
 				ID:         uuid.NewString(),
 				SandboxID:  sessionID,
@@ -461,8 +458,6 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				writeSandboxCallError(w, requestID, sessionID, err)
 				return
 			}
-			// Bill active time up to the pause.
-			billRuntimeAsync(usageLogger, sessionID, auth.Billing)
 			// state + timeline sync to the DB is handled by the manager's state hook
 			recordAuditEventAsync(usageLogger, r, auth.TenantID, auth.APIKeyID, "sandbox.paused", "sandbox", sessionID,
 				map[string]any{"duration_ms": time.Since(pauseStarted).Milliseconds()})
@@ -506,8 +501,6 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				}
 			}
 
-			// Debit remaining wall-clock before destroy (sync so we don't lose the charge).
-			usageLogger.BillSandboxRuntime(r.Context(), sessionID, auth.Billing)
 			if err := mgr.Destroy(exitreason.With(r.Context(), exitreason.Deleted), sessionID); err != nil {
 				if errors.Is(err, orchestrator.ErrSandboxNotFound) {
 					http.Error(w, "session not found", http.StatusNotFound)

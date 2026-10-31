@@ -532,8 +532,6 @@ func (f *fakePlatformService) InsertSandboxRun(ctx context.Context, run platform
 		f.runCh <- run
 	}
 }
-func (f *fakePlatformService) BillSandboxRuntime(ctx context.Context, sandboxID string, rates billing.Config) {
-}
 func (f *fakePlatformService) ListSandboxes(ctx context.Context, userID string) ([]platform.SandboxListItem, error) {
 	return nil, nil
 }

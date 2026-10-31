@@ -158,8 +158,8 @@ func (c *Client) InsertSandbox(ctx context.Context, sb Sandbox) error {
 }
 
 // legacyBilledKey is the server-owned billing watermark that used to live in
-// metadata. Billing still reads it during the switch to runtime_billed_until,
-// so callers must never be able to write it.
+// metadata. Billing no longer reads it (meters are charged as they're stored,
+// AccrueUsageMeters), but it stays out of what callers can write.
 const legacyBilledKey = "last_billed_at"
 
 func marshalSandboxMetadata(metadata map[string]any) ([]byte, error) {
@@ -253,12 +253,23 @@ func (c *Client) InsertSandboxLog(ctx context.Context, entry SandboxLog) {
 	}
 }
 
-// AccrueUsageMeters stores a whole report in one statement: a round trip per
-// sample held a pool connection for the length of the report, and group commit
-// on the workers makes reports larger. Only the sandbox's placed worker may
-// report its usage (the join on host_id), and GREATEST keeps a retried sample
-// from counting twice. Samples repeating a sandbox and minute are folded with
-// max first, because one statement cannot update the same row twice.
+// AccrueUsageMeters stores a whole report in one statement and charges it: a
+// round trip per sample held a pool connection for the length of the report,
+// and group commit on the workers makes reports larger. Only the sandbox's
+// placed worker may report its usage (the join on host_id), and GREATEST keeps
+// a retried sample from counting twice. Samples repeating a sandbox and minute
+// are folded with max first, because one statement cannot update the same row
+// twice.
+//
+// Charging: the seconds a report adds to a row are priced the way
+// billing.Config.RatePerSec prices a running sandbox, at payg's latest
+// effective rates (read here, so a new price applies without a restart):
+// vCPU- and GiB-seconds at their rates when either is set, otherwise the
+// seconds the sandbox ran at the flat rate (meters count vCPU-seconds only
+// while it runs, so vCPU-seconds / vCPUs; memory when it has no vCPUs). Disk
+// is not charged. The row keeps what it cost, RETURNING OLD gives what this
+// report added, and the owners are debited by that in the same transaction,
+// so a retried or concurrent report never charges the same seconds twice.
 func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sample) error {
 	// Ids are checked here so the join uses the sandboxes primary key; one
 	// malformed id would otherwise fail the whole statement.
@@ -282,36 +293,62 @@ func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sampl
 		return fmt.Errorf("encode usage meter batch: %w", err)
 	}
 
-	rows, err := c.pool.Query(ctx, `
-		INSERT INTO usage_meters (
-			user_id,sandbox_id,billing_model,bucket,
-			vcpu_seconds,ram_gb_seconds,disk_gb_seconds
-		)
-		SELECT
-			s.user_id,s.id,s.billing_model,u.bucket,
-			max(u.vcpu_seconds),max(u.ram_gb_seconds),max(u.disk_gb_seconds)
-		FROM jsonb_to_recordset($1::jsonb) AS u(
-			sandbox_id uuid,worker_id text,bucket timestamptz,
-			vcpu_seconds float8,ram_gb_seconds float8,disk_gb_seconds float8
-		)
-		JOIN sandboxes s ON s.id=u.sandbox_id AND s.host_id=u.worker_id
-		GROUP BY s.id,u.bucket
-		ON CONFLICT (sandbox_id,bucket) DO UPDATE SET
-			vcpu_seconds=GREATEST(usage_meters.vcpu_seconds,EXCLUDED.vcpu_seconds),
-			ram_gb_seconds=GREATEST(usage_meters.ram_gb_seconds,EXCLUDED.ram_gb_seconds),
-			disk_gb_seconds=GREATEST(usage_meters.disk_gb_seconds,EXCLUDED.disk_gb_seconds)
-		RETURNING sandbox_id::text`, body)
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin usage meter batch: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, accrueUsageMetersQuery, body)
 	if err != nil {
 		return fmt.Errorf("accrue usage meter batch: %w", err)
 	}
-	stored, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	type charge struct {
+		SandboxID string
+		UserID    string
+		USD       float64
+	}
+	charges, err := pgx.CollectRows(rows, pgx.RowToStructByPos[charge])
 	if err != nil {
 		return fmt.Errorf("accrue usage meter batch: %w", err)
 	}
-	accepted := make(map[string]bool, len(stored))
-	for _, id := range stored {
-		accepted[id] = true
+
+	accepted := make(map[string]bool, len(charges))
+	owed := make(map[string]float64)
+	for _, ch := range charges {
+		accepted[ch.SandboxID] = true
+		if ch.USD > 0 {
+			owed[ch.UserID] += ch.USD
+		}
 	}
+	if len(owed) > 0 {
+		users := make([]string, 0, len(owed))
+		amounts := make([]float64, 0, len(owed))
+		for user, amount := range owed {
+			users = append(users, user)
+			amounts = append(amounts, amount)
+		}
+		// Profiles are locked in id order first: reports from different
+		// workers can charge the same users, and locking them in whatever
+		// order the update met them could deadlock two reports. NO KEY UPDATE
+		// (what the balance update takes): the meter rows' foreign key holds
+		// KEY SHARE on these profiles, and FOR UPDATE would wait on another
+		// report's KEY SHARE while that report waits on ours.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM profiles WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE`, users); err != nil {
+			return fmt.Errorf("lock balances for usage charges: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE profiles p
+			SET balance_usd = GREATEST(0::numeric, p.balance_usd - c.amount::numeric)
+			FROM unnest($1::uuid[], $2::float8[]) AS c(id, amount)
+			WHERE p.id = c.id`, users, amounts); err != nil {
+			return fmt.Errorf("debit usage charges: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit usage meter batch: %w", err)
+	}
+
 	for _, sample := range valid {
 		if !accepted[sample.SandboxID] {
 			slog.Warn(
@@ -323,6 +360,83 @@ func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sampl
 	}
 	return nil
 }
+
+// accrueUsageMetersQuery upserts a report's samples (see AccrueUsageMeters)
+// and returns, per stored row, its sandbox, owner and what this report charged.
+// A new row is priced in full. A row already there gets the report's price for
+// the whole minute scaled by the share of seconds it adds: every price is
+// linear in vCPU-seconds (in GiB-seconds for memory, and for running time
+// with no vCPUs), and the update sees the row's latest version.
+const accrueUsageMetersQuery = `
+	WITH rate AS (
+		SELECT rate_execution_sec, rate_vcpu_sec, rate_gb_ram_sec
+		FROM pricing_rates
+		WHERE billing_model = 'payg' AND effective_from <= now()
+		ORDER BY effective_from DESC, version DESC
+		LIMIT 1
+	),
+	reported AS (
+		SELECT
+			s.user_id,s.id AS sandbox_id,s.billing_model,s.vcpus,s.memory_mb,u.bucket,
+			max(u.vcpu_seconds) AS vcpu_seconds,max(u.ram_gb_seconds) AS ram_gb_seconds,
+			max(u.disk_gb_seconds) AS disk_gb_seconds,
+			coalesce(min(r.rate_execution_sec),0) AS flat_rate,
+			coalesce(min(r.rate_vcpu_sec),0) AS vcpu_rate,
+			coalesce(min(r.rate_gb_ram_sec),0) AS ram_rate
+		FROM jsonb_to_recordset($1::jsonb) AS u(
+			sandbox_id uuid,worker_id text,bucket timestamptz,
+			vcpu_seconds float8,ram_gb_seconds float8,disk_gb_seconds float8
+		)
+		JOIN sandboxes s ON s.id=u.sandbox_id AND s.host_id=u.worker_id
+		LEFT JOIN rate r ON true
+		GROUP BY s.id,u.bucket
+	),
+	priced AS (
+		SELECT *,
+			-- RatePerSec: per vCPU and GiB when either rate is set and the size
+			-- is known, otherwise the flat rate.
+			(vcpu_rate > 0 OR ram_rate > 0) AND (vcpus > 0 OR memory_mb > 0) AS per_resource,
+			CASE WHEN vcpus > 0 THEN vcpu_seconds / vcpus
+				WHEN memory_mb > 0 THEN ram_gb_seconds / (memory_mb / 1024.0::float8)
+				ELSE 0 END AS run_seconds
+		FROM reported
+	),
+	stored AS (
+		INSERT INTO usage_meters (
+			user_id,sandbox_id,billing_model,bucket,
+			vcpu_seconds,ram_gb_seconds,disk_gb_seconds,
+			runtime_cost_usd,cpu_cost_usd,ram_cost_usd
+		)
+		SELECT
+			user_id,sandbox_id,billing_model,bucket,
+			vcpu_seconds,ram_gb_seconds,disk_gb_seconds,
+			CASE WHEN per_resource THEN 0 ELSE run_seconds * flat_rate END,
+			CASE WHEN per_resource THEN vcpu_seconds * vcpu_rate ELSE 0 END,
+			CASE WHEN per_resource THEN ram_gb_seconds * ram_rate ELSE 0 END
+		FROM priced
+		ON CONFLICT (sandbox_id,bucket) DO UPDATE SET
+			vcpu_seconds=GREATEST(usage_meters.vcpu_seconds,EXCLUDED.vcpu_seconds),
+			ram_gb_seconds=GREATEST(usage_meters.ram_gb_seconds,EXCLUDED.ram_gb_seconds),
+			disk_gb_seconds=GREATEST(usage_meters.disk_gb_seconds,EXCLUDED.disk_gb_seconds),
+			runtime_cost_usd=coalesce(usage_meters.runtime_cost_usd,0) + EXCLUDED.runtime_cost_usd * CASE
+				WHEN EXCLUDED.vcpu_seconds > 0
+					THEN GREATEST(EXCLUDED.vcpu_seconds-usage_meters.vcpu_seconds,0) / EXCLUDED.vcpu_seconds
+				WHEN EXCLUDED.ram_gb_seconds > 0
+					THEN GREATEST(EXCLUDED.ram_gb_seconds-usage_meters.ram_gb_seconds,0) / EXCLUDED.ram_gb_seconds
+				ELSE 0 END,
+			cpu_cost_usd=coalesce(usage_meters.cpu_cost_usd,0) + CASE WHEN EXCLUDED.vcpu_seconds > 0
+				THEN EXCLUDED.cpu_cost_usd
+					* GREATEST(EXCLUDED.vcpu_seconds-usage_meters.vcpu_seconds,0) / EXCLUDED.vcpu_seconds
+				ELSE 0 END,
+			ram_cost_usd=coalesce(usage_meters.ram_cost_usd,0) + CASE WHEN EXCLUDED.ram_gb_seconds > 0
+				THEN EXCLUDED.ram_cost_usd
+					* GREATEST(EXCLUDED.ram_gb_seconds-usage_meters.ram_gb_seconds,0) / EXCLUDED.ram_gb_seconds
+				ELSE 0 END
+		RETURNING NEW.sandbox_id::text,NEW.user_id::text,
+			coalesce(NEW.runtime_cost_usd,0)+coalesce(NEW.cpu_cost_usd,0)+coalesce(NEW.ram_cost_usd,0)
+			- coalesce(OLD.runtime_cost_usd,0)-coalesce(OLD.cpu_cost_usd,0)-coalesce(OLD.ram_cost_usd,0)
+	)
+	SELECT * FROM stored`
 
 // sandboxKey returns id for a lookup on the sandboxes primary key, or
 // ok=false when id is not a sandbox id (see uuidKey).
