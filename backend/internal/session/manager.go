@@ -629,9 +629,8 @@ func (m *Manager) CloseTerminal(ctx context.Context, sessionID, terminalID strin
 	client := firecracker.NewVsockClient(sess.VM.VsockPath)
 	err := client.CloseTerminalOnConn(sess.VsockConn, terminalID)
 	delete(sess.Terminals, terminalID)
-	// An open terminal holds off the idle pause; once it closes (or drops),
-	// the sandbox gets its full idle timeout, not whatever was left of it
-	// when the terminal opened.
+	// Closing (or dropping) a terminal is use too: the idle countdown starts
+	// afresh from now.
 	sess.LastUsed = time.Now()
 	return err
 }
@@ -654,7 +653,7 @@ func (m *Manager) AttachTerminal(ctx context.Context, sessionID, terminalID stri
 	sess.LastUsed = time.Now()
 	sess.mu.Unlock()
 
-	return firecracker.NewVsockClient(vsockPath).AttachTerminal(ctx, terminalID, stream)
+	return firecracker.NewVsockClient(vsockPath).AttachTerminal(ctx, terminalID, activityStream{Stream: stream, sess: sess})
 }
 
 func (m *Manager) lockCreate(sandboxID string) func() {
@@ -924,8 +923,8 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 		return m.missingErr(sessionID)
 	}
 	if !idleCheckAt.IsZero() {
-		idleDeadline := sess.LastUsed.Add(sess.IdleTimeout)
-		if sess.State != StateActive || sess.IdleTimeout <= 0 || idleCheckAt.Before(idleDeadline) || len(sess.Terminals) > 0 {
+		idleDeadline := sess.lastActivity().Add(sess.IdleTimeout)
+		if sess.State != StateActive || sess.IdleTimeout <= 0 || idleCheckAt.Before(idleDeadline) {
 			return nil
 		}
 	}
@@ -1537,7 +1536,7 @@ func reapActionFor(sess *Session, now time.Time) reapAction {
 
 	switch sess.State {
 	case StateActive:
-		if sess.IdleTimeout > 0 && len(sess.Terminals) == 0 && !now.Before(sess.LastUsed.Add(sess.IdleTimeout)) {
+		if sess.IdleTimeout > 0 && !now.Before(sess.lastActivity().Add(sess.IdleTimeout)) {
 			return reapPause
 		}
 	case StatePaused:

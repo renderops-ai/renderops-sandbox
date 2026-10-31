@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,6 +46,7 @@ type Session struct {
 	Pool             *firecracker.VMPool   // which pool the VM came from (active only)
 	VsockConn        net.Conn              // persistent vsock connection, reused across all calls
 	Terminals        map[string]struct{}   // active guest PTYs, guarded by mu
+	terminalUsedAt   atomic.Int64          // unix nanos of the last typing or output in a terminal (see terminal_activity.go); not guarded by mu
 	agentRecheckAt   time.Time             // a working agent defers the idle pause until then (see agentWorking), guarded by mu
 
 	// Auto-pause state. When State == StatePaused the VM is gone and these describe how

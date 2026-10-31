@@ -169,7 +169,7 @@ Request fields:
 | `size` | string | no | `nano`, `small`, `medium` or `large`; defaults to `nano`. Each template runs at the sizes `GET /v1/catalog` lists for it |
 | `resources` | object | no | Exact canonical shape; takes precedence over `size` |
 | `network.internet` | boolean | no | Enables guest egress; defaults to `true` |
-| `idle_timeout_s` | integer | no | Auto-pause interval; capped by policy/lifetime |
+| `idle_timeout_s` | integer | no | Auto-pause after this long without use (commands, or typing or output in a terminal); capped by policy/lifetime |
 | `max_lifetime_s` | integer | no | Maximum lifetime; capped by server policy |
 
 Image availability is worker capability-aware. A sandbox is scheduled only to
@@ -1015,8 +1015,10 @@ up to date:
 `state` is `working`, `waiting` (for the user), `done` or `idle`;
 `updated_at` is RFC3339.
 
-Idle auto-pause: a sandbox past its idle timeout with no open terminal is not
-paused while its agent is `working` and `updated_at` is within the worker's
+Idle auto-pause: typing into or output from a terminal counts as activity; an
+open but quiet terminal does not, and a pause closes the sandbox's terminals
+(their shells and programs stop, files stay). A sandbox past its idle timeout
+is not paused while its agent is `working` and `updated_at` is within the worker's
 `AGENT_BUSY_GRACE` (default `15m`; the hooks rewrite it on every tool call).
 The worker reads the file again every minute and pauses once the agent stops
 working or its state goes stale. A missing or invalid file never keeps a

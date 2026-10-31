@@ -10,10 +10,8 @@ import (
 	"backend/internal/executor/firecracker"
 )
 
-// Closing a terminal starts the idle countdown afresh: an open terminal
-// holds off the idle pause, and typing in it isn't otherwise counted, so a
-// sandbox used through a terminal for longer than its idle timeout would
-// pause the moment the terminal closed (or dropped).
+// Closing a terminal starts the idle countdown afresh, so a sandbox whose
+// terminal just closed (or dropped) isn't paused the moment it does.
 func TestClosingATerminalRestartsTheIdleCountdown(t *testing.T) {
 	host, guest := net.Pipe()
 	defer host.Close()

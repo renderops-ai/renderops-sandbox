@@ -8,9 +8,10 @@ import (
 func TestReapActionFor(t *testing.T) {
 	now := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
-		name string
-		sess Session
-		want reapAction
+		name           string
+		sess           Session
+		terminalUsedAt time.Time // last typing or output in a terminal, if any
+		want           reapAction
 	}{
 		{
 			name: "active session reaches idle timeout",
@@ -23,9 +24,21 @@ func TestReapActionFor(t *testing.T) {
 			want: reapNone,
 		},
 		{
-			name: "open terminal prevents idle pause",
+			name: "open but quiet terminal does not prevent idle pause",
 			sess: Session{State: StateActive, LastUsed: now.Add(-10 * time.Minute), IdleTimeout: 5 * time.Minute, Terminals: map[string]struct{}{"terminal-1": {}}},
-			want: reapNone,
+			want: reapPause,
+		},
+		{
+			name:           "recent typing or output in a terminal holds off idle pause",
+			sess:           Session{State: StateActive, LastUsed: now.Add(-10 * time.Minute), IdleTimeout: 5 * time.Minute, Terminals: map[string]struct{}{"terminal-1": {}}},
+			terminalUsedAt: now.Add(-time.Minute),
+			want:           reapNone,
+		},
+		{
+			name:           "terminal quiet for the idle timeout pauses",
+			sess:           Session{State: StateActive, LastUsed: now.Add(-10 * time.Minute), IdleTimeout: 5 * time.Minute, Terminals: map[string]struct{}{"terminal-1": {}}},
+			terminalUsedAt: now.Add(-5 * time.Minute),
+			want:           reapPause,
 		},
 		{
 			name: "maximum lifetime overrides open terminal",
@@ -52,6 +65,9 @@ func TestReapActionFor(t *testing.T) {
 	for i := range tests {
 		tt := &tests[i]
 		t.Run(tt.name, func(t *testing.T) {
+			if !tt.terminalUsedAt.IsZero() {
+				tt.sess.terminalUsedAt.Store(tt.terminalUsedAt.UnixNano())
+			}
 			if got := reapActionFor(&tt.sess, now); got != tt.want {
 				t.Fatalf("reapActionFor() = %v, want %v", got, tt.want)
 			}
