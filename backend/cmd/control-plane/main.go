@@ -76,6 +76,9 @@ func main() {
 	// The admin page's tables: security_events 90 days, metric_counters 30,
 	// api_key_ips unseen for 90.
 	go platformClient.RunObservabilityRetention(retentionCtx)
+	// The sandboxes page's hourly activity, from audit events (one control
+	// plane rolls at a time).
+	go platformClient.RunActivityRollup(retentionCtx)
 	// Per-minute counters for the admin page (metric_counters).
 	counters := platform.NewCounters(platformClient)
 	go counters.Run(retentionCtx)
