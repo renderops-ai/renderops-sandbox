@@ -32,6 +32,13 @@ codex --version
 claude --version
 opencode --version
 
+# Codex starts a background app-server and checks on it with
+# `ps -p PID -o stat= -o lstart=`. BusyBox's ps has neither option, so without
+# procps Codex stops at startup ("failed to read start time for pid-managed
+# app server"). Fail the build if ps can't answer that question.
+apk add --no-cache procps-ng
+ps -p 1 -o stat= -o lstart= >/dev/null
+
 # Persistent agent sessions: the spawn CLI runs the agent inside tmux, so the
 # user can close their terminal while it works and reattach later. This config
 # keeps tmux out of the way: no status bar and no prefix key, so every key goes
