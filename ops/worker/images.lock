@@ -3,5 +3,5 @@
 # "Sandbox image" workflow, which prints the line to add here. The deploy passes
 # these to workers as WORKER_IMAGES. No lines = workers serve alpine only.
 agents agents-202610312251-671628e 5e1cfda6db57a36d26042420fbd1333a8b5e7eba004efd116ffca8b1f82e57d0
-debian debian-202610212050-35e7470 1657a195bb8a96c9617b1a201d779b3afef2bd52d139e510fa9332e2a5c0194a
-ubuntu ubuntu-202610212049-35e7470 8cc4aaa7c104b43f426162ae421fbe0f8caf48c9991bff3052f8116ef72bb5ec
+debian debian-202610312256-f0e7973 d299c044a458a9f7a30eff4db7acb90fd5d7eccde2f7826d34b405727cf135b9
+ubuntu ubuntu-202610312257-f0e7973 3ef3f70e857c8910c11cbbed7f06eb236cf5dd8365eee53758724ccafc31bfd0
