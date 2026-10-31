@@ -142,41 +142,55 @@ const guestReseedBytes = 64
 // request as an unknown execute request).
 var ErrReseedUnsupported = errors.New("guest agent cannot reseed its RNG")
 
+// ReseedResult is what a reseed did besides the RNG: whether the guest set
+// its clock to the host's. Agents built before that leave ClockSet false
+// with no ClockError.
+type ReseedResult struct {
+	ClockSet   bool
+	ClockError string
+}
+
 // ReseedOnConn gives the guest fresh host entropy and has its kernel reseed
 // the RNG. Sandboxes restored from the same snapshot start with the same RNG
 // state, so without this their first "random" bytes (keys, tokens, UUIDs)
 // are identical across tenants; Firecracker v1.7 has no VMGenID to do it.
-func (v *VsockClient) ReseedOnConn(conn net.Conn) error {
+// It also sends the host's time: a restored guest's clock resumes from its
+// snapshot's moment, and the agent sets it before the sandbox is handed out.
+func (v *VsockClient) ReseedOnConn(conn net.Conn) (ReseedResult, error) {
 	seed := make([]byte, guestReseedBytes)
 	if _, err := rand.Read(seed); err != nil {
-		return fmt.Errorf("read host entropy: %w", err)
-	}
-	req := struct {
-		Type    string `json:"type"`
-		Entropy []byte `json:"entropy"`
-	}{Type: "reseed", Entropy: seed}
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
-		return fmt.Errorf("send reseed: %w", err)
-	}
-	var resp struct {
-		Success  bool   `json:"success"`
-		Reseeded *bool  `json:"reseeded"`
-		Error    string `json:"error,omitempty"`
+		return ReseedResult{}, fmt.Errorf("read host entropy: %w", err)
 	}
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return fmt.Errorf("set reseed deadline: %w", err)
+		return ReseedResult{}, fmt.Errorf("set reseed deadline: %w", err)
 	}
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	req := struct {
+		Type             string `json:"type"`
+		Entropy          []byte `json:"entropy"`
+		HostTimeUnixNano int64  `json:"host_time_unix_nano"`
+	}{Type: "reseed", Entropy: seed, HostTimeUnixNano: time.Now().UnixNano()}
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return ReseedResult{}, fmt.Errorf("send reseed: %w", err)
+	}
+	var resp struct {
+		Success    bool   `json:"success"`
+		Reseeded   *bool  `json:"reseeded"`
+		Error      string `json:"error,omitempty"`
+		ClockSet   bool   `json:"clock_set"`
+		ClockError string `json:"clock_error,omitempty"`
+	}
 	if err := decodeGuest(conn, maxGuestControlResponse, &resp); err != nil {
-		return fmt.Errorf("read reseed response: %w", err)
+		return ReseedResult{}, fmt.Errorf("read reseed response: %w", err)
 	}
 	if resp.Reseeded == nil {
-		return ErrReseedUnsupported
+		return ReseedResult{}, ErrReseedUnsupported
 	}
+	result := ReseedResult{ClockSet: resp.ClockSet, ClockError: resp.ClockError}
 	if !resp.Success {
-		return fmt.Errorf("reseed failed: %s", resp.Error)
+		return result, fmt.Errorf("reseed failed: %s", resp.Error)
 	}
-	return nil
+	return result, nil
 }
 
 // SetEnvOnConn sends a set_env message on an existing persistent connection.

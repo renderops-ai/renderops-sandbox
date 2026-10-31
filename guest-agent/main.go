@@ -609,6 +609,31 @@ func reseedCRNG(seed []byte) error {
 	return nil
 }
 
+// earliestHostTime rejects a host time that can't be real (a zero or
+// garbled value would send the clock back to 1970).
+var earliestHostTime = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// settimeofday is unix.ClockSettime for CLOCK_REALTIME; tests replace it.
+var settimeofday = func(ts *unix.Timespec) error { return unix.ClockSettime(unix.CLOCK_REALTIME, ts) }
+
+// setClock sets the wall clock to the host's. A VM restored from a snapshot
+// keeps the snapshot's time: every sandbox from one template would start at
+// the moment the template was saved, hours or days behind, and software that
+// checks the time (request signing, TLS, tokens) fails. The host sends its
+// time with every reseed, right after a restore and before the sandbox is
+// handed out.
+func setClock(unixNano int64) error {
+	at := time.Unix(0, unixNano)
+	if at.Before(earliestHostTime) {
+		return fmt.Errorf("set clock: host time %s is not plausible", at.UTC().Format(time.RFC3339))
+	}
+	ts := unix.NsecToTimespec(unixNano)
+	if err := settimeofday(&ts); err != nil {
+		return fmt.Errorf("set clock: %w", err)
+	}
+	return nil
+}
+
 // ─── Vsock Listener ───────────────────────────────────────────────────────────
 
 // fdConn wraps a file descriptor to implement io.Reader/Writer
@@ -661,6 +686,10 @@ type incomingMessage struct {
 	Quiet bool `json:"quiet"`
 	// Entropy (reseed only): fresh host entropy for the RNG.
 	Entropy []byte `json:"entropy"`
+	// HostTimeUnixNano (reseed only): the host's wall clock when it sent the
+	// reseed. A restored VM's clock resumes from its snapshot's moment;
+	// absent (an older host) leaves the clock alone.
+	HostTimeUnixNano int64 `json:"host_time_unix_nano"`
 }
 
 var terminals = newTerminalManager(maxGuestTerminals)
@@ -1084,15 +1113,27 @@ func handleConnection(connFd int) {
 			continue
 		}
 		if msg.Type == "reseed" {
+			// The clock first: what reseeding logs or seeds is then dated
+			// right. Its outcome is reported on its own, so a clock that
+			// can't be set doesn't fail the reseed.
+			var clockErr error
+			if msg.HostTimeUnixNano != 0 {
+				if clockErr = setClock(msg.HostTimeUnixNano); clockErr != nil {
+					log.Printf("reseed: %v", clockErr)
+				}
+			}
 			err := reseedCRNG(msg.Entropy)
 			if err != nil {
 				log.Printf("reseed: %v", err)
 			}
 			json.NewEncoder(conn).Encode(struct {
-				Success  bool   `json:"success"`
-				Reseeded bool   `json:"reseeded"`
-				Error    string `json:"error,omitempty"`
-			}{Success: err == nil, Reseeded: err == nil, Error: errorString(err)})
+				Success    bool   `json:"success"`
+				Reseeded   bool   `json:"reseeded"`
+				Error      string `json:"error,omitempty"`
+				ClockSet   bool   `json:"clock_set"`
+				ClockError string `json:"clock_error,omitempty"`
+			}{Success: err == nil, Reseeded: err == nil, Error: errorString(err),
+				ClockSet: msg.HostTimeUnixNano != 0 && clockErr == nil, ClockError: errorString(clockErr)})
 			continue
 		}
 		if msg.Type == "logs_follow" {

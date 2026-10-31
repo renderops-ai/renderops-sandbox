@@ -594,17 +594,26 @@ func (m *Manager) OpenTerminalWithEnv(ctx context.Context, sessionID, terminalID
 	return nil
 }
 
-// reseedGuest gives a VM just restored from a snapshot its own RNG state
-// (see VsockClient.ReseedOnConn). Best effort: images built before the
-// guest learned to reseed keep working, and a failure is logged, not fatal.
+// reseedGuest gives a VM just restored from a snapshot its own RNG state and
+// the host's time (see VsockClient.ReseedOnConn). Best effort: images built
+// before the guest learned either keep working, and a failure is logged,
+// not fatal.
 func reseedGuest(client *firecracker.VsockClient, conn net.Conn, sessionID, vmID string) {
-	err := client.ReseedOnConn(conn)
+	result, err := client.ReseedOnConn(conn)
 	switch {
 	case err == nil:
 	case errors.Is(err, firecracker.ErrReseedUnsupported):
 		slog.Debug("guest agent cannot reseed its RNG (older image)", "session_id", sessionID, "vm_id", vmID)
+		return
 	default:
 		slog.Warn("guest RNG reseed failed", "session_id", sessionID, "vm_id", vmID, "err", err)
+	}
+	switch {
+	case result.ClockSet:
+	case result.ClockError != "":
+		slog.Warn("guest clock not set", "session_id", sessionID, "vm_id", vmID, "err", result.ClockError)
+	default:
+		slog.Debug("guest agent cannot set its clock (older image)", "session_id", sessionID, "vm_id", vmID)
 	}
 }
 
