@@ -54,14 +54,16 @@ func standardSpecs(provision []string) []buildSpec {
 }
 
 // agentSpecs installs nothing in the VM: binaries are baked into the rootfs.
-// Validate all agents after restore, without API keys or model calls.
+// Validate all agents after restore, without API keys or model calls. Cursor's
+// CLI installs itself on first use, so only its launcher is checked.
 func agentSpecs() []buildSpec {
 	specs := standardSpecs(nil)
 	for i := range specs {
 		specs[i].Validate = append(specs[i].Validate,
-			"node -e 'if (+process.versions.node.split(\".\")[0] < 22) process.exit(1)'",
+			"node -e 'if (+process.versions.node.split(\".\")[0] < 24) process.exit(1)'",
 			"node -e 'const m=require(\"/etc/spawn/agents.json\"); if (m.image!==\"agents\") process.exit(1)'",
-			"git --version", "codex --version", "claude --version", "opencode --version")
+			"git --version", "codex --version", "claude --version", "opencode --version",
+			"openclaw --version", "test -x /usr/local/bin/cursor-agent")
 	}
 	return specs
 }

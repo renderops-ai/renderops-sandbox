@@ -1,21 +1,27 @@
 #!/bin/sh
 # Build-time only. No login, user configuration, API keys or startup installs.
+# The one exception is Cursor's CLI, which installs itself the first time a
+# user runs it (see below). Runs on the Debian rootfs (Dockerfile.rootfs).
 set -eu
 : "${CODEX_VERSION:?exact Codex version required}"
 : "${CLAUDE_VERSION:?exact Claude version required}"
 : "${OPENCODE_VERSION:?exact OpenCode version required}"
-for version in "$CODEX_VERSION" "$CLAUDE_VERSION" "$OPENCODE_VERSION"; do
+: "${OPENCLAW_VERSION:?exact OpenClaw version required}"
+for version in "$CODEX_VERSION" "$CLAUDE_VERSION" "$OPENCODE_VERSION" "$OPENCLAW_VERSION"; do
   case "$version" in
     ''|*[!0-9.]*|.*|*.) echo 'agent versions must be numeric release versions' >&2; exit 1 ;;
   esac
 done
 
 # Fail instead of producing an image with unsupported Node or missing agents.
-node -e 'if (+process.versions.node.split(".")[0] < 22) process.exit(1)'
+# OpenClaw needs Node 24.22.1 or later.
+node -e 'const [a, b, c] = process.versions.node.split(".").map(Number);
+  if (a < 24 || (a === 24 && (b < 22 || (b === 22 && c < 1)))) process.exit(1)'
 npm install --global --prefix /opt/spawn/agents --no-audit --no-fund \
   "@openai/codex@$CODEX_VERSION" \
   "@anthropic-ai/claude-code@$CLAUDE_VERSION" \
-  "opencode-ai@$OPENCODE_VERSION"
+  "opencode-ai@$OPENCODE_VERSION" \
+  "openclaw@$OPENCLAW_VERSION"
 
 # Docker ENV is not inherited when its filesystem becomes a microVM disk.
 # These wrappers carry the required settings into the actual guest process.
@@ -27,24 +33,52 @@ printf '%s\n' '#!/bin/sh' 'exec /opt/spawn/agents/bin/codex "$@"' > /usr/local/b
 printf '%s\n' '#!/bin/sh' 'export DISABLE_AUTOUPDATER=1 USE_BUILTIN_RIPGREP=0 IS_SANDBOX=1' \
   'exec /opt/spawn/agents/bin/claude "$@"' > /usr/local/bin/claude
 printf '%s\n' '#!/bin/sh' 'exec /opt/spawn/agents/bin/opencode "$@"' > /usr/local/bin/opencode
-chmod 0755 /usr/local/bin/codex /usr/local/bin/claude /usr/local/bin/opencode
+printf '%s\n' '#!/bin/sh' 'exec /opt/spawn/agents/bin/openclaw "$@"' > /usr/local/bin/openclaw
+chmod 0755 /usr/local/bin/codex /usr/local/bin/claude /usr/local/bin/opencode /usr/local/bin/openclaw
 codex --version
 claude --version
 opencode --version
+openclaw --version
+# OpenClaw keeps its config and gateway token in ~/.openclaw. --version writes
+# none, but make sure no sandbox inherits one from the image: each makes its
+# own on first run.
+rm -rf /root/.openclaw
 
-# Codex starts a background app-server and checks on it with
-# `ps -p PID -o stat= -o lstart=`. BusyBox's ps has neither option, so without
-# procps Codex stops at startup ("failed to read start time for pid-managed
-# app server"). Fail the build if ps can't answer that question.
-apk add --no-cache procps-ng
+# Cursor's CLI (`agent`, formerly `cursor-agent`) installs itself on first use
+# with Cursor's own installer: it is ~185 MB and Cursor's to distribute, so it
+# isn't in the image. It lands in ~/.local on the sandbox's disk and stays
+# there across pause and resume. Progress goes to stderr, so the first
+# `agent -p ...` still prints only the answer on stdout.
+cat > /usr/local/bin/cursor-agent <<'EOF'
+#!/bin/sh
+bin="$HOME/.local/bin/cursor-agent"
+if [ ! -x "$bin" ]; then
+  echo "Installing Cursor CLI (first run only, needs internet)..." >&2
+  if ! curl -fsSL https://cursor.com/install | bash >&2 || [ ! -x "$bin" ]; then
+    echo "Cursor CLI could not be installed. Does this sandbox have internet?" >&2
+    exit 1
+  fi
+fi
+exec "$bin" "$@"
+EOF
+chmod 0755 /usr/local/bin/cursor-agent
+ln -sf cursor-agent /usr/local/bin/agent
+
+# Debian's procps provides the ps Codex needs: it starts a background
+# app-server and checks on it with `ps -p PID -o stat= -o lstart=` (BusyBox's
+# ps has neither option). Fail the build if ps can't answer that question.
 ps -p 1 -o stat= -o lstart= >/dev/null
 
+# ripgrep: Claude Code runs with USE_BUILTIN_RIPGREP=0 (see its wrapper).
 # Persistent agent sessions: the spawn CLI runs the agent inside tmux, so the
 # user can close their terminal while it works and reattach later. This config
 # keeps tmux out of the way: no status bar and no prefix key, so every key goes
 # to the agent. Installed here, not in Dockerfile.rootfs, so that changing it
 # never rebuilds and rolls out the base rootfs (deploy.yml's rootfs filter).
-apk add --no-cache tmux
+apt-get update
+apt-get install -y --no-install-recommends ripgrep tmux
+rm -rf /var/lib/apt/lists/*
+rg --version
 cat > /etc/spawn/tmux.conf <<'EOF'
 # /etc/spawn/tmux.conf: the spawn CLI's persistent agent session.
 # The user detaches by closing their terminal; tmux itself stays invisible.
@@ -80,10 +114,10 @@ tmux -V
 # so it exits by itself afterwards.
 tmux -f /dev/null -L spawn-build start-server \; source-file /etc/spawn/tmux.conf
 # Agent state lives in the default homes (/root/.claude, /root/.claude.json,
-# /root/.codex) on the sandbox's writable disk, so it survives pause/resume.
-# Projects go in /workspace. No credentials are baked in: callers pass
-# ANTHROPIC_API_KEY / OPENAI_API_KEY as sandbox env at create time.
+# /root/.codex, /root/.openclaw) on the sandbox's writable disk, so it survives
+# pause/resume. Projects go in /workspace. No credentials are baked in: callers
+# pass ANTHROPIC_API_KEY / OPENAI_API_KEY as sandbox env at create time.
 mkdir -p /workspace /root/.claude /root/.codex
-printf '{"image":"agents","version":1,"codex":"%s","claude":"%s","opencode":"%s"}\n' \
-  "$CODEX_VERSION" "$CLAUDE_VERSION" "$OPENCODE_VERSION" > /etc/spawn/agents.json
+printf '{"image":"agents","version":1,"codex":"%s","claude":"%s","opencode":"%s","openclaw":"%s","cursor":"first-use"}\n' \
+  "$CODEX_VERSION" "$CLAUDE_VERSION" "$OPENCODE_VERSION" "$OPENCLAW_VERSION" > /etc/spawn/agents.json
 npm cache clean --force

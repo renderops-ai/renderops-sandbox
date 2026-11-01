@@ -71,10 +71,11 @@ func TestResolve(t *testing.T) {
 	}{
 		{"", "", "", Default, false},              // nothing set: default image
 		{"", "", "agents", "agents", false},       // legacy image field
-		{"alpine", "agents", "", "agents", false}, // new fields
-		{"", "agents", "", "agents", false},       // os defaults to alpine
+		{"debian", "agents", "", "agents", false}, // new fields
+		{"alpine", "agents", "", "agents", false}, // where agents was before it moved to Debian
+		{"", "agents", "", "agents", false},       // os defaults to alpine, which agents moved from
 		{"alpine", "", "", Default, false},        // template defaults to base
-		{"alpine", "agents", "agents", "agents", false},
+		{"debian", "agents", "agents", "agents", false},
 		{"alpine", "agents", "alpine", "", true}, // image conflicts with template
 		{"debian", "", "", "debian", false},      // template defaults to base
 		{"ubuntu", "base", "", "ubuntu", false},
@@ -88,7 +89,7 @@ func TestResolve(t *testing.T) {
 			t.Errorf("Resolve(%q, %q, %q) = %q, %v; want %q, err=%v", c.os, c.template, c.image, got, err, c.want, c.wantErr)
 		}
 	}
-	if os, template := Describe("agents"); os != "alpine" || template != "agents" {
+	if os, template := Describe("agents"); os != "debian" || template != "agents" {
 		t.Errorf("Describe(agents) = %q, %q", os, template)
 	}
 }

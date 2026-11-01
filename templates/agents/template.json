@@ -7,7 +7,8 @@
   "packages": [
     "@openai/codex@0.162.1",
     "@anthropic-ai/claude-code@2.1.296",
-    "opencode-ai@1.19.0"
+    "opencode-ai@1.19.0",
+    "openclaw@2026.10.9"
   ],
   "environment": {},
   "egressPolicy": { "internet": true, "allowed_domains": [] },

@@ -1,7 +1,8 @@
 # Agent workspace template (draft)
 
-This is a separate, opt-in rootfs recipe for Codex, Claude Code and OpenCode.
-The existing Alpine image and its deployment workflow are unchanged. This
+This is a separate, opt-in rootfs recipe for Claude Code, Codex, OpenCode and
+OpenClaw, plus a launcher for Cursor's CLI, on the Debian 13 rootfs with Node 24.
+The base Alpine, Debian and Ubuntu images and their deployment are unchanged. This
 definition is not a published artifact, a database row, or a ready-to-select
 production image yet.
 
@@ -18,17 +19,18 @@ From the repository root, with Docker running:
 
 ```sh
 docker build --platform linux/amd64 --file Dockerfile.rootfs \
-  --build-arg ALPINE=alpine:3.22 \
   --target agents-rootfs-export \
   --output type=local,dest=assets/agents .
 ```
 
-This produces `assets/agents/rootfs-agents.ext4`, a 4 GiB logical ext4 image.
-The build checks Node >=22 and every agent's version command. The default
-Alpine 3.20 base is intentionally not upgraded for existing sandboxes.
-Latest Claude packages need Node 22; Alpine runtime dependencies include
-libgcc, libstdc++, and ripgrep. Prefer 4 GiB or more VM RAM for Claude workloads;
-building all size variants does not imply small sizes are workload-qualified.
+This produces `assets/agents/rootfs-agents.ext4`, a 6 GiB logical ext4 image
+(the build prints how much of it is used). It is built on the Debian 13 rootfs
+(the default `APT_BASE`; the build fails on any other) because Cursor's CLI
+ships glibc binaries, with Node 24.22.2 unpacked over the base's Node 22
+because OpenClaw needs 24.22.1 or later. The build checks the Node version,
+every agent's version command and that `ps` answers Codex's question (below).
+Prefer 4 GiB or more VM RAM for Claude workloads; building all size variants
+does not imply small sizes are workload-qualified.
 
 ## Build and publish a snapshot release
 
@@ -91,12 +93,27 @@ Provider authentication, workspace preparation, persistent remote agent sessions
 and reconnect are separate follow-up work. This template supplies executables,
 not those session features. It also installs `tmux` and `/etc/spawn/tmux.conf`
 (no prefix key, no status bar), which the spawn CLI uses to keep an agent
-running after the user closes their terminal, and `procps-ng`: Codex checks
-its background app-server with `ps -p PID -o lstart=`, which BusyBox's `ps`
-can't answer. Review each vendor's redistribution/hosting terms
-before publishing the bundled image to customers.
+running after the user closes their terminal. Codex checks its background
+app-server with `ps -p PID -o lstart=`, which Debian's procps answers
+(BusyBox's `ps`, on the old Alpine image, couldn't). Review each vendor's
+redistribution/hosting terms before publishing the bundled image to customers.
+
+Agents and how each signs in:
+- `claude`, `codex`, `opencode`: as before. In a sandbox, Codex signs in with
+  `codex login --device-auth` (its browser login redirects to the user's own
+  localhost).
+- `openclaw`: a personal-assistant gateway rather than a coding CLI. Its
+  config and gateway token are created on first run in each sandbox (none is
+  baked into the image). Configure it with a model API key; its "Claude
+  subscription" login is a claude.ai login, which sandboxes don't allow.
+- `agent` / `cursor-agent`: Cursor's CLI is not in the image (~185 MB, and
+  Cursor's to distribute). The launcher runs Cursor's official installer on
+  first use (needs internet), then starts it; it stays in `~/.local` on the
+  sandbox's disk. Signs in with a Cursor account or `CURSOR_API_KEY`.
 
 Installation references:
 - https://developers.openai.com/codex/cli/
 - https://code.claude.com/docs/en/setup
 - https://opencode.ai/docs/
+- https://github.com/openclaw/openclaw
+- https://cursor.com/cli

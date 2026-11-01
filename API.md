@@ -162,7 +162,7 @@ Request fields:
 | --- | --- | --- | --- |
 | `name` | string | no | Dashboard label; defaults to `sandbox` |
 | `os` | string | no | Base OS; defaults to `alpine`. Choices: `GET /v1/catalog` |
-| `template` | string | no | Software on top of the OS: `base` (default) or `agents` (Claude Code + Codex) |
+| `template` | string | no | Software on top of the OS: `base` (default), or `agents` on Debian 13 (Claude Code, Codex, OpenCode, OpenClaw, Cursor CLI). `os=alpine` (or no `os`) with `template=agents` still resolves to it |
 | `image` | string | no | Legacy image id (`alpine`, `agents`), used only when `os` and `template` are unset; a value that disagrees with them is rejected |
 | `metadata` | object | no | Caller-owned labels stored with the sandbox |
 | `env` | object of strings | no | Environment injected into guest executions |
@@ -887,8 +887,13 @@ the sizes each template runs at, and the size specs.
   "os": [{
     "id": "alpine", "name": "Alpine Linux 3.22",
     "templates": [
-      {"id": "base", "name": "Base", "description": "Python 3.12, Node 22, git", "sizes": ["nano", "small", "medium"], "image": "alpine"},
-      {"id": "agents", "name": "Agents", "description": "Base plus Claude Code and Codex", "sizes": ["large"], "image": "agents"}
+      {"id": "base", "name": "Base", "description": "Python 3.12, Node 22, git", "sizes": ["nano", "small", "medium"], "image": "alpine"}
+    ]
+  }, {
+    "id": "debian", "name": "Debian 13",
+    "templates": [
+      {"id": "base", "name": "Base", "description": "Python 3.13, Node 22, git", "sizes": ["nano", "small", "medium"], "image": "debian"},
+      {"id": "agents", "name": "Agents", "description": "Base with Node 24, plus Claude Code, Codex, OpenCode, OpenClaw and Cursor CLI", "sizes": ["2cpu-4gb", "2cpu-8gb", "4cpu-16gb", "8cpu-32gb"], "image": "agents"}
     ]
   }],
   "sizes": [{"name": "nano", "vcpus": 1, "memory_mb": 256, "disk_gb": 1}, "..."]

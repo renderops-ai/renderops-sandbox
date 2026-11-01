@@ -32,8 +32,8 @@ func PoolKey(image, sizeKey string) string {
 
 // sizesByImage lists the size names each known image may run at. The base
 // images (Alpine, Debian, Ubuntu) keep the original menu; the agents image
-// (Claude Code, Codex) needs at least 4 GB, so it runs at the agent sizes
-// (vmsize.AgentSizes).
+// (Claude Code, Codex and the other agents) needs at least 4 GB, so it runs at
+// the agent sizes (vmsize.AgentSizes).
 var sizesByImage = map[string][]string{
 	Default:  {"nano", "small", "medium"},
 	"debian": {"nano", "small", "medium"},
@@ -84,13 +84,13 @@ var catalog = []OS{{
 	Name: "Alpine Linux 3.22",
 	Templates: []Template{
 		{ID: "base", Name: "Base", Description: "Python 3.12, Node 22, git", Image: Default},
-		{ID: "agents", Name: "Agents", Description: "Base plus Claude Code and Codex", Image: "agents"},
 	},
 }, {
 	ID:   "debian",
 	Name: "Debian 13",
 	Templates: []Template{
 		{ID: "base", Name: "Base", Description: "Python 3.13, Node 22, git", Image: "debian"},
+		{ID: "agents", Name: "Agents", Description: "Base with Node 24, plus Claude Code, Codex, OpenCode, OpenClaw and Cursor CLI", Image: "agents"},
 	},
 }, {
 	ID:   "ubuntu",
@@ -113,6 +113,14 @@ func Catalog() []OS {
 	return out
 }
 
+// movedTemplates maps a template's old "os/template" to the OS it moved to, so
+// requests naming the old place keep working. The agents template moved from
+// Alpine to Debian 13 (Cursor's CLI needs glibc); a request with only
+// template=agents defaults to Alpine and lands here too.
+var movedTemplates = map[string]string{
+	"alpine/agents": "debian",
+}
+
 // Resolve returns the image to boot for a create request. os and template win
 // (each defaulting when only the other is given); without them the legacy image
 // field is used as before. An image that disagrees with os/template is an error.
@@ -127,6 +135,9 @@ func Resolve(os, template, image string) (string, error) {
 	}
 	if template == "" {
 		template = DefaultTemplate
+	}
+	if moved, ok := movedTemplates[os+"/"+template]; ok {
+		os = moved
 	}
 	for _, o := range catalog {
 		if o.ID != os {
