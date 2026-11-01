@@ -52,11 +52,12 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: bash scripts/check-deploy-filters.sh
 
-      - name: Test worker rootfs and kernel activation
+      - name: Test worker rootfs, kernel and initramfs activation
         working-directory: ${{ github.workspace }}
         run: |
           bash ops/worker/tests/activate-rootfs_test.sh
           bash ops/worker/tests/activate-kernel_test.sh
+          bash ops/worker/tests/activate-initramfs_test.sh
 
   guest-agent:
     name: Guest Agent

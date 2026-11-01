@@ -15,6 +15,8 @@
 #        BLOB_STORAGE_ACCOUNT, BLOB_CONTAINER_NAME, BLOB_SECRET_KEY
 #        KERNEL_FILE, KERNEL_SHA256, KERNEL_RELEASE (optional, all or none:
 #        activates a guest kernel from ops/worker/kernel.lock)
+#        INITRAMFS_FILE, INITRAMFS_SHA256, INITRAMFS_VERSION (optional, all or
+#        none: activates the guest initramfs built with the rootfs)
 #        WORKER_IMAGES (extra images from ops/worker/images.lock; empty removes them)
 #        JAILER_FILE, JAILER_SHA256, FIRECRACKER_SHA256, FIRECRACKER_RELEASE
 #        (optional, all or none: installs the jailer from ops/worker/firecracker.lock
@@ -28,8 +30,10 @@ ROOTFS_CHECKSUM="${3:-}"
 UNIT="$(dirname "$0")/worker.service"
 ROOTFS_INSTALLER="$(dirname "$0")/activate-rootfs.sh"
 KERNEL_INSTALLER="$(dirname "$0")/activate-kernel.sh"
+INITRAMFS_INSTALLER="$(dirname "$0")/activate-initramfs.sh"
 DEPLOY_ROOTFS_VERSION=""
 DEPLOY_KERNEL_RELEASE=""
+DEPLOY_INITRAMFS_VERSION=""
 
 if [ -n "$ROOTFS_ARCHIVE" ] || [ -n "$ROOTFS_CHECKSUM" ]; then
 	: "${ROOTFS_ARCHIVE:?rootfs archive required}" "${ROOTFS_CHECKSUM:?rootfs checksum required}"
@@ -58,6 +62,17 @@ if [ -n "${KERNEL_FILE:-}" ] || [ -n "${KERNEL_SHA256:-}" ] || [ -n "${KERNEL_RE
 		;;
 	esac
 	DEPLOY_KERNEL_RELEASE="$KERNEL_RELEASE"
+fi
+
+if [ -n "${INITRAMFS_FILE:-}" ] || [ -n "${INITRAMFS_SHA256:-}" ] || [ -n "${INITRAMFS_VERSION:-}" ]; then
+	: "${INITRAMFS_FILE:?INITRAMFS_FILE required when deploying an initramfs}"
+	: "${INITRAMFS_SHA256:?INITRAMFS_SHA256 required when deploying an initramfs}"
+	: "${INITRAMFS_VERSION:?INITRAMFS_VERSION required when deploying an initramfs}"
+	test -f "$INITRAMFS_FILE"
+	# Both values are embedded in the remote command line below.
+	[[ "$INITRAMFS_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "invalid INITRAMFS_VERSION" >&2; exit 1; }
+	[[ "$INITRAMFS_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid INITRAMFS_SHA256" >&2; exit 1; }
+	DEPLOY_INITRAMFS_VERSION="$INITRAMFS_VERSION"
 fi
 
 if [ -n "${JAILER_FILE:-}" ] || [ -n "${JAILER_SHA256:-}" ] || [ -n "${FIRECRACKER_SHA256:-}" ] || [ -n "${FIRECRACKER_RELEASE:-}" ]; then
@@ -116,6 +131,11 @@ if [ -n "$DEPLOY_KERNEL_RELEASE" ]; then
 	$SCP "$KERNEL_FILE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-vmlinux.new"
 	$SCP "$KERNEL_INSTALLER" "${SSH_USER}@${SSH_HOST}:/tmp/activate-kernel.sh.new"
 fi
+if [ -n "$DEPLOY_INITRAMFS_VERSION" ]; then
+	echo "==> uploading initramfs ${INITRAMFS_VERSION}"
+	$SCP "$INITRAMFS_FILE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-initramfs.cpio.gz.new"
+	$SCP "$INITRAMFS_INSTALLER" "${SSH_USER}@${SSH_HOST}:/tmp/activate-initramfs.sh.new"
+fi
 if [ -n "${JAILER_FILE:-}" ]; then
 	echo "==> uploading jailer ${FIRECRACKER_RELEASE}"
 	$SCP "$JAILER_FILE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-jailer.new"
@@ -123,7 +143,7 @@ fi
 
 echo "==> installing (idempotent) and restarting"
 # shellcheck disable=SC2087
-$SSH "sudo WORKER_MAX_SESSIONS='${WORKER_MAX_SESSIONS:-}' WORKER_CPU_OVERCOMMIT_RATIO='${WORKER_CPU_OVERCOMMIT_RATIO:-}' WORKER_MEMORY_OVERCOMMIT_RATIO='${WORKER_MEMORY_OVERCOMMIT_RATIO:-}' WORKER_MAX_TERMINALS_PER_SANDBOX='${WORKER_MAX_TERMINALS_PER_SANDBOX:-}' CONTROL_PLANE_INTERNAL_URL='${CONTROL_PLANE_INTERNAL_URL:-}' BLOB_STORAGE_ACCOUNT='${BLOB_STORAGE_ACCOUNT:-}' BLOB_CONTAINER_NAME='${BLOB_CONTAINER_NAME:-}' BLOB_SECRET_KEY='${BLOB_SECRET_KEY:-}' ROOTFS_VERSION='${DEPLOY_ROOTFS_VERSION}' KERNEL_RELEASE='${DEPLOY_KERNEL_RELEASE}' KERNEL_SHA256='${KERNEL_SHA256:-}' WORKER_IMAGES='${WORKER_IMAGES:-}' JAILER_SHA256='${JAILER_SHA256:-}' FIRECRACKER_SHA256='${FIRECRACKER_SHA256:-}' FIRECRACKER_RELEASE='${FIRECRACKER_RELEASE:-}' bash -s" <<'REMOTE'
+$SSH "sudo WORKER_MAX_SESSIONS='${WORKER_MAX_SESSIONS:-}' WORKER_CPU_OVERCOMMIT_RATIO='${WORKER_CPU_OVERCOMMIT_RATIO:-}' WORKER_MEMORY_OVERCOMMIT_RATIO='${WORKER_MEMORY_OVERCOMMIT_RATIO:-}' WORKER_MAX_TERMINALS_PER_SANDBOX='${WORKER_MAX_TERMINALS_PER_SANDBOX:-}' CONTROL_PLANE_INTERNAL_URL='${CONTROL_PLANE_INTERNAL_URL:-}' BLOB_STORAGE_ACCOUNT='${BLOB_STORAGE_ACCOUNT:-}' BLOB_CONTAINER_NAME='${BLOB_CONTAINER_NAME:-}' BLOB_SECRET_KEY='${BLOB_SECRET_KEY:-}' ROOTFS_VERSION='${DEPLOY_ROOTFS_VERSION}' KERNEL_RELEASE='${DEPLOY_KERNEL_RELEASE}' KERNEL_SHA256='${KERNEL_SHA256:-}' INITRAMFS_VERSION='${DEPLOY_INITRAMFS_VERSION}' INITRAMFS_SHA256='${INITRAMFS_SHA256:-}' WORKER_IMAGES='${WORKER_IMAGES:-}' JAILER_SHA256='${JAILER_SHA256:-}' FIRECRACKER_SHA256='${FIRECRACKER_SHA256:-}' FIRECRACKER_RELEASE='${FIRECRACKER_RELEASE:-}' bash -s" <<'REMOTE'
 set -euo pipefail
 # Preconditions from the one-time host setup — fail clearly if missing.
 if [ ! -f /etc/renderops/worker.env ]; then
@@ -180,6 +200,11 @@ if [ -n "${KERNEL_RELEASE:-}" ]; then
   ROOT_DIRECTORY=/opt/renderops/worker /tmp/activate-kernel.sh.new \
     /tmp/renderops-vmlinux.new "$KERNEL_SHA256" "$KERNEL_RELEASE"
 fi
+if [ -n "${INITRAMFS_VERSION:-}" ]; then
+  chmod 0755 /tmp/activate-initramfs.sh.new
+  ROOT_DIRECTORY=/opt/renderops/worker /tmp/activate-initramfs.sh.new \
+    /tmp/renderops-initramfs.cpio.gz.new "$INITRAMFS_SHA256" "$INITRAMFS_VERSION"
+fi
 if [ -n "${JAILER_SHA256:-}" ]; then
   # Sandboxes run inside the jailer by default, and it must come from the same
   # Firecracker release as the firecracker binary (from the asset bundle, which a
@@ -209,7 +234,8 @@ if [ -n "${JAILER_SHA256:-}" ]; then
 fi
 rm -f /tmp/renderops-worker.new /tmp/renderops-worker.service.new \
   /tmp/activate-rootfs.sh.new /tmp/renderops-rootfs.tar.gz.new /tmp/renderops-rootfs.sha256.new \
-  /tmp/activate-kernel.sh.new /tmp/renderops-vmlinux.new /tmp/renderops-jailer.new
+  /tmp/activate-kernel.sh.new /tmp/renderops-vmlinux.new /tmp/renderops-jailer.new \
+  /tmp/activate-initramfs.sh.new /tmp/renderops-initramfs.cpio.gz.new
 systemctl daemon-reload
 systemctl enable renderops-worker >/dev/null 2>&1 || true
 systemctl restart renderops-worker
