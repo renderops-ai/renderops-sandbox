@@ -43,12 +43,16 @@ mount -o move /proc /merged/proc
 mount -o move /sys /merged/sys
 mount -o move /dev /merged/dev
 
-# Small, bounded RAM scratch for ephemeral fast paths. Size-capped so a runaway write
-# cannot exhaust guest memory, and kept off the disk overlay for speed. Mounted after
-# the /dev move so /dev/shm's parent exists in the new root.
+# /tmp is a plain directory on the disk overlay, like the rest of the tree: package
+# installs and builds (pip, npm, compilers) stage large files there, which a small
+# RAM-backed /tmp could not hold. /dev/shm stays in RAM, as shared memory must,
+# capped at half the guest's RAM (the kernel's tmpfs default, made explicit): Chrome
+# and other multi-process programs need more than a token amount, and its pages are
+# used only once written. Mounted after the /dev move so /dev/shm's parent exists in
+# the new root. chmod is called through busybox, which has no link for it here.
 mkdir -p /merged/tmp /merged/dev/shm
-mount -t tmpfs -o size=64m,mode=1777 tmpfs /merged/tmp
-mount -t tmpfs -o size=64m,mode=1777 tmpfs /merged/dev/shm
+/bin/busybox chmod 1777 /merged/tmp
+mount -t tmpfs -o size=50%,mode=1777 tmpfs /merged/dev/shm
 
 # Switch root into merged overlay and hand off to guest-agent
 exec switch_root /merged /usr/local/bin/guest-agent
