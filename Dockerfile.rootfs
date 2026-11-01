@@ -179,7 +179,8 @@ ARG CLAUDE_VERSION=2.1.296
 ARG OPENCODE_VERSION=1.19.0
 ARG OPENCLAW_VERSION=2026.10.9
 # OpenClaw needs Node 24.22.1 or later; the Debian rootfs has 22. Pinned and
-# checksum-verified the same way, unpacked over it.
+# checksum-verified the same way, unpacked over it once 22's own npm and
+# corepack are gone, so npm 10 and 11 files can't mix.
 ARG AGENTS_NODE_VERSION=24.22.2
 ARG AGENTS_NODE_SHA256_AMD64=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
 ARG AGENTS_NODE_SHA256_ARM64=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8
@@ -193,10 +194,13 @@ RUN . /etc/os-release && [ "$ID" = debian ] \
  && curl --fail --location --retry 3 --output "/tmp/${archive}" \
       "https://nodejs.org/dist/v${AGENTS_NODE_VERSION}/${archive}" \
  && echo "${expected}  /tmp/${archive}" | sha256sum -c - \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+      /usr/local/include/node \
  && tar -xJf "/tmp/${archive}" --strip-components=1 -C /usr/local \
       --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md' \
  && rm -f "/tmp/${archive}" \
- && [ "$(node --version)" = "v${AGENTS_NODE_VERSION}" ]
+ && [ "$(node --version)" = "v${AGENTS_NODE_VERSION}" ] \
+ && npm --version
 COPY templates/agents/install.sh /tmp/install-agents.sh
 RUN CODEX_VERSION=${CODEX_VERSION} CLAUDE_VERSION=${CLAUDE_VERSION} \
     OPENCODE_VERSION=${OPENCODE_VERSION} OPENCLAW_VERSION=${OPENCLAW_VERSION} \

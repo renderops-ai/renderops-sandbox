@@ -17,11 +17,15 @@ done
 # OpenClaw needs Node 24.22.1 or later.
 node -e 'const [a, b, c] = process.versions.node.split(".").map(Number);
   if (a < 24 || (a === 24 && (b < 22 || (b === 22 && c < 1)))) process.exit(1)'
-npm install --global --prefix /opt/spawn/agents --no-audit --no-fund \
+# npm writes the details of a failure only to its log: show them in the build.
+if ! npm install --global --prefix /opt/spawn/agents --no-audit --no-fund \
   "@openai/codex@$CODEX_VERSION" \
   "@anthropic-ai/claude-code@$CLAUDE_VERSION" \
   "opencode-ai@$OPENCODE_VERSION" \
-  "openclaw@$OPENCLAW_VERSION"
+  "openclaw@$OPENCLAW_VERSION"; then
+  tail -n 40 "$(ls -t /root/.npm/_logs/*-debug-0.log | head -n 1)" >&2 || true
+  exit 1
+fi
 
 # Docker ENV is not inherited when its filesystem becomes a microVM disk.
 # These wrappers carry the required settings into the actual guest process.
