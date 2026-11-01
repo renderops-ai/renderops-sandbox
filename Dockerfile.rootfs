@@ -208,10 +208,9 @@ RUN CODEX_VERSION=${CODEX_VERSION} CLAUDE_VERSION=${CLAUDE_VERSION} \
  && rm /tmp/install-agents.sh
 
 # Keep agent artifacts separate from the base rootfs exports and CI rollout.
-# 6G leaves room for Debian plus the agents (OpenClaw alone is ~275 MB); free
-# space costs little, since the image is gzipped for upload. du shows the use.
+# du prints the space used (2.4G on Debian with OpenClaw, of 4G).
 FROM ${ALPINE} AS agents-ext4build
-ARG AGENTS_ROOTFS_SIZE=6G
+ARG AGENTS_ROOTFS_SIZE=4G
 RUN apk add --no-cache e2fsprogs
 COPY --from=agents-rootfs / /rootfs-root
 RUN rm -rf /rootfs-root/proc /rootfs-root/sys && mkdir -p /rootfs-root/proc /rootfs-root/sys \

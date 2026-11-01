@@ -17,8 +17,12 @@ done
 # OpenClaw needs Node 24.22.1 or later.
 node -e 'const [a, b, c] = process.versions.node.split(".").map(Number);
   if (a < 24 || (a === 24 && (b < 22 || (b === 22 && c < 1)))) process.exit(1)'
+# npm 11 (Node 24) runs no package's install scripts unless allowed by name;
+# these are the agents' and their dependencies' (native binaries, OpenClaw's
+# bundled plugins). npm warns, naming any it skipped, if a version adds one.
 # npm writes the details of a failure only to its log: show them in the build.
 if ! npm install --global --prefix /opt/spawn/agents --no-audit --no-fund \
+  --allow-scripts=@anthropic-ai/claude-code,opencode-ai,openclaw,@google/genai,esbuild,koffi,protobufjs \
   "@openai/codex@$CODEX_VERSION" \
   "@anthropic-ai/claude-code@$CLAUDE_VERSION" \
   "opencode-ai@$OPENCODE_VERSION" \

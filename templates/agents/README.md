@@ -23,7 +23,7 @@ docker build --platform linux/amd64 --file Dockerfile.rootfs \
   --output type=local,dest=assets/agents .
 ```
 
-This produces `assets/agents/rootfs-agents.ext4`, a 6 GiB logical ext4 image
+This produces `assets/agents/rootfs-agents.ext4`, a 4 GiB logical ext4 image
 (the build prints how much of it is used). It is built on the Debian 13 rootfs
 (the default `APT_BASE`; the build fails on any other) because Cursor's CLI
 ships glibc binaries, with Node 24.22.2 unpacked over the base's Node 22
