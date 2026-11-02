@@ -436,5 +436,4 @@ static secrets with:
 - image/bootstrap-based worker autoscaling;
 - central metrics, logs, traces, and alerting.
 
-See [../PLAN.md](../PLAN.md) for rollout gates and [../API.md](../API.md) for
-public/private contracts.
+See [../API.md](../API.md) for public/private contracts.

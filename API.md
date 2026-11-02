@@ -439,7 +439,7 @@ curl -sS -X POST "$RENDEROPS_API_URL/session/$SANDBOX_ID/resume" \
 
 The current architecture resumes on the existing worker placement. Cross-host
 resume requires portable template/checkpoint compatibility and placement
-changes described in [PLAN.md](PLAN.md).
+changes.
 
 ### `DELETE /session/{sandboxID}`
 

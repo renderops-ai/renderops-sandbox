@@ -162,8 +162,7 @@ The control plane can run on any host. The worker must run on Linux with
   containerized services and performs a rolling worker binary rollout.
 
 Operational setup, ports, storage, and deployment secrets are documented in
-[ops/README.md](ops/README.md). Current production-readiness work is tracked in
-[PLAN.md](PLAN.md).
+[ops/README.md](ops/README.md).
 
 ## Stability Rules
 

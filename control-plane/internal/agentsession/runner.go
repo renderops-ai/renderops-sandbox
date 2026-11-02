@@ -7,8 +7,7 @@
 // The runner never runs repository code or agent binaries on the host: every
 // turn runs detached inside the session's Firecracker sandbox and survives the
 // runner. The guest journal plus the platform's runtime cursor are the only
-// state, so another runner can take over at any time. See
-// AGENT_SESSION_EXECUTION.md for the contract.
+// state, so another runner can take over at any time.
 package agentsession
 
 import (
