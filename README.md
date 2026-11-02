@@ -40,31 +40,33 @@ orchestrator is not in stdout/stderr or terminal-streaming traffic.
 
 | Component | Entry point | Responsibility |
 | --- | --- | --- |
-| Control plane | `backend/cmd/control-plane` | Public REST API, authentication, policy, billing, usage, audit, and terminal WebSocket bridge |
-| Orchestrator | `backend/cmd/orchestrator` | Private worker registry, health, placement, and sandbox lifecycle coordination |
-| Worker | `backend/cmd/worker` | Firecracker lifecycle, admission, cgroups, networking, writable disks, checkpoints, execution, and PTYs |
-| Preview gateway | `backend/cmd/preview-gateway` | Signed wildcard preview URLs and reverse proxying to sandbox ports |
-| Template builder | `backend/cmd/template-builder` | Builds and publishes immutable Firecracker template artifacts |
+| Control plane | `control-plane/cmd/control-plane` | Public REST API, authentication, policy, billing, usage, audit, and terminal WebSocket bridge |
+| Orchestrator | `orchestrator/cmd/orchestrator` | Private worker registry, health, placement, and sandbox lifecycle coordination |
+| Worker | `worker/cmd/worker` | Firecracker lifecycle, admission, cgroups, networking, writable disks, checkpoints, execution, and PTYs |
+| Preview gateway | `control-plane/cmd/preview-gateway` | Signed wildcard preview URLs and reverse proxying to sandbox ports |
+| Template builder | `worker/cmd/template-builder` | Builds and publishes immutable Firecracker template artifacts |
 | Guest agent | `guest-agent` | Runs inside each microVM and serves execution, runtime, and PTY requests over vsock |
 
 ## Repository Layout
 
 ```text
-backend/cmd/                 deployable Go entry points
-backend/internal/controlplane public-service composition and worker clients
-backend/internal/orchestrator placement, lifecycle, client, and private API
-backend/internal/worker      worker HTTP server and capacity admission
-backend/internal/session     host-local sandbox runtime and pause/resume state
-backend/internal/executor    Firecracker process, snapshot, pool, and vsock code
-backend/internal/checkpoint  chunked checkpoint write/read implementations
-backend/internal/template    template manifests, stores, cache, and validation
-backend/internal/platform    PostgreSQL queries; never schema migrations
-backend/internal/handler     public API handlers
-backend/internal/rpc         internal worker gRPC contracts
-guest-agent/                 microVM PID 1 and runtime bridge
-ops/                         deployment setup and operations by service
-.github/workflows/           CI and deployment workflows
+shared/              what services say to each other: gRPC contracts (api/, rpc/),
+                     the orchestrator client, sizes, images, and wire types
+db/                  PostgreSQL queries, billing and policy; never schema migrations
+control-plane/       public API, preview gateway, handlers, agent sessions
+orchestrator/        worker registry, placement, and lifecycle coordination
+worker/              Firecracker host agent, sessions, checkpoints, template builder
+guest-agent/         microVM PID 1 and runtime bridge
+ops/                 deployment setup and operations by service
+.github/workflows/   CI and deployment workflows
 ```
+
+Each Go folder is its own module. `go.work` ties the five service modules
+together for local development; CI and deploys build each one from its own
+`go.mod` (`GOWORK=off`), so a module can use only `shared/`, `db/` and the
+dependencies its `go.mod` lists. Code under a module's `internal/` is private
+to it. `guest-agent/` and `browser/bridge/` stay outside the workspace (they
+pin their own dependency versions): run their go commands with `GOWORK=off`.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the detailed request flows and
 ownership rules.
@@ -108,25 +110,24 @@ rejected rather than silently rounded.
 
 Requirements:
 
-- Go 1.25 or the version declared in `backend/go.mod`
+- Go 1.25 or the version declared in each module's `go.mod`
 - PostgreSQL containing the platform-owned Drizzle schema
 - a reachable orchestrator for control-plane lifecycle calls
 - Linux with KVM and cgroup v2 for a worker
 
-Run the complete backend test suite:
+Run the complete backend test suite (each module as CI runs it):
 
 ```bash
-cd backend
-go test ./...
-go vet ./...
-test -z "$(gofmt -l .)"
+for module in shared db worker orchestrator control-plane; do
+  (cd "$module" && GOWORK=off go test ./... && GOWORK=off go vet ./... && test -z "$(gofmt -l .)")
+done
 ```
 
 Run the guest-agent tests:
 
 ```bash
 cd guest-agent
-GOOS=linux GOARCH=amd64 go test ./...
+GOWORK=off GOOS=linux GOARCH=amd64 go test ./...
 ```
 
 For local control-plane development, export at least `DATABASE_URL`,

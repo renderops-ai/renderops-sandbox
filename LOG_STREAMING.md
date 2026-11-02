@@ -5,10 +5,10 @@ Implemented locally; not deployed. Output capture is a component of the existing
 | Layer | Editable source / endpoint |
 | --- | --- |
 | Guest capture | `guest-agent/logs.go`, hooks in `main.go` and `terminal.go` |
-| Worker collector | `backend/internal/logagent/agent.go` |
-| Lifecycle wiring | `backend/cmd/worker/main.go`, `backend/internal/session/logs.go` |
-| Ingest | `POST /internal/logs/batches`, `backend/internal/logstream/ingest.go` |
-| Storage/retention | `backend/internal/platform/logs.go` |
+| Worker collector | `worker/internal/logagent/agent.go` |
+| Lifecycle wiring | `worker/cmd/worker/main.go`, `worker/internal/session/logs.go` |
+| Ingest | `POST /internal/logs/batches`, `shared/logstream/ingest.go` |
+| Storage/retention | `db/platform/logs.go` |
 | Dashboard SSE | adjacent `sandbox_platform/src/routes/api/logs/stream/+server.js` |
 | Replay query | adjacent `sandbox_platform/src/lib/server/log-stream.js` |
 | Dashboard UI | adjacent `sandbox_platform/src/lib/components/dashboard/logs/LogsOutput.svelte` |

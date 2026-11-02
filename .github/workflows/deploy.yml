@@ -59,89 +59,60 @@ jobs:
         id: filter
         with:
           filters: |
+            # Each service's own module, every shared/ and db/ package it is built
+            # from, and those modules' go.mod/go.sum (scripts/check-deploy-filters.sh
+            # fails CI when one is missing).
             control_plane:
-              - 'backend/internal/agentsession/**'
-              - 'backend/internal/executor/**'
-              - 'backend/internal/exitreason/**'
-              - 'backend/internal/gitworkspace/**'
-              - 'backend/internal/modelaccess/**'
-              - 'backend/internal/modelrelay/**'
-              - 'backend/internal/rpc/**'
-              - 'backend/internal/sandboxfiles/**'
-              - 'backend/internal/sandboximage/**'
-              - 'backend/internal/secrets/**'
-              - 'backend/internal/terminal/**'
-              - 'backend/internal/uploads/**'
-              - 'backend/cmd/control-plane/**'
-              - 'backend/cmd/preview-gateway/**'
-              - 'backend/internal/controlplane/**'
-              - 'backend/internal/logstream/**'
-              - 'backend/internal/handler/**'
-              - 'backend/internal/ide/**'
-              - 'backend/internal/ideauth/**'
-              - 'backend/internal/orchestrator/**'
-              - 'backend/internal/agent/**'
-              - 'backend/internal/plane/**'
-              - 'backend/internal/platform/**'
-              - 'backend/internal/metering/**'
-              - 'backend/internal/middleware/**'
-              - 'backend/internal/policy/**'
-              - 'backend/internal/preview/**'
-              - 'backend/internal/previewgateway/**'
-              - 'backend/internal/billing/**'
-              - 'backend/internal/vmsize/**'
-              - 'backend/Dockerfile.controlplane'
-              - 'backend/go.mod'
-              - 'backend/go.sum'
+              - 'control-plane/**'
+              - 'db/**'
+              - 'shared/agent/**'
+              - 'shared/exitreason/**'
+              - 'shared/logstream/**'
+              - 'shared/metering/**'
+              - 'shared/orchestrator/**'
+              - 'shared/plane/**'
+              - 'shared/rpc/**'
+              - 'shared/sandboximage/**'
+              - 'shared/terminal/**'
+              - 'shared/vmsize/**'
+              - 'shared/go.mod'
+              - 'shared/go.sum'
               - 'ops/control-plane/**'
               - 'ops/aws/**'
             orchestrator:
-              - 'backend/internal/agent/**'
-              - 'backend/internal/billing/**'
-              - 'backend/internal/exitreason/**'
-              - 'backend/internal/logstream/**'
-              - 'backend/internal/metering/**'
-              - 'backend/internal/plane/**'
-              - 'backend/internal/policy/**'
-              - 'backend/internal/rpc/**'
-              - 'backend/internal/sandboximage/**'
-              - 'backend/internal/terminal/**'
-              - 'backend/internal/vmsize/**'
-              - 'backend/cmd/orchestrator/**'
-              - 'backend/internal/orchestrator/**'
-              - 'backend/internal/platform/**'
-              - 'backend/Dockerfile.orchestrator'
-              - 'backend/go.mod'
-              - 'backend/go.sum'
+              - 'orchestrator/**'
+              - 'db/**'
+              - 'shared/agent/**'
+              - 'shared/exitreason/**'
+              - 'shared/logstream/**'
+              - 'shared/metering/**'
+              - 'shared/orchestrator/**'
+              - 'shared/plane/**'
+              - 'shared/rpc/**'
+              - 'shared/sandboximage/**'
+              - 'shared/terminal/**'
+              - 'shared/vmsize/**'
+              - 'shared/go.mod'
+              - 'shared/go.sum'
               - 'ops/orchestrator/**'
               - 'ops/aws/**'
             worker:
-              - 'backend/internal/gitproxy/**'
-              - 'backend/internal/modelproxy/**'
-              - 'backend/internal/rpc/**'
-              - 'backend/internal/sandboximage/**'
-              - 'backend/internal/slotnet/**'
-              - 'backend/internal/terminal/**'
-              - 'backend/internal/writabledisk/**'
-              - 'backend/cmd/worker/**'
-              - 'backend/internal/executor/**'
-              - 'backend/internal/exitreason/**'
-              - 'backend/internal/ide/**'
-              - 'backend/internal/session/**'
-              - 'backend/internal/metering/**'
-              - 'backend/internal/worker/**'
-              - 'backend/internal/logagent/**'
-              - 'backend/internal/logstream/**'
-              - 'backend/internal/bootstrap/**'
-              - 'backend/internal/cgroup/**'
-              - 'backend/internal/checkpoint/**'
-              - 'backend/internal/template/**'
-              - 'backend/internal/vmsize/**'
-              - 'backend/internal/workerplane/**'
-              - 'backend/internal/orchestrator/**'
-              - 'backend/internal/plane/**'
-              - 'backend/go.mod'
-              - 'backend/go.sum'
+              - 'worker/cmd/worker/**'
+              - 'worker/internal/**'
+              - 'worker/go.mod'
+              - 'worker/go.sum'
+              - 'shared/executor/**'
+              - 'shared/exitreason/**'
+              - 'shared/logstream/**'
+              - 'shared/metering/**'
+              - 'shared/orchestrator/**'
+              - 'shared/plane/**'
+              - 'shared/rpc/**'
+              - 'shared/sandboximage/**'
+              - 'shared/terminal/**'
+              - 'shared/vmsize/**'
+              - 'shared/go.mod'
+              - 'shared/go.sum'
               - 'ops/worker/**'
               - 'guest-agent/**'
               - 'Dockerfile.rootfs'
@@ -174,8 +145,8 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: ./backend
-          file: ./backend/Dockerfile.controlplane
+          context: .
+          file: ./control-plane/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
@@ -314,8 +285,8 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: ./backend
-          file: ./backend/Dockerfile.orchestrator
+          context: .
+          file: ./orchestrator/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
@@ -473,10 +444,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
+          go-version-file: worker/go.mod
+          cache-dependency-path: worker/go.sum
       - name: Build worker (linux/amd64)
-        working-directory: backend
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/renderops-worker ./cmd/worker
+        working-directory: worker
+        run: GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/renderops-worker ./cmd/worker
       - name: Decide whether to build rootfs
         id: rootfs
         env:

@@ -1,7 +1,7 @@
 # RenderOps API Reference
 
 This document describes the API implemented by
-`backend/cmd/control-plane`. The development base URL is:
+`control-plane/cmd/control-plane`. The development base URL is:
 
 ```text
 https://dev-api.renderops.com
@@ -1099,7 +1099,7 @@ the private network.
 
 ### Orchestrator (`:8090`)
 
-The orchestrator's API is gRPC (`backend/api/orchestrator/v1/orchestrator.proto`),
+The orchestrator's API is gRPC (`shared/api/orchestrator/v1/orchestrator.proto`),
 in two services because two callers hold two tokens; each call presents its
 token as `x-orchestrator-token` metadata, and a call with the other caller's
 token is refused. Callers keep one connection to the orchestrator. Outcomes a
@@ -1148,7 +1148,7 @@ orchestrator destroys it again every minute once it has been `destroying` for
 ### Worker (`:9876`)
 
 The worker's sandbox API is gRPC, `WorkerSandboxService` in
-`backend/api/worker/v1/sandbox.proto`, on the same port as its HTTP routes.
+`shared/api/worker/v1/sandbox.proto`, on the same port as its HTTP routes.
 Callers keep one connection per worker and present `x-worker-token` metadata
 on every call. Outcomes a caller acts on (no capacity, sandbox not found, not
 active, lost with its reason) carry a `WorkerError` detail.

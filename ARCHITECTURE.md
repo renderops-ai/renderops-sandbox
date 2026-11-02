@@ -182,8 +182,8 @@ template consists of VM state, memory, a golden writable seed, and compatibility
 metadata/digests for the Firecracker, kernel, rootfs, CPU/architecture, and
 resource shape.
 
-`backend/cmd/template-builder` builds each canonical size and publishes
-artifacts through `internal/template.ArtifactStore`. Blob and local directory
+`worker/cmd/template-builder` builds each canonical size and publishes
+artifacts through `worker/internal/template.ArtifactStore`. Blob and local directory
 stores implement the interface. The manifest repository publishes immutable
 versions and flips a small active pointer only after validation succeeds.
 

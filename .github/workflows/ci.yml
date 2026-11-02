@@ -7,13 +7,23 @@ on:
       - master
   pull_request:
 
+# Every Go module builds and tests from its own go.mod, exactly as its deploy
+# builds it, never through the go.work workspace (which would let one module
+# use another's dependency versions or packages it does not require).
+env:
+  GOWORK: "off"
+
 jobs:
-  backend:
-    name: Backend (control-plane + orchestrator + worker)
+  go-module:
+    name: Go module ${{ matrix.module }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [shared, db, worker, orchestrator, control-plane]
     defaults:
       run:
-        working-directory: backend
+        working-directory: ${{ matrix.module }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,7 +31,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
 
       - name: Check formatting
         run: |
@@ -30,30 +41,35 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Build control plane
-        run: go build -o /tmp/renderops-control-plane ./cmd/control-plane
-
-      - name: Build preview gateway
-        run: go build -o /tmp/renderops-preview-gateway ./cmd/preview-gateway
-
-      - name: Build worker
-        run: go build -o /tmp/renderops-worker ./cmd/worker
-
-      - name: Build orchestrator
-        run: go build -o /tmp/renderops-orchestrator ./cmd/orchestrator
-
-      - name: Build orchestrator image
-        run: docker build -f Dockerfile.orchestrator -t renderops-orchestrator:ci .
+      - name: Build
+        run: go build ./...
 
       - name: Run tests
         run: go test ./...
 
+  deploy-checks:
+    name: Images and deploy checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: shared/go.mod
+          cache: false
+
+      - name: Build orchestrator image
+        run: docker build -f orchestrator/Dockerfile -t renderops-orchestrator:ci .
+
+      - name: Build control plane image
+        run: docker build -f control-plane/Dockerfile -t renderops-control-plane:ci .
+
       - name: Check deploy path filters cover each service's packages
-        working-directory: ${{ github.workspace }}
         run: bash scripts/check-deploy-filters.sh
 
       - name: Test worker rootfs, kernel and initramfs activation
-        working-directory: ${{ github.workspace }}
         run: |
           bash ops/worker/tests/activate-rootfs_test.sh
           bash ops/worker/tests/activate-kernel_test.sh

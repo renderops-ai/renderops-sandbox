@@ -60,11 +60,11 @@ Platform (`../sandbox_platform`):
   display for sparse startup samples; other charts keep existing defaults.
 
 Backend:
-- `backend/internal/handler/session.go`: capture measured successful create
+- `control-plane/internal/handler/session.go`: capture measured successful create
   latency in the existing audit event (no migration or new writer service).
-- `backend/internal/handler/tests/integration_test.go`: assert non-negative
+- `control-plane/internal/handler/tests/integration_test.go`: assert non-negative
   measured duration on the dashboard lifecycle contract.
-- `backend/internal/exitreason`: validated trusted context/header propagation.
+- `shared/exitreason`: validated trusted context/header propagation.
   The public delete route overrides any client-supplied cause; only protected
   internal routes accept the reason header. Worker reaper, internal clients,
   worker exit hook and transactional placement release carry the cause.

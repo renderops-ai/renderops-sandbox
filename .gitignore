@@ -27,8 +27,9 @@ CLAUDE.md
 vendor/
 node_modules/
 
-# Go workspace file
-go.work
+# Go workspace: go.work is committed (it ties the Go modules together for
+# local development); its checksum file is not.
+go.work.sum
 
 # Python
 __pycache__/
@@ -154,6 +155,6 @@ Requirement Gathering_sheet_.xlsx
 Storage and Backup Questions.xlsx
 
 # compiled binaries (built per-deploy, never committed)
-backend/renderops-control-plane
-backend/template-builder
-backend/worker
+control-plane/renderops-control-plane
+worker/template-builder
+worker/worker

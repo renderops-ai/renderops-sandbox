@@ -14,7 +14,7 @@ if [ -f .env ]; then
     set +a
 fi
 
-cd backend
+cd control-plane
 
 echo "[start] building control plane..."
 go build -o renderops-control-plane ./cmd/control-plane

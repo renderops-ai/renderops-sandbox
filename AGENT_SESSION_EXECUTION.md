@@ -80,7 +80,7 @@ the sandbox. The claim's `session.instructions`:
 - **Review file**: setup creates `/var/tmp/spawn/review/` (root, 0755); the agent writes `review.json`
   there and the platform reads it with exec. The runner does nothing else with it.
 
-## Runner (`backend/internal/agentsession`)
+## Runner (`control-plane/internal/agentsession`)
 
 Per claimed session (one goroutine; heartbeat every 15 s, lease 60 s):
 
@@ -189,6 +189,6 @@ published set is kept in `ports.published` for the next claim.
   predates quiet execs still logs them.
 - Ports shown while a session waits can be stale after its idle pause until the next turn resets them.
 
-Tests: `cd backend && go test -race ./internal/agentsession ./internal/controlplane/... ./internal/modelaccess`.
+Tests: `cd control-plane && go test -race ./internal/agentsession ./internal/controlplane/... ./internal/modelaccess`.
 `AGENTSESSION_DOCKER_IMAGE=alpine:3.20 go test ./internal/agentsession -run Busybox` runs the guest
 scripts under busybox in a container.

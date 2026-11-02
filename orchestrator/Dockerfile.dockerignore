@@ -1,0 +1,15 @@
+# Build context is the repository root; send only what orchestrator/Dockerfile copies.
+# (This file replaces the root .dockerignore for this build, so its exclusions
+# are repeated here.)
+*
+!shared/
+!db/
+!orchestrator/
+**/*.md
+**/*_test.go
+**/testdata/
+**/.env
+**/.env.*
+**/*.pem
+**/node_modules
+**/__pycache__

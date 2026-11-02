@@ -1,0 +1,202 @@
+syntax = "proto3";
+
+package renderops.orchestrator.v1;
+
+option go_package = "github.com/renderops-ai/renderops-sandbox/shared/rpc/orchestrator/v1;orchestratorv1";
+
+// The orchestrator's API, in two services because two kinds of caller hold
+// two different tokens. Callers keep one long-lived connection to the
+// orchestrator, so any number of concurrent calls share it. Every call carries
+// its caller's token as x-orchestrator-token metadata.
+//
+// A failed call's status carries an OrchestratorError detail when the caller
+// acts on the outcome.
+
+// OrchestratorSandboxService is what the control plane asks: place and boot
+// sandboxes, find where one runs, and run its lifecycle on that worker.
+// Calls carry the control token.
+service OrchestratorSandboxService {
+  rpc ProvisionSandbox(ProvisionSandboxRequest) returns (ProvisionSandboxResponse);
+  rpc GetPlacement(GetPlacementRequest) returns (GetPlacementResponse);
+  // Pause and resume wait for the worker, which takes minutes for large
+  // sandboxes.
+  rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse);
+  rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+  rpc DestroySandbox(DestroySandboxRequest) returns (DestroySandboxResponse);
+}
+
+// OrchestratorWorkerService is what workers report: themselves, their
+// capacity, and what happened to their sandboxes. Calls carry the worker
+// token.
+service OrchestratorWorkerService {
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc SetWorkerDraining(SetWorkerDrainingRequest) returns (SetWorkerDrainingResponse);
+  rpc ReportSandboxState(ReportSandboxStateRequest) returns (ReportSandboxStateResponse);
+  rpc ReportSandboxLost(ReportSandboxLostRequest) returns (ReportSandboxLostResponse);
+  // ReportInventory reconciles the sandboxes placed on a worker with the ones
+  // it holds.
+  rpc ReportInventory(ReportInventoryRequest) returns (ReportInventoryResponse);
+}
+
+// Placement is where a sandbox runs.
+message Placement {
+  string sandbox_id = 1;
+  string worker_id = 2;
+  // The worker's registered URL (http://host:port).
+  string endpoint = 3;
+  string state = 4;
+}
+
+message ProvisionSandboxRequest {
+  string sandbox_id = 1;
+  string user_id = 2;
+  string image = 3;
+  string billing_model = 4;
+  map<string, string> env = 5;
+  int32 vcpus = 6;
+  int32 memory_mb = 7;
+  int32 disk_gb = 8;
+  bool internet = 9;
+  int32 idle_timeout_s = 10;
+  int32 max_lifetime_s = 11;
+  // The worker pool to place in; empty means the default.
+  string pool = 12;
+}
+
+message ProvisionSandboxResponse {
+  Placement placement = 1;
+}
+
+message GetPlacementRequest {
+  string sandbox_id = 1;
+}
+
+message GetPlacementResponse {
+  Placement placement = 1;
+}
+
+message PauseSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message PauseSandboxResponse {}
+
+message ResumeSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message ResumeSandboxResponse {}
+
+message DestroySandboxRequest {
+  string sandbox_id = 1;
+  // Why the sandbox ends (exitreason values); empty means unknown.
+  string exit_reason = 2;
+}
+
+message DestroySandboxResponse {}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string endpoint = 2;
+  string pool = 3;
+  int32 allocatable_vcpus = 4;
+  int32 allocatable_memory_mb = 5;
+  int32 allocatable_disk_gb = 6;
+  int32 max_sandboxes = 7;
+  repeated string supported_images = 8;
+}
+
+message RegisterWorkerResponse {}
+
+// Capacity is the worker's own account of its resources; allocatable values
+// include its configured overcommit.
+message Capacity {
+  int32 free_slots = 1;
+  int32 max_slots = 2;
+  int32 allocatable_vcpus = 3;
+  int32 allocatable_memory_mb = 4;
+  int32 allocatable_disk_gb = 5;
+  int32 reserved_vcpus = 6;
+  int32 reserved_memory_mb = 7;
+  int32 reserved_disk_gb = 8;
+  int32 reserved_sandboxes = 9;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  Capacity capacity = 2;
+}
+
+message HeartbeatResponse {}
+
+message SetWorkerDrainingRequest {
+  string worker_id = 1;
+  bool draining = 2;
+}
+
+message SetWorkerDrainingResponse {}
+
+message ReportSandboxStateRequest {
+  string worker_id = 1;
+  string sandbox_id = 2;
+  // "active", "paused" or "destroyed"; a lost sandbox is ReportSandboxLost.
+  string state = 3;
+  // Why a destroyed sandbox ended (exitreason values); empty means unknown.
+  string exit_reason = 4;
+}
+
+message ReportSandboxStateResponse {}
+
+message ReportSandboxLostRequest {
+  string worker_id = 1;
+  string sandbox_id = 2;
+  // Why the VM is gone, e.g. "VM crashed (out of memory)".
+  string reason = 3;
+}
+
+message ReportSandboxLostResponse {}
+
+message LostSandbox {
+  string sandbox_id = 1;
+  string reason = 2;
+}
+
+message ReportInventoryRequest {
+  string worker_id = 1;
+  // Every sandbox the worker runs or keeps paused.
+  repeated string sandbox_ids = 2;
+  // Sandboxes the worker lost whose report it has not had acknowledged.
+  repeated LostSandbox lost = 3;
+  // The worker checkpoints paused sandboxes to object storage, so a paused
+  // sandbox can outlive its local files.
+  bool durable_checkpoints = 4;
+  // False when the worker could not recover its paused sandboxes at start, so
+  // missing paused rows prove nothing.
+  bool complete = 5;
+}
+
+message ReportInventoryResponse {
+  // Placed sandboxes the worker did not hold, now marked lost.
+  repeated string marked_lost_sandbox_ids = 1;
+}
+
+enum OrchestratorErrorReason {
+  ORCHESTRATOR_ERROR_REASON_UNSPECIFIED = 0;
+  // No healthy worker can fit the sandbox.
+  ORCHESTRATOR_ERROR_REASON_NO_CAPACITY = 1;
+  // Placement is contended; trying again shortly can succeed.
+  ORCHESTRATOR_ERROR_REASON_SCHEDULER_BUSY = 2;
+  ORCHESTRATOR_ERROR_REASON_WORKER_NOT_FOUND = 3;
+  ORCHESTRATOR_ERROR_REASON_SANDBOX_NOT_FOUND = 4;
+  // The sandbox is not in a state that allows the call.
+  ORCHESTRATOR_ERROR_REASON_INVALID_STATE = 5;
+  // The sandbox's VM is gone; it can only be removed.
+  ORCHESTRATOR_ERROR_REASON_SANDBOX_LOST = 6;
+}
+
+message OrchestratorError {
+  OrchestratorErrorReason reason = 1;
+  // Why the VM is gone, for ORCHESTRATOR_ERROR_REASON_SANDBOX_LOST.
+  string lost_reason = 2;
+}

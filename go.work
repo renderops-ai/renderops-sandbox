@@ -1,0 +1,9 @@
+go 1.25.0
+
+use (
+	./control-plane
+	./db
+	./orchestrator
+	./shared
+	./worker
+)
