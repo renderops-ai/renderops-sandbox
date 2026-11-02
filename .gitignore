@@ -43,9 +43,6 @@ venv/
 bin/
 dist/
 build/
-backend/sdk/ts/dist/
-backend/renderops-api
-backend/app
 guest-agent/guest-agent
 guest-agent/guest-agent-*
 guest-agent/guest-agent-new
@@ -147,6 +144,18 @@ findings_global.md
 *.pem
 renderops-orchestration-machine.pem
 control-vpn.txt
+# server access folders and other private-key formats
+aws-ca-key/
+azure-ca-key/
+*-ca-key/
+*-key/
+*.key
+*.ppk
+*.p12
+*.pfx
+id_rsa*
+id_ecdsa*
+id_ed25519*
 
 # Confidential business docs (AWS credits requirement/storage sheets) — never commit
 *.xlsx
