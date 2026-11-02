@@ -9,11 +9,7 @@ package host
 import (
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
-	"runtime"
-	"strconv"
-	"strings"
 
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/bootstrap"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/cgroup"
@@ -31,23 +27,26 @@ type Host struct {
 	MaxProvisions int
 }
 
-// Init loads config and brings the host up to the point where VMs can be booted:
-// EnsureAssets -> ValidateAssets -> Provision -> cgroup.Init -> NewFirecrackerManager.
+// Init prepares the host for cfg (workerconfig.Load) up to the point where VMs
+// can be booted: PrepareHost -> EnsureAssets -> ValidateAssets -> Provision ->
+// cgroup.Init -> NewFirecrackerManager.
 // In HostValidationMode "warn" (dev on a non-KVM box) a failed bootstrap step is
 // logged and skipped; in strict mode it returns an error. cgroup.Init failure is
 // always non-fatal (limits simply won't be enforced), matching the worker today.
-func Init() (*Host, error) {
-	cfg, err := workerconfig.Load()
-	if err != nil {
+func Init(cfg *workerconfig.Config) (*Host, error) {
+	// The callers log the settings Load ignored as soon as their logger is
+	// set up; these are what PrepareHost finds missing on the host.
+	loaded := len(cfg.Warnings)
+	if err := cfg.PrepareHost(); err != nil {
 		return nil, fmt.Errorf("load worker config: %w", err)
 	}
-	for _, warning := range cfg.Warnings {
+	for _, warning := range cfg.Warnings[loaded:] {
 		slog.Warn("startup warning", "message", warning)
 	}
 
-	capacity := resolveCapacity()
+	capacity := resolveCapacity(cfg.Capacity)
 	slotCount := capacity.NetworkSlots
-	maxProvisions := envInt("MAX_CONCURRENT_PROVISIONS", runtime.NumCPU())
+	maxProvisions := cfg.Capacity.MaxConcurrentProvisions
 	slog.Info(
 		"worker capacity resolved",
 		"physical_vcpus", capacity.PhysicalVCPUs,
@@ -107,7 +106,7 @@ func Init() (*Host, error) {
 		cfg.SocketDir, cfg.AssetsPath, cfg.FirecrackerBinary, writableDisks,
 		slotCount, maxProvisions, cfg.FCRunUID, cfg.FCRunGID,
 	)
-	if err := enableJail(vmManager, cfg.AssetsPath, writableDisks.Root()); err != nil {
+	if err := enableJail(vmManager, cfg.Jail, cfg.AssetsPath, writableDisks.Root()); err != nil {
 		return nil, err
 	}
 
@@ -120,14 +119,14 @@ func Init() (*Host, error) {
 	}, nil
 }
 
-// enableJail sets up per-VM jails from WORKER_JAILER. Every VM is jailed by
+// enableJail sets up per-VM jails from WORKER_JAILER (jail.Mode). Every VM is jailed by
 // default (unset or "on"), so a new worker isolates sandboxes without any
 // configuration. "restore-only" jails nothing new but still restores snapshots
 // taken in a jail (for switching off while jailed sandboxes are paused); "off"
 // runs VMs unjailed. Any other value, or a jail that can't be set up, stops
 // startup rather than run VMs without the isolation that was expected.
-func enableJail(m *firecracker.FireCrackerManager, assetsPath, diskRoot string) error {
-	mode := strings.TrimSpace(os.Getenv("WORKER_JAILER"))
+func enableJail(m *firecracker.FireCrackerManager, jail workerconfig.Jail, assetsPath, diskRoot string) error {
+	mode := jail.Mode
 	switch mode {
 	case "":
 		mode = "on"
@@ -139,10 +138,10 @@ func enableJail(m *firecracker.FireCrackerManager, assetsPath, diskRoot string) 
 		return fmt.Errorf("WORKER_JAILER=%q: want on (the default), restore-only or off", mode)
 	}
 	cfg := firecracker.JailConfig{
-		JailerPath: envString("JAILER_PATH", filepath.Join(assetsPath, "jailer")),
-		BaseDir:    envString("JAIL_BASE_DIR", filepath.Join(diskRoot, "jail")),
-		AssetsDir:  envString("JAIL_ASSETS_DIR", filepath.Join(diskRoot, "jail-assets")),
-		UIDBase:    envInt("JAIL_UID_BASE", 100000),
+		JailerPath: orDefault(jail.JailerPath, filepath.Join(assetsPath, "jailer")),
+		BaseDir:    orDefault(jail.BaseDir, filepath.Join(diskRoot, "jail")),
+		AssetsDir:  orDefault(jail.AssetsDir, filepath.Join(diskRoot, "jail-assets")),
+		UIDBase:    jail.UIDBase,
 	}
 	if err := m.EnableJail(cfg, mode == "on"); err != nil {
 		return fmt.Errorf("WORKER_JAILER=%s: %w", mode, err)
@@ -152,18 +151,9 @@ func enableJail(m *firecracker.FireCrackerManager, assetsPath, diskRoot string) 
 	return nil
 }
 
-func envString(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+func orDefault(v, def string) string {
+	if v != "" {
 		return v
-	}
-	return def
-}
-
-func envInt(key string, def int) int {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
 	}
 	return def
 }

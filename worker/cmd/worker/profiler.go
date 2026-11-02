@@ -14,11 +14,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"runtime"
 	"runtime/pprof"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -37,11 +35,10 @@ func profilerAddr(v string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
-// startProfiler serves profiles on WORKER_PPROF_ADDR when it is set. It never
-// stops the worker: a bad address or a failed listen is logged and profiling
-// stays off.
-func startProfiler() {
-	v := strings.TrimSpace(os.Getenv("WORKER_PPROF_ADDR"))
+// startProfiler serves profiles on v (WORKER_PPROF_ADDR) when it is set. It
+// never stops the worker: a bad address or a failed listen is logged and
+// profiling stays off.
+func startProfiler(v string) {
 	if v == "" {
 		return
 	}

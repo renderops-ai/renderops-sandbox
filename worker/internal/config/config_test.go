@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestLoadResolvesPathsAndDirs(t *testing.T) {
+func TestPrepareHostResolvesPathsAndDirs(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("host validation in worker config requires Linux")
 	}
@@ -44,9 +44,9 @@ func TestLoadResolvesPathsAndDirs(t *testing.T) {
 	t.Setenv("SNAPSHOT_DIR", snapshotDir)
 	t.Setenv("HOST_VALIDATION_MODE", "warn")
 
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() returned error: %v", err)
+	cfg := Load()
+	if err := cfg.PrepareHost(); err != nil {
+		t.Fatalf("PrepareHost() returned error: %v", err)
 	}
 
 	if cfg.RootDirectory != tmp {

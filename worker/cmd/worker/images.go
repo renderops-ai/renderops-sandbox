@@ -56,17 +56,15 @@ func parseWorkerImages(value string) ([]extraImage, error) {
 	return images, nil
 }
 
-// defaultAgentSizes is WORKER_AGENT_SIZES when unset: the original agents
-// size and the agent default. Bigger sizes are opt-in per worker, since each
-// one costs a template (its full guest memory on disk) at every start.
-const defaultAgentSizes = "2cpu-4gb,2cpu-8gb"
-
-// agentSizesFromEnv is the set of agent sizes (vmsize.AgentSizes) this worker
+// parseAgentSizes is the set of agent sizes (vmsize.AgentSizes) this worker
 // builds templates and pools for: WORKER_AGENT_SIZES, comma-separated names
-// ("large" works as 2cpu-4gb); unknown names are ignored with a warning.
-func agentSizesFromEnv() map[string]bool {
+// ("large" works as 2cpu-4gb); unknown names are ignored with a warning. Its
+// default (workerconfig) is the original agents size and the agent default:
+// bigger sizes are opt-in per worker, since each one costs a template (its
+// full guest memory on disk) at every start.
+func parseAgentSizes(spec string) map[string]bool {
 	out := map[string]bool{}
-	for _, name := range strings.Split(env("WORKER_AGENT_SIZES", defaultAgentSizes), ",") {
+	for _, name := range strings.Split(spec, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
@@ -113,7 +111,7 @@ func isAgentSize(sz vmsize.Size) bool {
 // Returns the extra images' templates keyed by pool key.
 func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig, imageConfigs map[string]firecracker.VMConfig, served map[string]bool) map[string]*firecracker.SnapshotTemplate {
 	templates := map[string]*firecracker.SnapshotTemplate{}
-	images, err := parseWorkerImages(env("WORKER_IMAGES", ""))
+	images, err := parseWorkerImages(cfg.Images.Pinned)
 	if err != nil {
 		slog.Error("extra images disabled", "err", err)
 		return templates
@@ -121,11 +119,11 @@ func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *fi
 	if len(images) == 0 {
 		return templates
 	}
-	if env("TEMPLATE_SOURCE", "build") != "build" {
+	if cfg.Images.TemplateSource != "build" {
 		slog.Warn("extra images need TEMPLATE_SOURCE=build; not serving them", "count", len(images))
 		return templates
 	}
-	baseStore, err := blobStoreFromEnv()
+	baseStore, err := blobStore(cfg.Blob)
 	if err != nil {
 		slog.Error("extra images disabled", "err", err)
 		return templates
@@ -139,7 +137,7 @@ func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *fi
 			logger.Error("image has no sizes this worker serves (sandboximage, WORKER_AGENT_SIZES); not serving it")
 			continue
 		}
-		rootfs, err := fetchImageRootfs(ctx, store, env("WORKER_IMAGES_DIR", filepath.Join(cfg.RootDirectory, "images")), img)
+		rootfs, err := fetchImageRootfs(ctx, store, cfg.ImagesDir(), img)
 		if err != nil {
 			logger.Error("fetch image rootfs failed; not serving it", "err", err)
 			continue

@@ -6,6 +6,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"syscall"
+	"time"
+
 	"github.com/renderops-ai/renderops-sandbox/shared/exitreason"
 	"github.com/renderops-ai/renderops-sandbox/shared/logstream"
 	"github.com/renderops-ai/renderops-sandbox/shared/metering"
@@ -17,6 +27,7 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/cgroup"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/checkpoint"
+	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/firecracker"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/gitproxy"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/host"
@@ -26,68 +37,25 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/session"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/template"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/worker"
-	"log/slog"
-	"net"
-	"net/http"
-	"os"
-	"os/signal"
-	"path/filepath"
-	"sort"
-	"strconv"
-	"syscall"
-	"time"
 
 	"github.com/soheilhy/cmux"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 )
 
-func setupLogger() {
+func setupLogger(log workerconfig.Log) {
 	level := slog.LevelInfo
-	if os.Getenv("LOG_LEVEL") == "debug" {
+	if log.Debug {
 		level = slog.LevelDebug
 	}
 	opts := &slog.HandlerOptions{Level: level}
 	var h slog.Handler
-	if os.Getenv("LOG_FORMAT") == "text" {
+	if log.Text {
 		h = slog.NewTextHandler(os.Stdout, opts)
 	} else {
 		h = slog.NewJSONHandler(os.Stdout, opts)
 	}
 	slog.SetDefault(slog.New(h))
-}
-
-func envInt(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
-	}
-	return def
-}
-
-func envFloat(key string, def float64) float64 {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 1 {
-			return n
-		}
-	}
-	return def
-}
-
-// envDuration reads a Go duration ("15m"); "0" is allowed. A malformed or
-// negative value is logged and the default is used.
-func envDuration(key string, def time.Duration) time.Duration {
-	v := os.Getenv(key)
-	if v == "" {
-		return def
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil || d < 0 {
-		slog.Warn("invalid duration in environment, using default", "key", key, "value", v, "default", def.String(), "err", err)
-		return def
-	}
-	return d
 }
 
 // inventoryInterval is how often the worker sends the orchestrator the
@@ -132,18 +100,18 @@ func reportInventory(ctx context.Context, client *orchestrator.Client, workerID 
 	return nil
 }
 
-func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Client, maxSessions int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager) {
+func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Client, identity workerconfig.Identity, allocatableMemoryMB int, maxSessions int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager) {
 	if client == nil {
 		slog.Warn("ORCHESTRATOR_URL not set; worker registration and heartbeat are disabled")
 		return
 	}
 	currentCapacity := capacity()
 	registration := orchestrator.WorkerRegistration{
-		ID:                  os.Getenv("WORKER_ID"),
-		Endpoint:            os.Getenv("WORKER_ADVERTISE_URL"),
-		Pool:                os.Getenv("WORKER_POOL"),
+		ID:                  identity.ID,
+		Endpoint:            identity.AdvertiseURL,
+		Pool:                identity.Pool,
 		AllocatableVCPUs:    physicalVCPUs,
-		AllocatableMemoryMB: envInt("WORKER_ALLOCATABLE_MEMORY_MB", 0),
+		AllocatableMemoryMB: allocatableMemoryMB,
 		AllocatableDiskGB:   currentCapacity.AllocatableDiskGB,
 		MaxSandboxes:        maxSessions,
 		SupportedImages:     supportedImages,
@@ -249,18 +217,22 @@ func guestKernelVersion(path string) string {
 }
 
 func main() {
-	setupLogger()
-	startProfiler() // off unless WORKER_PPROF_ADDR is set, see profiler.go
+	cfg := workerconfig.Load()
+	setupLogger(cfg.Log)
+	for _, warning := range cfg.Warnings {
+		slog.Warn("startup warning", "message", warning)
+	}
+	slog.Info("worker settings", cfg.LogAttrs()...)
+	startProfiler(cfg.Services.PprofAddr) // off unless WORKER_PPROF_ADDR is set, see profiler.go
 
 	// Shared host bring-up (unpack+validate assets, provision networking/user,
 	// cgroup init, Firecracker manager). Identical to before — just extracted so
 	// the template-builder can reuse the exact same host readiness.
-	h, err := host.Init()
+	h, err := host.Init(cfg)
 	if err != nil {
 		slog.Error("worker startup failed", "err", err)
 		os.Exit(1)
 	}
-	cfg := h.Config
 	vmManager := h.VMManager
 	slotCount := h.SlotCount
 	maxSessions := h.Capacity.MaxSessions
@@ -314,7 +286,7 @@ func main() {
 	}
 	// Pinned extra images (WORKER_IMAGES, e.g. agents); one that fails is left out.
 	// Agent sizes are the ones this worker serves (WORKER_AGENT_SIZES).
-	agentSizes := agentSizesFromEnv()
+	agentSizes := parseAgentSizes(cfg.Images.AgentSizes)
 	for key, tmpl := range addExtraImages(context.Background(), cfg, vmManager, baseCfg, imageConfigs, agentSizes) {
 		sizeTemplates[key] = tmpl
 	}
@@ -345,21 +317,21 @@ func main() {
 		supportedImages = append(supportedImages, image)
 	}
 	sort.Strings(supportedImages)
-	slog.Info("worker execution engine initialized", "pools", len(sizePools), "images", supportedImages, "template_source", env("TEMPLATE_SOURCE", "build"))
+	slog.Info("worker execution engine initialized", "pools", len(sizePools), "images", supportedImages, "template_source", cfg.Images.TemplateSource)
 
 	admission := worker.NewAdmission(
 		h.Capacity.PhysicalVCPUs,
-		envInt("WORKER_ALLOCATABLE_MEMORY_MB", 0),
+		cfg.Capacity.AllocatableMemoryMB,
 		1,
 		maxSessions,
 		h.Capacity.CPUOvercommitRatio,
-		envFloat("WORKER_MEMORY_OVERCOMMIT_RATIO", 1),
+		cfg.Capacity.MemoryOvercommitRatio,
 	)
 	diskCapacity := worker.NewHostDiskCapacity(
 		cfg.ActiveDiskDir,
-		envInt("WORKER_DISK_CAP_GB", 0),
-		envInt("WORKER_DISK_RESERVE_GB", 0),
-		envFloat("WORKER_DISK_OVERCOMMIT_RATIO", 1),
+		cfg.Capacity.DiskCapGB,
+		cfg.Capacity.DiskReserveGB,
+		cfg.Capacity.DiskOvercommitRatio,
 	)
 	admission.SetDiskCapacityProvider(diskCapacity.CapacityGB)
 	initialCapacity := admission.Capacity()
@@ -375,9 +347,9 @@ func main() {
 
 	var usageReporter *metering.Reporter
 	var onMeter session.MeterHook
-	if controlPlaneURL, workerID := os.Getenv("CONTROL_PLANE_INTERNAL_URL"), os.Getenv("WORKER_ID"); controlPlaneURL != "" && workerID != "" {
+	if controlPlaneURL, workerID := cfg.Identity.ControlPlaneURL, cfg.Identity.ID; controlPlaneURL != "" && workerID != "" {
 		usageReporter = metering.NewReporter(
-			metering.NewClient(controlPlaneURL, os.Getenv("WORKER_TOKEN")),
+			metering.NewClient(controlPlaneURL, cfg.Identity.Token),
 			workerID,
 		)
 		onMeter = func(sample session.MeterSample) {
@@ -396,8 +368,8 @@ func main() {
 	// One connection to the orchestrator, shared by registration, heartbeats,
 	// sandbox reports and the drain at shutdown.
 	var orchestrationClient *orchestrator.Client
-	if orchestratorURL := os.Getenv("ORCHESTRATOR_URL"); orchestratorURL != "" {
-		orchestrationClient = orchestrator.NewClient(orchestratorURL, os.Getenv("WORKER_TOKEN"))
+	if orchestratorURL := cfg.Identity.OrchestratorURL; orchestratorURL != "" {
+		orchestrationClient = orchestrator.NewClient(orchestratorURL, cfg.Identity.Token)
 		defer func() {
 			if err := orchestrationClient.Close(); err != nil {
 				slog.Warn("close orchestrator connections failed", "err", err)
@@ -413,7 +385,7 @@ func main() {
 		admission.Release(sandboxID)
 		return nil
 	}
-	if workerID := os.Getenv("WORKER_ID"); orchestrationClient != nil && workerID != "" {
+	if workerID := cfg.Identity.ID; orchestrationClient != nil && workerID != "" {
 		onLost = func(sandboxID, _, reason string) error {
 			admission.Release(sandboxID)
 			// Usage is accepted only from the placed worker, so flush before
@@ -471,33 +443,35 @@ func main() {
 		onMeter,
 	)
 	sessionMgr.SetExitHook(onExit)
-	if account := env("BLOB_STORAGE_ACCOUNT", ""); account != "" && env("SANDBOX_CHECKPOINTS_ENABLED", "true") != "false" {
-		store, err := template.NewAzureBlobStore(account, env("BLOB_SECRET_KEY", ""), env("SANDBOX_CHECKPOINT_CONTAINER_NAME", env("BLOB_CONTAINER_NAME", "")))
+	if account := cfg.Blob.Account; account != "" && cfg.Checkpoints.Enabled {
+		store, err := template.NewAzureBlobStore(account, cfg.Blob.Key, cfg.Checkpoints.Container)
 		if err != nil {
 			slog.Error("configure durable sandbox checkpoints", "err", err)
 			os.Exit(1)
 		}
-		writer, err := checkpoint.NewWriter(store, env("SANDBOX_CHECKPOINT_PREFIX", "sandbox-checkpoints"))
+		writer, err := checkpoint.NewWriter(store, cfg.Checkpoints.Prefix)
 		if err != nil {
 			slog.Error("configure durable sandbox checkpoint writer", "err", err)
 			os.Exit(1)
 		}
-		reader, err := checkpoint.NewReader(store, env("SANDBOX_CHECKPOINT_PREFIX", "sandbox-checkpoints"))
+		reader, err := checkpoint.NewReader(store, cfg.Checkpoints.Prefix)
 		if err != nil {
 			slog.Error("configure durable sandbox checkpoint reader", "err", err)
 			os.Exit(1)
 		}
 		sessionMgr.SetCheckpointWriter(writer)
 		sessionMgr.SetCheckpointReader(reader)
-		slog.Info("durable sandbox checkpoints enabled", "container", env("SANDBOX_CHECKPOINT_CONTAINER_NAME", env("BLOB_CONTAINER_NAME", "")))
+		slog.Info("durable sandbox checkpoints enabled", "container", cfg.Checkpoints.Container)
 	} else {
 		slog.Warn("durable sandbox checkpoints disabled; paused state remains worker-local")
 	}
 	sessionMgr.SetLostHook(onLost)
-	sessionMgr.SetMaxTerminalsPerSandbox(envInt("WORKER_MAX_TERMINALS_PER_SANDBOX", 8))
+	sessionMgr.SetMaxTerminalsPerSandbox(cfg.Sessions.MaxTerminals)
 	// A detached agent that is still working keeps its idle sandbox awake;
 	// "0" turns this off.
-	sessionMgr.SetAgentBusyGrace(envDuration("AGENT_BUSY_GRACE", session.DefaultAgentBusyGrace))
+	if grace := cfg.Sessions.AgentBusyGrace; grace != nil {
+		sessionMgr.SetAgentBusyGrace(*grace)
+	}
 	slog.Info("agent busy check", "agent_busy_grace", sessionMgr.AgentBusyGrace().String())
 	for _, recovered := range sessionMgr.Sessions() {
 		admission.Restore(
@@ -509,11 +483,8 @@ func main() {
 		)
 	}
 
-	bind := os.Getenv("WORKER_BIND")
-	if bind == "" {
-		bind = plane.DefaultAgentAddr
-	}
-	token := os.Getenv("WORKER_TOKEN")
+	bind := cfg.Identity.Bind
+	token := cfg.Identity.Token
 	if token == "" {
 		// The worker API runs and destroys sandboxes: it never runs open.
 		slog.Error("WORKER_TOKEN is required (deploy/agent-run.sh sets a dev token)")
@@ -522,7 +493,7 @@ func main() {
 	workerServer := worker.NewServerWithAdmission(sessionMgr, token, admission)
 	// Read-only git access for agent sessions: the proxy keeps short-lived,
 	// repository-scoped tokens in memory and serves each guest on its gateway.
-	gitProxy, err := gitproxy.New(gitproxy.Config{Upstream: env("GIT_PROXY_UPSTREAM", "https://github.com")})
+	gitProxy, err := gitproxy.New(gitproxy.Config{Upstream: cfg.Services.GitProxyUpstream})
 	if err != nil {
 		slog.Error("configure git proxy", "err", err)
 		os.Exit(1)
@@ -532,7 +503,7 @@ func main() {
 	sessionMgr.AddSlotRevoker(gitProxy.Unbind)
 	// Model access for agent sessions: the proxy holds only per-grant proxy tokens
 	// and forwards to the control plane's relay, which holds the provider keys.
-	if relayURL := os.Getenv("CONTROL_PLANE_INTERNAL_URL"); relayURL != "" && token != "" {
+	if relayURL := cfg.Identity.ControlPlaneURL; relayURL != "" && token != "" {
 		modelProxy, err := modelproxy.New(modelproxy.Config{RelayURL: relayURL, WorkerToken: token})
 		if err != nil {
 			slog.Error("configure model proxy", "err", err)
@@ -545,8 +516,8 @@ func main() {
 		slog.Warn("CONTROL_PLANE_INTERNAL_URL or WORKER_TOKEN not set; model access for agent sessions is disabled")
 	}
 	// Reuse the host worker process, with an independently configurable endpoint.
-	if endpoint := env("WORKER_LOG_INGEST_URL", ""); endpoint != "" {
-		collector, err := logagent.New(env("WORKER_LOG_SPOOL_DIR", filepath.Join(cfg.RootDirectory, "logs", "pending")), endpoint, token, os.Getenv("WORKER_ID"))
+	if endpoint := cfg.Services.LogIngestURL; endpoint != "" {
+		collector, err := logagent.New(cfg.LogSpoolDir(), endpoint, token, cfg.Identity.ID)
 		if err != nil {
 			slog.Error("configure output log collector", "err", err)
 			os.Exit(1)
@@ -561,9 +532,9 @@ func main() {
 		slog.Warn("worker output collector disabled; set WORKER_LOG_INGEST_URL")
 	}
 	ideManager, err := ide.NewService(sessionMgr, ide.Config{
-		Binary:    env("IDE_BINARY", "/opt/openvscode-server/bin/openvscode-server"),
-		Workspace: env("IDE_WORKSPACE", "/workspace"),
-		Port:      uint16(envInt("IDE_PORT", int(ide.DefaultPort))),
+		Binary:    cfg.Services.IDEBinary,
+		Workspace: cfg.Services.IDEWorkspace,
+		Port:      cfg.Services.IDEPort,
 	})
 	if err != nil {
 		slog.Error("configure worker IDE service", "err", err)
@@ -609,7 +580,7 @@ func main() {
 	}()
 
 	registrationCtx, stopRegistration := context.WithCancel(context.Background())
-	startOrchestratorRegistration(registrationCtx, orchestrationClient, maxSessions, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr)
+	startOrchestratorRegistration(registrationCtx, orchestrationClient, cfg.Identity, cfg.Capacity.AllocatableMemoryMB, maxSessions, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -621,7 +592,7 @@ func main() {
 	// removes this worker from subsequent placement queries.
 	workerServer.BeginDrain()
 	stopRegistration()
-	if workerID := os.Getenv("WORKER_ID"); orchestrationClient != nil && workerID != "" {
+	if workerID := cfg.Identity.ID; orchestrationClient != nil && workerID != "" {
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := orchestrationClient.SetWorkerDraining(drainCtx, workerID, true)
 		drainCancel()
@@ -645,11 +616,10 @@ func main() {
 		close(grpcStopped)
 	}()
 
-	pauseTimeout := time.Duration(envInt("SHUTDOWN_GRACE_PERIOD_SECONDS", 300)) * time.Second
-	pauseCtx, pauseCancel := context.WithTimeout(context.Background(), pauseTimeout)
+	pauseCtx, pauseCancel := context.WithTimeout(context.Background(), cfg.Shutdown.GracePeriod)
 	if err := sessionMgr.PauseAllActive(
 		pauseCtx,
-		envInt("SHUTDOWN_PAUSE_CONCURRENCY", 4),
+		cfg.Shutdown.PauseConcurrency,
 	); err != nil {
 		slog.Error("worker drained with unpaused sessions", "err", err)
 	}

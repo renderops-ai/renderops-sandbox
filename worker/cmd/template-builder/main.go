@@ -11,22 +11,21 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
 
+	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/host"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/template"
 )
 
-func setupLogger() {
+func setupLogger(log workerconfig.Log) {
 	level := slog.LevelInfo
-	if os.Getenv("LOG_LEVEL") == "debug" {
+	if log.Debug {
 		level = slog.LevelDebug
 	}
 	opts := &slog.HandlerOptions{Level: level}
 	var h slog.Handler
-	if os.Getenv("LOG_FORMAT") == "text" {
+	if log.Text {
 		h = slog.NewTextHandler(os.Stdout, opts)
 	} else {
 		h = slog.NewJSONHandler(os.Stdout, opts)
@@ -34,35 +33,21 @@ func setupLogger() {
 	slog.SetDefault(slog.New(h))
 }
 
-func env(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return def
-}
-
-func envBool(key string, def bool) bool {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return def
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return def
-	}
-	return b
-}
-
 func main() {
-	setupLogger()
-	buildAgents := envBool("BUILD_AGENTS", false)
-	buildStandard := envBool("BUILD_STANDARD", !buildAgents)
+	workerCfg := workerconfig.Load()
+	setupLogger(workerCfg.Log)
+	build, warnings := workerconfig.LoadBuilder()
+	for _, warning := range append(workerCfg.Warnings, warnings...) {
+		slog.Warn("startup warning", "message", warning)
+	}
+	buildAgents := build.BuildAgents
+	buildStandard := build.BuildStandard
 	if buildAgents && buildStandard {
 		slog.Error("agent build must not activate the standard release; set BUILD_STANDARD=false")
 		os.Exit(1)
 	}
 
-	h, err := host.Init()
+	h, err := host.Init(workerCfg)
 	if err != nil {
 		slog.Error("template-builder host init failed", "err", err)
 		os.Exit(1)
@@ -71,21 +56,27 @@ func main() {
 	mgr := h.VMManager
 	ctx := context.Background()
 
-	snapRoot := env("TEMPLATE_BUILD_DIR", filepath.Join(cfg.SnapshotDir, "build"))
+	snapRoot := build.BuildDir
+	if snapRoot == "" {
+		snapRoot = filepath.Join(cfg.SnapshotDir, "build")
+	}
 
 	// Durable store: Azure Blob when BLOB_STORAGE_ACCOUNT is set (unless overridden
 	// with TEMPLATE_STORE=local), else a local directory. Credentials come from env.
 	var baseStore template.ArtifactStore
-	if acct := env("BLOB_STORAGE_ACCOUNT", ""); acct != "" && env("TEMPLATE_STORE", "blob") != "local" {
-		bs, err := template.NewAzureBlobStore(acct, env("BLOB_SECRET_KEY", ""), env("BLOB_CONTAINER_NAME", ""))
+	if acct := cfg.Blob.Account; acct != "" && build.Store != "local" {
+		bs, err := template.NewAzureBlobStore(acct, cfg.Blob.Key, cfg.Blob.Container)
 		if err != nil {
 			slog.Error("open azure blob store", "err", err)
 			os.Exit(1)
 		}
 		baseStore = bs
-		slog.Info("publishing to Azure Blob", "account", acct, "container", env("BLOB_CONTAINER_NAME", ""))
+		slog.Info("publishing to Azure Blob", "account", acct, "container", cfg.Blob.Container)
 	} else {
-		storeDir := env("TEMPLATE_STORE_DIR", filepath.Join(cfg.RootDirectory, "template-store"))
+		storeDir := build.StoreDir
+		if storeDir == "" {
+			storeDir = filepath.Join(cfg.RootDirectory, "template-store")
+		}
 		ls, err := template.NewLocalStore(storeDir)
 		if err != nil {
 			slog.Error("open local artifact store", "dir", storeDir, "err", err)
@@ -114,7 +105,7 @@ func main() {
 	// cold-boot build path does not provide yet. So standard templates are warmed-only by
 	// default (matching the current worker); set STANDARD_PROVISION once build-VM egress lands.
 	var stdProvision []string
-	if p := env("STANDARD_PROVISION", ""); p != "" {
+	if p := build.StandardProvision; p != "" {
 		stdProvision = []string{p}
 	}
 
@@ -168,7 +159,7 @@ func main() {
 	}
 
 	// ---- micro release: bare benchmark, published but NOT activated ----
-	if envBool("BUILD_MICRO", !buildAgents) {
+	if build.BuildMicro {
 		s := microSpec()
 		slog.Info("building micro benchmark variant", "vcpus", s.VCPUs, "memory_mb", s.MemoryMB, "disk_mb", s.DiskMB)
 		bv, err := buildAndValidate(ctx, mgr, cfg, s, filepath.Join(snapRoot, "micro"))

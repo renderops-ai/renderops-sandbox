@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/firecracker"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/writabledisk"
 )
@@ -24,7 +25,7 @@ func TestJailIsOnUnlessSwitchedOff(t *testing.T) {
 	t.Setenv("WORKER_JAILER", "off")
 	m, root := testManager(t)
 	t.Setenv("JAILER_PATH", filepath.Join(root, "missing-jailer"))
-	if err := enableJail(m, root, root); err != nil {
+	if err := enableJail(m, workerconfig.Load().Jail, root, root); err != nil {
 		t.Fatalf("WORKER_JAILER=off: %v", err)
 	}
 }
@@ -36,7 +37,7 @@ func TestJailFailsClosed(t *testing.T) {
 		t.Setenv("WORKER_JAILER", mode)
 		m, root := testManager(t)
 		t.Setenv("JAILER_PATH", filepath.Join(root, "missing-jailer"))
-		err := enableJail(m, root, root)
+		err := enableJail(m, workerconfig.Load().Jail, root, root)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("WORKER_JAILER=%q: err = %v", mode, err)
 		}
@@ -48,7 +49,7 @@ func TestUnknownJailSettingStopsStartup(t *testing.T) {
 	for _, mode := range []string{"yes", "true", "0", "ON"} {
 		t.Setenv("WORKER_JAILER", mode)
 		m, root := testManager(t)
-		if err := enableJail(m, root, root); err == nil {
+		if err := enableJail(m, workerconfig.Load().Jail, root, root); err == nil {
 			t.Fatalf("WORKER_JAILER=%q accepted", mode)
 		}
 	}

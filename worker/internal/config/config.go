@@ -3,13 +3,13 @@ package config
 import (
 	"errors"
 	"fmt"
-	"github.com/renderops-ai/renderops-sandbox/worker/internal/bootstrap"
-	"github.com/renderops-ai/renderops-sandbox/worker/internal/writabledisk"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
+
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/bootstrap"
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/writabledisk"
 )
 
 type Config struct {
@@ -27,36 +27,62 @@ type Config struct {
 	HostValidationMode  string
 	FCRunUID            int // uid Firecracker VMMs drop to via setpriv; 0 = run as root (disabled)
 	FCRunGID            int // gid Firecracker VMMs drop to via setpriv; 0 = run as root (disabled)
-	Warnings            []string
+
+	Jail        Jail
+	Capacity    Capacity
+	Identity    Identity
+	Images      Images
+	Blob        Blob
+	Checkpoints Checkpoints
+	Sessions    Sessions
+	Services    Services
+	Shutdown    Shutdown
+	Log         Log
+
+	// Warnings are the settings Load ignored and what PrepareHost found
+	// missing on the host; startup logs them.
+	Warnings []string
+
+	paths hostPaths
 }
 
-// Load builds the worker host configuration. It does not read or require a
-// database URL because persistence belongs to the control plane.
-func Load() (*Config, error) {
-	cfg := &Config{
-		HostValidationMode: defaultString(strings.TrimSpace(os.Getenv("HOST_VALIDATION_MODE")), "strict"),
-	}
+// Load reads every worker setting from the environment (settings.go). It
+// never fails: a value it can't use is ignored with a warning. The host paths
+// are resolved later, by PrepareHost. It does not read or require a database
+// URL because persistence belongs to the control plane.
+func Load() *Config {
+	return load(os.Getenv)
+}
 
+// LoadBuilder reads the template-builder's own settings, with the values it
+// ignored.
+func LoadBuilder() (Builder, []string) {
+	return loadBuilder(os.Getenv)
+}
+
+// PrepareHost resolves the host paths, creates the directories the worker
+// needs and checks the host can run Firecracker.
+func (c *Config) PrepareHost() error {
 	cwd, err := os.Getwd()
 	if err != nil {
-		return nil, fmt.Errorf("get working directory: %w", err)
+		return fmt.Errorf("get working directory: %w", err)
 	}
 
 	// ROOT_DIRECTORY is the agent's anchor on the worker host — every path below
 	// derives from it. Establish the directory tree before resolving any path so
 	// $ROOT/assets, $ROOT/sockets etc. exist to be found.
-	cfg.RootDirectory, err = resolveRoot(os.Getenv("ROOT_DIRECTORY"))
+	c.RootDirectory, err = resolveRoot(c.paths.root)
 	if err != nil {
-		return nil, fmt.Errorf("resolve root directory: %w", err)
+		return fmt.Errorf("resolve root directory: %w", err)
 	}
-	if err := bootstrap.EnsureLayout(cfg.RootDirectory); err != nil {
-		return nil, err
+	if err := bootstrap.EnsureLayout(c.RootDirectory); err != nil {
+		return err
 	}
 
-	cfg.AssetsPath, err = resolvePath(
-		strings.TrimSpace(os.Getenv("ASSETS_PATH")),
+	c.AssetsPath, err = resolvePath(
+		c.paths.assets,
 		[]string{
-			filepath.Join(cfg.RootDirectory, "assets"),
+			filepath.Join(c.RootDirectory, "assets"),
 			"/app/assets",
 			filepath.Join(cwd, "assets"),
 			filepath.Join(cwd, "..", "assets"),
@@ -64,76 +90,80 @@ func Load() (*Config, error) {
 		true,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("resolve assets path: %w", err)
+		return fmt.Errorf("resolve assets path: %w", err)
 	}
 
 	// Firecracker binary + VM assets default to the pushed bundle under
 	// $ROOT/assets. Existence is deliberately NOT checked here: the agent's
 	// bootstrap (bootstrap.EnsureAssets) unpacks the bundle first, then calls
-	// cfg.ValidateAssets(). This lets a freshly allocated VM start with an empty
+	// c.ValidateAssets(). This lets a freshly allocated VM start with an empty
 	// assets dir and populate it before validating.
-	cfg.FirecrackerBinary = defaultString(
-		strings.TrimSpace(os.Getenv("FIRECRACKER_BINARY")),
-		filepath.Join(cfg.AssetsPath, "firecracker"),
-	)
-	if abs, aerr := filepath.Abs(cfg.FirecrackerBinary); aerr == nil {
-		cfg.FirecrackerBinary = abs
+	c.FirecrackerBinary = defaultString(c.paths.firecracker, filepath.Join(c.AssetsPath, "firecracker"))
+	if abs, aerr := filepath.Abs(c.FirecrackerBinary); aerr == nil {
+		c.FirecrackerBinary = abs
 	}
 
 	// Guest kernel: by default the activated version under assets
 	// (ops/worker/activate-kernel.sh); KERNEL_PATH points at a specific file.
-	cfg.KernelPath = defaultString(
-		strings.TrimSpace(os.Getenv("KERNEL_PATH")),
-		filepath.Join(cfg.AssetsPath, "kernel", "vmlinux"),
-	)
-	if abs, aerr := filepath.Abs(cfg.KernelPath); aerr == nil {
-		cfg.KernelPath = abs
+	c.KernelPath = defaultString(c.paths.kernel, filepath.Join(c.AssetsPath, "kernel", "vmlinux"))
+	if abs, aerr := filepath.Abs(c.KernelPath); aerr == nil {
+		c.KernelPath = abs
 	}
-	cfg.RootfsPath = filepath.Join(cfg.AssetsPath, "rootfs", "rootfs-alpine.ext4")
-	cfg.InitrdPath = filepath.Join(cfg.AssetsPath, "initramfs.cpio.gz")
+	c.RootfsPath = filepath.Join(c.AssetsPath, "rootfs", "rootfs-alpine.ext4")
+	c.InitrdPath = filepath.Join(c.AssetsPath, "initramfs.cpio.gz")
 
-	cfg.SocketDir = defaultString(strings.TrimSpace(os.Getenv("SOCKET_DIR")), filepath.Join(cfg.RootDirectory, "sockets"))
-	cfg.SocketDir, err = filepath.Abs(cfg.SocketDir)
+	c.SocketDir = defaultString(c.paths.socketDir, filepath.Join(c.RootDirectory, "sockets"))
+	c.SocketDir, err = filepath.Abs(c.SocketDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve socket dir: %w", err)
+		return fmt.Errorf("resolve socket dir: %w", err)
 	}
-	if err := os.MkdirAll(cfg.SocketDir, 0755); err != nil {
-		return nil, fmt.Errorf("create socket dir %q: %w", cfg.SocketDir, err)
+	if err := os.MkdirAll(c.SocketDir, 0755); err != nil {
+		return fmt.Errorf("create socket dir %q: %w", c.SocketDir, err)
 	}
 
-	cfg.ActiveDiskBackend = defaultString(strings.ToLower(strings.TrimSpace(os.Getenv("ACTIVE_DISK_BACKEND"))), writabledisk.BackendFilesystem)
-	cfg.ActiveDiskDir = defaultString(strings.TrimSpace(os.Getenv("ACTIVE_DISK_DIR")), cfg.SocketDir)
-	cfg.ActiveDiskDir, err = filepath.Abs(cfg.ActiveDiskDir)
+	c.ActiveDiskBackend = defaultString(c.paths.activeDiskBackend, writabledisk.BackendFilesystem)
+	c.ActiveDiskDir = defaultString(c.paths.activeDiskDir, c.SocketDir)
+	c.ActiveDiskDir, err = filepath.Abs(c.ActiveDiskDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve active disk dir: %w", err)
+		return fmt.Errorf("resolve active disk dir: %w", err)
 	}
-	cfg.ActiveDiskCloneMode, err = writabledisk.ParseCloneMode(os.Getenv("ACTIVE_DISK_CLONE_MODE"))
+	c.ActiveDiskCloneMode, err = writabledisk.ParseCloneMode(c.paths.activeDiskCloneMode)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := os.MkdirAll(cfg.ActiveDiskDir, 0750); err != nil {
-		return nil, fmt.Errorf("create active disk dir %q: %w", cfg.ActiveDiskDir, err)
+	if err := os.MkdirAll(c.ActiveDiskDir, 0750); err != nil {
+		return fmt.Errorf("create active disk dir %q: %w", c.ActiveDiskDir, err)
 	}
 
-	cfg.SnapshotDir = defaultString(strings.TrimSpace(os.Getenv("SNAPSHOT_DIR")), "/dev/shm/fc-snapshots")
-	cfg.SnapshotDir, err = filepath.Abs(cfg.SnapshotDir)
+	c.SnapshotDir, err = filepath.Abs(c.paths.snapshotDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve snapshot dir: %w", err)
+		return fmt.Errorf("resolve snapshot dir: %w", err)
 	}
-	if err := os.MkdirAll(cfg.SnapshotDir, 0755); err != nil {
-		return nil, fmt.Errorf("create snapshot dir %q: %w", cfg.SnapshotDir, err)
+	if err := os.MkdirAll(c.SnapshotDir, 0755); err != nil {
+		return fmt.Errorf("create snapshot dir %q: %w", c.SnapshotDir, err)
 	}
 
-	cfg.FCRunUID = intEnv("FC_RUN_UID", 0)
-	cfg.FCRunGID = intEnv("FC_RUN_GID", 0)
-
-	warnings, err := validateHost(cfg.HostValidationMode)
+	warnings, err := validateHost(c.HostValidationMode)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	cfg.Warnings = warnings
+	c.Warnings = append(c.Warnings, warnings...)
+	return nil
+}
 
-	return cfg, nil
+// ImagesDir is where pinned image rootfs files are cached (WORKER_IMAGES_DIR).
+func (c *Config) ImagesDir() string {
+	return defaultString(c.Images.Dir, filepath.Join(c.RootDirectory, "images"))
+}
+
+// TemplateCacheDir is where prebuilt templates are cached (TEMPLATE_CACHE_DIR).
+func (c *Config) TemplateCacheDir() string {
+	return defaultString(c.Images.TemplateCacheDir, filepath.Join(c.RootDirectory, "template-cache"))
+}
+
+// LogSpoolDir is where guest output waits to be sent (WORKER_LOG_SPOOL_DIR).
+func (c *Config) LogSpoolDir() string {
+	return defaultString(c.Services.LogSpoolDir, filepath.Join(c.RootDirectory, "logs", "pending"))
 }
 
 // ValidateAssets checks that the VM assets and Firecracker binary are usable.
@@ -159,16 +189,6 @@ func defaultString(v, fallback string) string {
 		return fallback
 	}
 	return v
-}
-
-// intEnv reads an integer environment variable, returning fallback if unset or invalid.
-func intEnv(key string, fallback int) int {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
-	}
-	return fallback
 }
 
 // resolveRoot turns ROOT_DIRECTORY (default "~/aman") into an absolute path,

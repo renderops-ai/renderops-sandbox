@@ -9,6 +9,7 @@ import (
 
 	"github.com/renderops-ai/renderops-sandbox/shared/sandboximage"
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
+	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
 )
 
 func TestParseWorkerImages(t *testing.T) {
@@ -60,18 +61,18 @@ func TestImageSizesServedByThisWorker(t *testing.T) {
 		return out
 	}
 	t.Setenv("WORKER_AGENT_SIZES", "")
-	if got := names(imageSizes("agents", agentSizesFromEnv())); strings.Join(got, ",") != "2cpu-4gb,2cpu-8gb" {
+	if got := names(imageSizes("agents", parseAgentSizes(workerconfig.Load().Images.AgentSizes))); strings.Join(got, ",") != "2cpu-4gb,2cpu-8gb" {
 		t.Errorf("default agent sizes = %v", got)
 	}
 	t.Setenv("WORKER_AGENT_SIZES", " large, 8cpu-32gb ,bogus")
-	if got := names(imageSizes("agents", agentSizesFromEnv())); strings.Join(got, ",") != "2cpu-4gb,8cpu-32gb" {
+	if got := names(imageSizes("agents", parseAgentSizes(workerconfig.Load().Images.AgentSizes))); strings.Join(got, ",") != "2cpu-4gb,8cpu-32gb" {
 		t.Errorf("configured agent sizes = %v", got)
 	}
 	if got := names(imageSizes(sandboximage.Default, map[string]bool{})); strings.Join(got, ",") != "nano,small,medium" {
 		t.Errorf("the default image keeps the standard menu: %v", got)
 	}
 	for _, image := range []string{"debian", "ubuntu"} {
-		if got := names(imageSizes(image, agentSizesFromEnv())); strings.Join(got, ",") != "nano,small,medium" {
+		if got := names(imageSizes(image, parseAgentSizes(workerconfig.Load().Images.AgentSizes))); strings.Join(got, ",") != "nano,small,medium" {
 			t.Errorf("WORKER_AGENT_SIZES must not filter %s's standard sizes: %v", image, got)
 		}
 	}

@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
 	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
@@ -14,20 +13,12 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/template"
 )
 
-// env reads a trimmed string env var with a default.
-func env(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return def
-}
-
 // resolveTemplates returns the per-size snapshot templates keyed by vmsize.Key,
 // either by DOWNLOADING a prebuilt release from object storage (TEMPLATE_SOURCE=
 // prebuilt — the decoupled, restore-only path) or by BUILDING them locally at
 // startup (the default/legacy path).
 func resolveTemplates(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig) (map[string]*firecracker.SnapshotTemplate, error) {
-	if env("TEMPLATE_SOURCE", "build") == "prebuilt" {
+	if cfg.Images.TemplateSource == "prebuilt" {
 		return loadPrebuiltTemplates(ctx, cfg)
 	}
 	return buildTemplates(vmManager, cfg, baseCfg), nil
@@ -78,21 +69,21 @@ func buildTemplates(vmManager *firecracker.FireCrackerManager, cfg *workerconfig
 // config (DEFAULT_TEMPLATE_RELEASE, else the store's active pointer), never a
 // hardcoded name.
 func loadPrebuiltTemplates(ctx context.Context, cfg *workerconfig.Config) (map[string]*firecracker.SnapshotTemplate, error) {
-	baseStore, err := blobStoreFromEnv()
+	baseStore, err := blobStore(cfg.Blob)
 	if err != nil {
 		return nil, err
 	}
 	repo := template.NewStoreManifestRepository(baseStore)
 	artifactStore := template.NewCompressedStore(baseStore)
 
-	cacheDir := env("TEMPLATE_CACHE_DIR", filepath.Join(cfg.RootDirectory, "template-cache"))
+	cacheDir := cfg.TemplateCacheDir()
 	cache, err := template.NewDiskCache(cacheDir, artifactStore, cfg.FCRunUID, cfg.FCRunGID)
 	if err != nil {
 		return nil, err
 	}
 
 	// The default release is EXTERNAL config, not a hardcoded template name.
-	releaseID := env("DEFAULT_TEMPLATE_RELEASE", "")
+	releaseID := cfg.Images.DefaultRelease
 	if releaseID == "" {
 		ptr, ok, aerr := repo.Active(ctx)
 		if aerr != nil {
@@ -164,15 +155,14 @@ func validateStandardRelease(m template.Manifest) error {
 	return nil
 }
 
-// blobStoreFromEnv builds the Azure Blob artifact store from BLOB_* env vars.
+// blobStore builds the Azure Blob artifact store from the BLOB_* settings.
 //
 // NOTE: this uses the account KEY today. A runtime worker should use a READ-ONLY
 // SAS instead (workers run untrusted code and shouldn't hold write creds) — a
 // tracked follow-up requiring SAS support in AzureBlobStore.
-func blobStoreFromEnv() (template.ArtifactStore, error) {
-	acct := env("BLOB_STORAGE_ACCOUNT", "")
-	if acct == "" {
+func blobStore(blob workerconfig.Blob) (template.ArtifactStore, error) {
+	if blob.Account == "" {
 		return nil, fmt.Errorf("TEMPLATE_SOURCE=prebuilt requires BLOB_STORAGE_ACCOUNT")
 	}
-	return template.NewAzureBlobStore(acct, env("BLOB_SECRET_KEY", ""), env("BLOB_CONTAINER_NAME", ""))
+	return template.NewAzureBlobStore(blob.Account, blob.Key, blob.Container)
 }
