@@ -24,13 +24,20 @@ import (
 
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/secrets"
 	"github.com/renderops-ai/renderops-sandbox/db/platform"
+	"github.com/renderops-ai/renderops-sandbox/shared/modelapi"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 )
 
 const (
-	// DefaultAnthropicModel is used when a saved Anthropic secret names no model.
+	// The models used when a saved secret names none.
 	DefaultAnthropicModel = "claude-opus-5-5"
-	defaultAnthropicURL   = "https://api.anthropic.com"
+	DefaultOpenAIModel    = "gpt-6.1-sol"
+	DefaultDeepSeekModel  = "deepseek-flash"
+
+	defaultAnthropicURL = "https://api.anthropic.com"
+	// OpenAI base URLs include /v1, like OPENAI_BASE_URL everywhere else.
+	defaultOpenAIURL   = "https://api.openai.com/v1"
+	defaultDeepSeekURL = "https://api.deepseek.com"
 
 	maxRequestBody        = 32 << 20
 	maxConcurrentPerSbx   = 4
@@ -41,10 +48,6 @@ const (
 // ErrNoCredentials means the sandbox owner has not saved credentials for the provider.
 var ErrNoCredentials = errors.New("no saved credentials for this provider")
 
-// forwardedHeaders are the only request headers sent to the provider; the
-// worker's auth and anything else the guest set are dropped.
-var forwardedHeaders = []string{"Accept", "Anthropic-Beta", "Anthropic-Version", "Content-Type", "User-Agent"}
-
 // Store reads what the relay needs from the platform database.
 type Store interface {
 	GetSandbox(ctx context.Context, id string) (platform.SandboxRef, bool, error)
@@ -53,15 +56,36 @@ type Store interface {
 
 // Credentials are a provider endpoint, its key and the one model allowed.
 type Credentials struct {
-	BaseURL string
-	APIKey  string
-	Model   string
+	Provider string // modelapi.Anthropic, OpenAI or DeepSeek
+	BaseURL  string
+	APIKey   string
+	Model    string
+}
+
+// upstream is the provider URL for apiPath, the path the sandbox called. A
+// saved OpenAI base URL ends in /v1, and the sandbox calls v1/responses.
+func (c Credentials) upstream(apiPath string) (*url.URL, error) {
+	if c.Provider == modelapi.OpenAI {
+		apiPath = strings.TrimPrefix(apiPath, "v1/")
+	}
+	return url.Parse(strings.TrimRight(c.BaseURL, "/") + "/" + apiPath)
+}
+
+// authorize adds the provider key the way the provider takes it: x-api-key
+// for Anthropic (and Azure AI Foundry), a bearer token for OpenAI and
+// DeepSeek (both of DeepSeek's APIs take it).
+func (c Credentials) authorize(header http.Header) {
+	if c.Provider == modelapi.Anthropic {
+		header.Set("X-Api-Key", c.APIKey)
+		return
+	}
+	header.Set("Authorization", "Bearer "+c.APIKey)
 }
 
 // AnthropicCredentials reads a saved Anthropic secret: either Azure AI Foundry
 // (ANTHROPIC_FOUNDRY_*) or the Anthropic API (ANTHROPIC_API_KEY).
 func AnthropicCredentials(values map[string]string) (Credentials, error) {
-	creds := Credentials{Model: values["ANTHROPIC_MODEL"]}
+	creds := Credentials{Provider: modelapi.Anthropic, Model: values["ANTHROPIC_MODEL"]}
 	switch {
 	case values["ANTHROPIC_FOUNDRY_API_KEY"] != "":
 		creds.BaseURL, creds.APIKey = values["ANTHROPIC_FOUNDRY_BASE_URL"], values["ANTHROPIC_FOUNDRY_API_KEY"]
@@ -76,27 +100,76 @@ func AnthropicCredentials(values map[string]string) (Credentials, error) {
 	if creds.Model == "" {
 		creds.Model = DefaultAnthropicModel
 	}
-	base, err := url.Parse(creds.BaseURL)
-	if err != nil || base.Scheme != "https" || base.Host == "" {
-		return Credentials{}, errors.New("saved base URL must be an absolute https URL")
-	}
-	return creds, nil
+	return creds, checkBaseURL(creds.BaseURL)
 }
 
-// LoadAnthropic returns the Anthropic credentials userID saved.
-func LoadAnthropic(ctx context.Context, store Store, key []byte, userID string) (Credentials, error) {
-	ciphertext, found, err := store.ProviderSecret(ctx, userID, secrets.KindAnthropic)
+// OpenAICredentials reads a saved OpenAI secret: OPENAI_API_KEY, and
+// optionally OPENAI_BASE_URL (with /v1) and OPENAI_MODEL.
+func OpenAICredentials(values map[string]string) (Credentials, error) {
+	return keyedCredentials(modelapi.OpenAI, values["OPENAI_API_KEY"], values["OPENAI_BASE_URL"], values["OPENAI_MODEL"],
+		defaultOpenAIURL, DefaultOpenAIModel)
+}
+
+// DeepSeekCredentials reads a saved DeepSeek secret: DEEPSEEK_API_KEY, and
+// optionally DEEPSEEK_BASE_URL (without /v1; its Anthropic API is under
+// /anthropic) and DEEPSEEK_MODEL.
+func DeepSeekCredentials(values map[string]string) (Credentials, error) {
+	return keyedCredentials(modelapi.DeepSeek, values["DEEPSEEK_API_KEY"], values["DEEPSEEK_BASE_URL"], values["DEEPSEEK_MODEL"],
+		defaultDeepSeekURL, DefaultDeepSeekModel)
+}
+
+func keyedCredentials(provider, key, baseURL, model, defaultURL, defaultModel string) (Credentials, error) {
+	if key == "" {
+		return Credentials{}, ErrNoCredentials
+	}
+	creds := Credentials{Provider: provider, BaseURL: baseURL, APIKey: key, Model: model}
+	if creds.BaseURL == "" {
+		creds.BaseURL = defaultURL
+	}
+	if creds.Model == "" {
+		creds.Model = defaultModel
+	}
+	return creds, checkBaseURL(creds.BaseURL)
+}
+
+func checkBaseURL(raw string) error {
+	base, err := url.Parse(raw)
+	if err != nil || base.Scheme != "https" || base.Host == "" {
+		return errors.New("saved base URL must be an absolute https URL")
+	}
+	return nil
+}
+
+// credentialParsers read each provider's saved secret, by kind.
+var credentialParsers = map[string]func(map[string]string) (Credentials, error){
+	modelapi.Anthropic: AnthropicCredentials,
+	modelapi.OpenAI:    OpenAICredentials,
+	modelapi.DeepSeek:  DeepSeekCredentials,
+}
+
+// Load returns the credentials userID saved for provider (a Secrets-page kind).
+func Load(ctx context.Context, store Store, key []byte, userID, provider string) (Credentials, error) {
+	parse, ok := credentialParsers[provider]
+	if !ok {
+		return Credentials{}, fmt.Errorf("unknown provider %q", provider)
+	}
+	ciphertext, found, err := store.ProviderSecret(ctx, userID, provider)
 	if err != nil {
 		return Credentials{}, fmt.Errorf("load secret: %w", err)
 	}
 	if !found {
 		return Credentials{}, ErrNoCredentials
 	}
-	values, err := secrets.Decrypt(key, userID, secrets.KindAnthropic, ciphertext)
+	values, err := secrets.Decrypt(key, userID, provider, ciphertext)
 	if err != nil {
 		return Credentials{}, err
 	}
-	return AnthropicCredentials(values)
+	return parse(values)
+}
+
+// LoadAnthropic returns the Anthropic credentials userID saved.
+func LoadAnthropic(ctx context.Context, store Store, key []byte, userID string) (Credentials, error) {
+	return Load(ctx, store, key, userID, secrets.KindAnthropic)
 }
 
 type Relay struct {
@@ -128,74 +201,84 @@ func New(store Store, key []byte, workerToken string) *Relay {
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	started := r.now()
 	if r.workerToken == "" || !validBearer(req.Header.Get("Authorization"), r.workerToken) {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "worker authentication required")
+		modelapi.WriteError(w, modelapi.AnthropicStyle, http.StatusUnauthorized, "authentication_error", "worker authentication required")
 		return
 	}
 	provider, apiPath, ok := strings.Cut(strings.TrimPrefix(req.URL.Path, plane.RouteModelRelay), "/")
-	if !ok || req.Method != http.MethodPost || provider != secrets.KindAnthropic || !allowedPath(apiPath) ||
-		(req.URL.RawQuery != "" && req.URL.RawQuery != "beta=true") {
-		writeError(w, http.StatusNotFound, "not_found_error", "only Anthropic message requests are relayed")
+	style, allowed := modelapi.Route(provider, apiPath, req.URL.RawQuery)
+	if !ok || req.Method != http.MethodPost || !allowed {
+		modelapi.WriteError(w, modelapi.DefaultStyle(provider), http.StatusNotFound, "not_found_error", "only model requests are relayed")
 		return
 	}
 	sandboxID := req.Header.Get(plane.SandboxIDHeader)
 	sandbox, found, err := r.store.GetSandbox(req.Context(), sandboxID)
 	if err != nil {
 		slog.Error("model relay sandbox lookup failed", "sandbox_id", sandboxID, "err", err)
-		writeError(w, http.StatusServiceUnavailable, "api_error", "sandbox lookup failed")
+		modelapi.WriteError(w, style, http.StatusServiceUnavailable, "api_error", "sandbox lookup failed")
 		return
 	}
 	if !found || sandbox.State != string(plane.StateActive) {
-		writeError(w, http.StatusForbidden, "permission_error", "the sandbox is not active")
+		modelapi.WriteError(w, style, http.StatusForbidden, "permission_error", "the sandbox is not active")
 		return
 	}
-	creds, err := LoadAnthropic(req.Context(), r.store, r.key, sandbox.UserID)
+	creds, err := Load(req.Context(), r.store, r.key, sandbox.UserID, provider)
 	if err != nil {
 		if !errors.Is(err, ErrNoCredentials) {
-			slog.Error("model relay credentials unusable", "sandbox_id", sandboxID, "user_id", sandbox.UserID, "err", err)
+			slog.Error("model relay credentials unusable", "sandbox_id", sandboxID, "user_id", sandbox.UserID,
+				"provider", provider, "err", err)
 		}
-		writeError(w, http.StatusForbidden, "permission_error", "no usable Anthropic credentials are saved on the Secrets page")
+		modelapi.WriteError(w, style, http.StatusForbidden, "permission_error",
+			fmt.Sprintf("no usable %s credentials are saved on the Secrets page", modelapi.Name(provider)))
 		return
 	}
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxRequestBody))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body is too large")
+		modelapi.WriteError(w, style, http.StatusRequestEntityTooLarge, "request_too_large", "request body is too large")
 		return
 	}
+	// Every API here names its model at the top level of the body.
 	var request struct {
 		Model string `json:"model"`
 	}
 	if err := json.Unmarshal(body, &request); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "request body must be JSON")
+		modelapi.WriteError(w, style, http.StatusBadRequest, "invalid_request_error", "request body must be JSON")
 		return
 	}
 	if request.Model != creds.Model {
-		writeError(w, http.StatusBadRequest, "invalid_request_error",
+		modelapi.WriteError(w, style, http.StatusBadRequest, "invalid_request_error",
 			fmt.Sprintf("model %q is not allowed in this session; use %q", request.Model, creds.Model))
 		return
 	}
+	target, err := creds.upstream(apiPath)
+	if err != nil {
+		slog.Error("model relay upstream URL invalid", "sandbox_id", sandboxID, "provider", provider, "err", err)
+		modelapi.WriteError(w, style, http.StatusForbidden, "permission_error", "the saved base URL is invalid")
+		return
+	}
+	target.RawQuery = req.URL.RawQuery
 	if !r.acquire(sandboxID) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "too many concurrent model requests from this sandbox")
+		modelapi.WriteError(w, style, http.StatusTooManyRequests, "rate_limit_error", "too many concurrent model requests from this sandbox")
 		return
 	}
 	defer r.release(sandboxID)
 
 	ctx, cancel := context.WithTimeout(req.Context(), requestTimeout)
 	defer cancel()
-	target, _ := url.Parse(strings.TrimRight(creds.BaseURL, "/") + "/" + apiPath)
-	target.RawQuery = req.URL.RawQuery
 	recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(out *httputil.ProxyRequest) {
 			out.Out.URL = target
 			out.Out.Host = target.Host
+			// Only the call's own headers go on; the worker's auth and anything
+			// else the guest set are dropped.
 			header := make(http.Header)
-			for _, name := range forwardedHeaders {
+			for _, name := range style.Headers() {
 				if values := out.In.Header.Values(name); len(values) > 0 {
 					header[name] = values
 				}
 			}
-			header.Set("X-Api-Key", creds.APIKey)
+			creds.authorize(header)
 			out.Out.Header = header
 			out.Out.Body = io.NopCloser(bytes.NewReader(body))
 			out.Out.ContentLength = int64(len(body))
@@ -203,21 +286,17 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		Transport:     r.transport,
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			slog.Warn("model relay upstream failed", "sandbox_id", sandboxID, "err", err)
-			writeError(w, http.StatusBadGateway, "api_error", "model provider unavailable")
+			slog.Warn("model relay upstream failed", "sandbox_id", sandboxID, "provider", provider, "err", err)
+			modelapi.WriteError(w, style, http.StatusBadGateway, "api_error", "model provider unavailable")
 		},
 	}
 	proxy.ServeHTTP(recorder, req.WithContext(ctx))
 	took := r.now().Sub(started)
-	slog.Info("model relay request", "sandbox_id", sandboxID, "user_id", sandbox.UserID, "model", creds.Model,
-		"path", apiPath, "status", recorder.status, "duration_ms", took.Milliseconds())
+	slog.Info("model relay request", "sandbox_id", sandboxID, "user_id", sandbox.UserID, "provider", provider,
+		"model", creds.Model, "path", apiPath, "status", recorder.status, "duration_ms", took.Milliseconds())
 	if r.count != nil {
 		r.count(sandbox.UserID, recorder.status, took)
 	}
-}
-
-func allowedPath(path string) bool {
-	return path == "v1/messages" || path == "v1/messages/count_tokens"
 }
 
 func (r *Relay) acquire(sandboxID string) bool {
@@ -243,13 +322,6 @@ func validBearer(header, token string) bool {
 	return ok && subtle.ConstantTimeCompare([]byte(provided), []byte(token)) == 1
 }
 
-// writeError answers in the Anthropic API's error shape, so agents show it.
-func writeError(w http.ResponseWriter, status int, kind, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": message}})
-}
-
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
@@ -261,8 +333,10 @@ func (s *statusRecorder) WriteHeader(status int) {
 }
 
 // Flush keeps streamed responses (server-sent events) flowing as they arrive.
+// The writer is wrapped (the request logger has no Flush of its own), so this
+// flushes through http.ResponseController, which unwraps until it finds one.
 func (s *statusRecorder) Flush() {
-	if flusher, ok := s.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
+	_ = http.NewResponseController(s.ResponseWriter).Flush()
 }
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }

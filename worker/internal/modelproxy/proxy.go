@@ -4,10 +4,11 @@
 // For each granted sandbox the worker listens on the guest's gateway address
 // (172.16.0.1:7081) inside that sandbox's network namespace, like the git proxy
 // (internal/gitproxy). The guest presents a random per-grant proxy token; the
-// proxy checks it, keeps only Anthropic message requests and forwards them to
-// the control plane's model relay (internal/modelrelay) with the worker token.
-// The relay holds the provider key. A leaked proxy token is useless outside the
-// sandbox's network slot, and the grant is revoked on pause and destroy.
+// proxy checks it, keeps only the granted provider's model calls
+// (shared/modelapi) and forwards them to the control plane's model relay
+// (internal/modelrelay) with the worker token. The relay holds the provider
+// key. A leaked proxy token is useless outside the sandbox's network slot, and
+// the grant is revoked on pause and destroy.
 package modelproxy
 
 import (
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/renderops-ai/renderops-sandbox/shared/modelapi"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/slotnet"
 )
@@ -42,10 +44,6 @@ const (
 
 var ErrInvalidGrant = errors.New("invalid model access grant")
 
-// forwardedHeaders are the only guest headers sent on. The guest's
-// Authorization / X-Api-Key carry the proxy token and are never forwarded.
-var forwardedHeaders = []string{"Accept", "Anthropic-Beta", "Anthropic-Version", "Content-Type", "User-Agent"}
-
 // Grant lets one sandbox call one provider's model.
 type Grant struct {
 	Provider  string
@@ -55,7 +53,7 @@ type Grant struct {
 }
 
 func (g Grant) Validate(now time.Time) error {
-	if g.Provider != "anthropic" {
+	if !modelapi.Known(g.Provider) {
 		return fmt.Errorf("%w: unsupported provider %q", ErrInvalidGrant, g.Provider)
 	}
 	if strings.TrimSpace(g.Model) == "" {
@@ -73,7 +71,8 @@ func (g Grant) Validate(now time.Time) error {
 	return nil
 }
 
-// BaseURL is what the guest's agent uses as ANTHROPIC_BASE_URL.
+// BaseURL is the proxy's root, under which the guest calls its provider's own
+// API paths (ANTHROPIC_BASE_URL for Claude Code; see shared/modelapi).
 func BaseURL() string {
 	return "http://" + net.JoinHostPort(slotnet.GatewayAddr, strconv.Itoa(Port))
 }
@@ -234,28 +233,30 @@ func (p *Proxy) serve(b *binding, w http.ResponseWriter, r *http.Request) {
 	started := p.now()
 	grant, ok := p.currentGrant(b)
 	if !ok {
-		writeError(w, http.StatusForbidden, "permission_error", "model access was revoked")
+		modelapi.WriteError(w, modelapi.AnthropicStyle, http.StatusForbidden, "permission_error", "model access was revoked")
 		return
 	}
+	style := modelapi.DefaultStyle(grant.Provider)
 	if !p.now().Before(grant.ExpiresAt) {
-		writeError(w, http.StatusForbidden, "permission_error", "model access has expired")
+		modelapi.WriteError(w, style, http.StatusForbidden, "permission_error", "model access has expired")
 		return
 	}
 	if !validToken(r, grant.Token) {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid proxy token")
+		modelapi.WriteError(w, style, http.StatusUnauthorized, "authentication_error", "invalid proxy token")
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/")
-	if r.Method != http.MethodPost || (path != "v1/messages" && path != "v1/messages/count_tokens") ||
-		(r.URL.RawQuery != "" && r.URL.RawQuery != "beta=true") {
-		writeError(w, http.StatusNotFound, "not_found_error", "only Anthropic message requests are allowed")
+	style, allowed := modelapi.Route(grant.Provider, path, r.URL.RawQuery)
+	if r.Method != http.MethodPost || !allowed {
+		modelapi.WriteError(w, modelapi.DefaultStyle(grant.Provider), http.StatusNotFound, "not_found_error",
+			"only "+grant.Provider+" model requests are allowed")
 		return
 	}
 	select {
 	case b.inflight <- struct{}{}:
 		defer func() { <-b.inflight }()
 	default:
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "too many concurrent model requests")
+		modelapi.WriteError(w, style, http.StatusTooManyRequests, "rate_limit_error", "too many concurrent model requests")
 		return
 	}
 
@@ -273,8 +274,10 @@ func (p *Proxy) serve(b *binding, w http.ResponseWriter, r *http.Request) {
 		Rewrite: func(out *httputil.ProxyRequest) {
 			out.Out.URL = &target
 			out.Out.Host = target.Host
+			// Only the call's own headers go on: the guest's Authorization /
+			// X-Api-Key carry the proxy token and are never forwarded.
 			header := make(http.Header)
-			for _, name := range forwardedHeaders {
+			for _, name := range style.Headers() {
 				if values := out.In.Header.Values(name); len(values) > 0 {
 					header[name] = values
 				}
@@ -287,29 +290,23 @@ func (p *Proxy) serve(b *binding, w http.ResponseWriter, r *http.Request) {
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			slog.Warn("model proxy relay failed", "sandbox_id", b.sandboxID, "err", err)
-			writeError(w, http.StatusBadGateway, "api_error", "model relay unavailable")
+			modelapi.WriteError(w, style, http.StatusBadGateway, "api_error", "model relay unavailable")
 		},
 	}
 	proxy.ServeHTTP(recorder, r)
-	slog.Info("model proxy request", "sandbox_id", b.sandboxID, "path", path,
+	slog.Info("model proxy request", "sandbox_id", b.sandboxID, "provider", grant.Provider, "path", path,
 		"status", recorder.status, "duration_ms", p.now().Sub(started).Milliseconds())
 }
 
-// validToken accepts the proxy token the way Anthropic clients send keys:
-// "Authorization: Bearer" (ANTHROPIC_AUTH_TOKEN) or "x-api-key" (ANTHROPIC_API_KEY).
+// validToken accepts the proxy token the way API clients send keys:
+// "Authorization: Bearer" (ANTHROPIC_AUTH_TOKEN, OpenAI clients) or
+// "x-api-key" (ANTHROPIC_API_KEY).
 func validToken(r *http.Request, token string) bool {
 	provided := r.Header.Get("X-Api-Key")
 	if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		provided = bearer
 	}
 	return provided != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(token)) == 1
-}
-
-// writeError answers in the Anthropic API's error shape, so agents show it.
-func writeError(w http.ResponseWriter, status int, kind, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":%q,"message":%q}}`, kind, message)
 }
 
 type statusRecorder struct {

@@ -232,13 +232,16 @@ func TestModelAccessEnvFileKeepsTheTokenOutOfResponsesCommandsAndLogs(t *testing
 		"export ANTHROPIC_BASE_URL='http://172.16.0.1:7081'\n",
 		"export ANTHROPIC_MODEL='claude-opus-5-5'\n",
 		"export HOME='/root'\n",
+		"export SPAWN_MODEL_PROVIDER='anthropic'\n",
+		"export SPAWN_MODEL_TOKEN='" + token + "'\n",
 	} {
 		if !strings.Contains(content, want) {
 			t.Errorf("env file lacks %q:\n%s", want, content)
 		}
 	}
-	if lines := strings.Count(content, "\n"); lines != 9 {
-		t.Errorf("env file has %d lines, want 9 (the grant's 8 and HOME):\n%s", lines, content)
+	// Claude Code's 8, the 4 SPAWN_MODEL_* every grant sets, and HOME.
+	if lines := strings.Count(content, "\n"); lines != 13 {
+		t.Errorf("env file has %d lines, want 13 (the grant's 12 and HOME):\n%s", lines, content)
 	}
 
 	// Nothing recorded, and no log line holds the token.

@@ -19,7 +19,6 @@ func TestModelAccessErrorKeepsTheAPIContract(t *testing.T) {
 		code   string
 	}{
 		{modelaccess.ErrUnavailable, http.StatusServiceUnavailable, "model_access_unavailable"},
-		{modelaccess.ErrProviderNotReady, http.StatusBadRequest, "provider_unavailable"},
 		{modelaccess.ErrInvalidProvider, http.StatusBadRequest, "invalid_provider"},
 		{modelaccess.ErrSandboxNotFound, http.StatusNotFound, "sandbox_not_found"},
 		{modelaccess.ErrSandboxNotActive, http.StatusConflict, "sandbox_not_active"},

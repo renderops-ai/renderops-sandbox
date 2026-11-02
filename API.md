@@ -929,7 +929,10 @@ Pause and destroy revoke the grant.
 
 ### `POST /v1/sandboxes/{sandboxID}/model-access`
 
-The sandbox must be active and owned by the caller.
+The sandbox must be active and owned by the caller. `provider` is the
+Secrets-page key to use: `anthropic` (default), `openai` or `deepseek`. The
+model is the one saved with that key (defaults: `claude-opus-5-5`,
+`gpt-6.1-sol`, `deepseek-flash`); the relay refuses any other.
 
 ```json
 {"provider": "anthropic"}
@@ -953,16 +956,37 @@ The sandbox must be active and owned by the caller.
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-opus-5-5",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-opus-5-5",
     "ANTHROPIC_SMALL_FAST_MODEL": "claude-opus-5-5",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "SPAWN_MODEL_PROVIDER": "anthropic",
+    "SPAWN_MODEL": "claude-opus-5-5",
+    "SPAWN_MODEL_TOKEN": "<proxy token>",
+    "SPAWN_MODEL_BASE_URL": "http://172.16.0.1:7081"
   }
 }
 ```
 
-Pass `env` to the agent process. Grants last 4 hours; grant again to extend
-(each grant has a new token and replaces the sandbox's previous one). Errors:
-`409 credentials_missing` (nothing saved on the Secrets page), `409
-sandbox_not_active`, `400 provider_unavailable` (`openai`), `503
-model_access_unavailable` (server has no `SECRETS_ENCRYPTION_KEY`).
+Pass `env` to the agent process. Every grant sets `SPAWN_MODEL_PROVIDER`,
+`SPAWN_MODEL`, `SPAWN_MODEL_TOKEN` and `SPAWN_MODEL_BASE_URL` (the proxy's
+root), and each API the provider speaks gets its clients' variables:
+
+| Provider | API at the proxy | Env |
+|---|---|---|
+| `anthropic` | Messages: `POST /v1/messages` | Claude Code's (`ANTHROPIC_*` as above) |
+| `openai` | Responses: `POST /v1/responses` | `OPENAI_BASE_URL` and `SPAWN_OPENAI_BASE_URL` (`…:7081/v1`), `OPENAI_API_KEY` (the proxy token) |
+| `deepseek` | `POST /responses`, `POST /chat/completions`; Messages under `/anthropic` | `SPAWN_OPENAI_BASE_URL` (`…:7081`), and Claude Code's `ANTHROPIC_*` with `ANTHROPIC_BASE_URL` `…:7081/anthropic` |
+
+Every token in `env` is the proxy token, which works only from inside this
+sandbox; no provider key is ever in it. Point a harness's own config at these
+(e.g. a Codex `model_providers` entry with `base_url = SPAWN_OPENAI_BASE_URL`,
+`env_key = "SPAWN_MODEL_TOKEN"`, `wire_api = "responses"`). Anything else the
+proxy refuses: other paths, and the guest's own auth, account or billing
+headers are never passed on.
+
+Grants last 4 hours; grant again to extend (each grant has a new token and
+replaces the sandbox's previous one). Errors: `409 credentials_missing`
+(nothing saved on the Secrets page for that provider), `409
+sandbox_not_active`, `400 invalid_provider`, `503 model_access_unavailable`
+(server has no `SECRETS_ENCRYPTION_KEY`).
 
 Note that a command sent through `POST /session/{sandboxID}/exec` is kept in
 the sandbox's run history, so don't put the token in one. To hand the env to

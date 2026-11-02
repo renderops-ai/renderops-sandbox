@@ -18,6 +18,7 @@ const proxyToken = "proxy-token-0123456789abcdef0123456789"
 
 type relayCall struct {
 	path, auth, sandbox, apiKey, cookie, body string
+	header                                    http.Header
 }
 
 type harness struct {
@@ -40,6 +41,7 @@ func newHarness(t *testing.T) *harness {
 		h.calls = append(h.calls, relayCall{
 			path: r.URL.Path, auth: r.Header.Get("Authorization"), sandbox: r.Header.Get(plane.SandboxIDHeader),
 			apiKey: r.Header.Get("X-Api-Key"), cookie: r.Header.Get("Cookie"), body: string(body),
+			header: r.Header.Clone(),
 		})
 		h.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -135,6 +137,91 @@ func TestProxyAcceptsTheTokenAsXAPIKey(t *testing.T) {
 	}
 }
 
+// An OpenAI grant serves the Responses API (Codex, OpenCode) and passes on
+// only that call's headers: no proxy token, cookie, or OpenAI account or
+// billing header the guest set.
+func TestProxyForwardsOpenAICallsWithOnlyTheirHeaders(t *testing.T) {
+	h := newHarness(t)
+	if err := h.proxy.Bind("sbx-1", 3, Grant{Provider: "openai", Model: "gpt-6.1-sol", Token: proxyToken, ExpiresAt: h.now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	header := bearer(proxyToken)
+	header.Set("Session-Id", "s-1")
+	header.Set("Originator", "codex_cli_rs")
+	header.Set("X-Codex-Turn-State", "turn-1")
+	header.Set("OpenAI-Organization", "org-guest")
+	header.Set("ChatGPT-Account-Id", "acct-guest")
+	resp, err := h.post(3, "/v1/responses", header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(h.calls) != 1 {
+		t.Fatalf("status %d, relay calls %d", resp.StatusCode, len(h.calls))
+	}
+	call := h.calls[0]
+	if call.path != "/internal/model/openai/v1/responses" || call.auth != "Bearer worker-token" {
+		t.Errorf("relay call = %+v", call)
+	}
+	for _, name := range []string{"Session-Id", "Originator", "X-Codex-Turn-State"} {
+		if call.header.Get(name) == "" {
+			t.Errorf("%s was not passed on", name)
+		}
+	}
+	for _, name := range []string{"OpenAI-Organization", "ChatGPT-Account-Id", "Cookie", "X-Api-Key", "Anthropic-Version"} {
+		if call.header.Get(name) != "" {
+			t.Errorf("%s reached the relay", name)
+		}
+	}
+
+	// The Messages API isn't OpenAI's: refused, in OpenAI's error shape.
+	resp, err = h.post(3, "/v1/messages", bearer(proxyToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || !strings.HasPrefix(string(body), `{"error":`) || len(h.calls) != 1 {
+		t.Fatalf("status %d body %s, relay calls %d", resp.StatusCode, body, len(h.calls))
+	}
+}
+
+// A DeepSeek grant serves both of DeepSeek's APIs: OpenAI-style (Codex,
+// OpenCode) and Anthropic-style under anthropic/ (Claude Code).
+func TestProxyServesDeepSeeksTwoAPIs(t *testing.T) {
+	h := newHarness(t)
+	if err := h.proxy.Bind("sbx-1", 3, Grant{Provider: "deepseek", Model: "deepseek-flash", Token: proxyToken, ExpiresAt: h.now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/responses", "/chat/completions", "/anthropic/v1/messages?beta=true"} {
+		resp, err := h.post(3, path, bearer(proxyToken))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d", path, resp.StatusCode)
+		}
+	}
+	want := []string{"/internal/model/deepseek/responses", "/internal/model/deepseek/chat/completions", "/internal/model/deepseek/anthropic/v1/messages"}
+	for i, call := range h.calls {
+		if call.path != want[i] {
+			t.Errorf("call %d path = %s, want %s", i, call.path, want[i])
+		}
+	}
+	if got := h.calls[2].header.Get("Anthropic-Version"); got != "2023-06-01" {
+		t.Errorf("Anthropic-Version on DeepSeek's Anthropic API = %q", got)
+	}
+	resp, err := h.post(3, "/v1/messages", bearer(proxyToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || len(h.calls) != 3 {
+		t.Fatalf("Anthropic's own path on DeepSeek: status %d, relay calls %d", resp.StatusCode, len(h.calls))
+	}
+}
+
 func TestProxyRefuses(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -211,16 +298,18 @@ func TestBindReclaimsASlotFromAnotherSandbox(t *testing.T) {
 
 func TestGrantValidation(t *testing.T) {
 	now := time.Now()
-	good := Grant{Provider: "anthropic", Model: "m", Token: proxyToken, ExpiresAt: now.Add(time.Hour)}
-	if err := good.Validate(now); err != nil {
-		t.Fatal(err)
+	for _, provider := range []string{"anthropic", "openai", "deepseek"} {
+		good := Grant{Provider: provider, Model: "m", Token: proxyToken, ExpiresAt: now.Add(time.Hour)}
+		if err := good.Validate(now); err != nil {
+			t.Fatalf("%s: %v", provider, err)
+		}
 	}
 	for name, g := range map[string]Grant{
-		"openai":      {Provider: "openai", Model: "m", Token: proxyToken, ExpiresAt: now.Add(time.Hour)},
-		"short token": {Provider: "anthropic", Model: "m", Token: "short", ExpiresAt: now.Add(time.Hour)},
-		"no model":    {Provider: "anthropic", Token: proxyToken, ExpiresAt: now.Add(time.Hour)},
-		"expired":     {Provider: "anthropic", Model: "m", Token: proxyToken, ExpiresAt: now.Add(-time.Minute)},
-		"too long":    {Provider: "anthropic", Model: "m", Token: proxyToken, ExpiresAt: now.Add(48 * time.Hour)},
+		"other provider": {Provider: "mistral", Model: "m", Token: proxyToken, ExpiresAt: now.Add(time.Hour)},
+		"short token":    {Provider: "anthropic", Model: "m", Token: "short", ExpiresAt: now.Add(time.Hour)},
+		"no model":       {Provider: "anthropic", Token: proxyToken, ExpiresAt: now.Add(time.Hour)},
+		"expired":        {Provider: "anthropic", Model: "m", Token: proxyToken, ExpiresAt: now.Add(-time.Minute)},
+		"too long":       {Provider: "anthropic", Model: "m", Token: proxyToken, ExpiresAt: now.Add(48 * time.Hour)},
 	} {
 		if err := g.Validate(now); !errors.Is(err, ErrInvalidGrant) {
 			t.Errorf("%s: err = %v", name, err)

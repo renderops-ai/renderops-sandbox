@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/modelrelay"
+	"github.com/renderops-ai/renderops-sandbox/shared/modelapi"
 	"github.com/renderops-ai/renderops-sandbox/shared/orchestrator"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 )
@@ -29,12 +30,11 @@ const TTL = 4 * time.Hour
 
 var (
 	ErrUnavailable        = errors.New("model access is not configured on this server")
-	ErrInvalidProvider    = errors.New("provider must be anthropic")
-	ErrProviderNotReady   = errors.New("GPT models are not available for agents yet")
+	ErrInvalidProvider    = errors.New("provider must be anthropic, openai or deepseek")
 	ErrInvalidToken       = errors.New("proxy token must be at least 32 characters without whitespace")
 	ErrSandboxNotFound    = errors.New("sandbox not found")
 	ErrSandboxNotActive   = errors.New("sandbox must be active to grant model access")
-	ErrCredentialsMissing = errors.New("no usable Anthropic credentials are saved on the Secrets page")
+	ErrCredentialsMissing = errors.New("no usable credentials for the provider are saved on the Secrets page")
 	ErrNotPlaced          = errors.New("sandbox is not placed on a worker")
 	ErrPlacement          = errors.New("sandbox worker placement is unavailable")
 	ErrWorker             = errors.New("worker failed to open the model proxy")
@@ -75,7 +75,7 @@ type Grant struct {
 	BaseURL   string
 	Token     string
 	ExpiresAt time.Time
-	// Env is ready to pass to Claude Code (see ClaudeCodeEnv).
+	// Env points the sandbox's agents at the proxy (see AgentEnv).
 	Env map[string]string
 }
 
@@ -86,11 +86,7 @@ func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token 
 	if len(g.SecretsKey) == 0 {
 		return Grant{}, ErrUnavailable
 	}
-	switch provider {
-	case "anthropic":
-	case "openai":
-		return Grant{}, ErrProviderNotReady
-	default:
+	if !modelapi.Known(provider) {
 		return Grant{}, ErrInvalidProvider
 	}
 	if len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
@@ -103,10 +99,11 @@ func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token 
 	if sandbox.State != plane.StateActive {
 		return Grant{}, ErrSandboxNotActive
 	}
-	creds, err := modelrelay.LoadAnthropic(ctx, g.Store, g.SecretsKey, userID)
+	creds, err := modelrelay.Load(ctx, g.Store, g.SecretsKey, userID, provider)
 	if err != nil {
 		if !errors.Is(err, modelrelay.ErrNoCredentials) {
-			slog.Error("saved Anthropic credentials unusable", "component", "modelaccess", "user_id", userID, "err", err)
+			slog.Error("saved provider credentials unusable", "component", "modelaccess", "user_id", userID,
+				"provider", provider, "err", err)
 		}
 		return Grant{}, ErrCredentialsMissing
 	}
@@ -139,8 +136,41 @@ func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token 
 		BaseURL:   granted.BaseURL,
 		Token:     token,
 		ExpiresAt: expiresAt,
-		Env:       ClaudeCodeEnv(granted.BaseURL, token, creds.Model),
+		Env:       AgentEnv(provider, granted.BaseURL, token, creds.Model),
 	}, nil
+}
+
+// AgentEnv is what a sandbox's agents need to reach provider's model through
+// the proxy at baseURL, the proxy's root. Every grant sets the SPAWN_MODEL_*
+// variables (one contract for every harness), and each API the provider
+// speaks gets the variables its clients read:
+//   - Anthropic's Messages API (anthropic; deepseek under /anthropic): Claude
+//     Code's, from ClaudeCodeEnv.
+//   - OpenAI's Responses and Chat Completions APIs (openai under /v1; deepseek
+//     at the root): SPAWN_OPENAI_BASE_URL for configs that name a provider
+//     (Codex, OpenCode), and OPENAI_BASE_URL / OPENAI_API_KEY for an OpenAI
+//     grant, which OpenAI's SDKs read by default.
+//
+// The token is a proxy token, useless outside this sandbox; no provider key
+// is ever in the environment.
+func AgentEnv(provider, baseURL, token, model string) map[string]string {
+	env := map[string]string{}
+	switch provider {
+	case modelapi.Anthropic:
+		env = ClaudeCodeEnv(baseURL, token, model)
+	case modelapi.OpenAI:
+		env["SPAWN_OPENAI_BASE_URL"] = baseURL + "/v1"
+		env["OPENAI_BASE_URL"] = baseURL + "/v1"
+		env["OPENAI_API_KEY"] = token
+	case modelapi.DeepSeek:
+		env = ClaudeCodeEnv(baseURL+"/anthropic", token, model)
+		env["SPAWN_OPENAI_BASE_URL"] = baseURL
+	}
+	env["SPAWN_MODEL_PROVIDER"] = provider
+	env["SPAWN_MODEL"] = model
+	env["SPAWN_MODEL_TOKEN"] = token
+	env["SPAWN_MODEL_BASE_URL"] = baseURL
+	return env
 }
 
 // ClaudeCodeEnv points Claude Code at the sandbox's model proxy and pins every

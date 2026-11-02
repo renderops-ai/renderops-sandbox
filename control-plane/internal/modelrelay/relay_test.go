@@ -1,6 +1,7 @@
 package modelrelay
 
 import (
+	"bufio"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -10,8 +11,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/renderops-ai/renderops-sandbox/db/platform"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
@@ -39,6 +42,7 @@ func seal(t *testing.T, key []byte, userID, kind string, values map[string]strin
 type fakeStore struct {
 	sandbox platform.SandboxRef
 	found   bool
+	kind    string // the kind of the one saved secret
 	secret  string
 }
 
@@ -47,7 +51,7 @@ func (f fakeStore) GetSandbox(_ context.Context, id string) (platform.SandboxRef
 }
 
 func (f fakeStore) ProviderSecret(_ context.Context, userID, kind string) (string, bool, error) {
-	return f.secret, f.secret != "" && userID == ownerID && kind == "anthropic", nil
+	return f.secret, f.secret != "" && userID == ownerID && kind == f.kind, nil
 }
 
 type setup struct {
@@ -59,6 +63,13 @@ type setup struct {
 
 func newSetup(t *testing.T, state string, values map[string]string) *setup {
 	t.Helper()
+	return newSetupFor(t, state, "anthropic", values)
+}
+
+// newSetupFor saves values as the owner's kind secret ("UPSTREAM" in a value
+// becomes the fake provider's URL).
+func newSetupFor(t *testing.T, state, kind string, values map[string]string) *setup {
+	t.Helper()
 	s := &setup{}
 	s.upstream = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.seen = r.Clone(context.Background())
@@ -69,12 +80,12 @@ func newSetup(t *testing.T, state string, values map[string]string) *setup {
 	}))
 	t.Cleanup(s.upstream.Close)
 	key := make([]byte, 32)
-	store := fakeStore{sandbox: platform.SandboxRef{ID: sandboxID, State: state, UserID: ownerID}, found: true}
+	store := fakeStore{sandbox: platform.SandboxRef{ID: sandboxID, State: state, UserID: ownerID}, found: true, kind: kind}
 	if values != nil {
 		for k, v := range values {
 			values[k] = strings.ReplaceAll(v, "UPSTREAM", s.upstream.URL)
 		}
-		store.secret = seal(t, key, ownerID, "anthropic", values)
+		store.secret = seal(t, key, ownerID, kind, values)
 	}
 	s.relay = New(store, key, workerToken)
 	s.relay.transport = s.upstream.Client().Transport
@@ -138,7 +149,8 @@ func TestRelayRefuses(t *testing.T) {
 		{"no saved secret", "active", nil, relayRequest(workerToken, "anthropic/v1/messages", "claude-opus-5-5"), http.StatusForbidden},
 		{"another model", "active", foundry(), relayRequest(workerToken, "anthropic/v1/messages", "claude-haiku-5-5"), http.StatusBadRequest},
 		{"another path", "active", foundry(), relayRequest(workerToken, "anthropic/v1/models", "claude-opus-5-5"), http.StatusNotFound},
-		{"openai", "active", foundry(), relayRequest(workerToken, "openai/v1/chat/completions", "claude-opus-5-5"), http.StatusNotFound},
+		{"openai's chat completions", "active", foundry(), relayRequest(workerToken, "openai/v1/chat/completions", "claude-opus-5-5"), http.StatusNotFound},
+		{"unknown provider", "active", foundry(), relayRequest(workerToken, "mistral/v1/chat/completions", "claude-opus-5-5"), http.StatusNotFound},
 		{"other query", "active", foundry(), relayRequest(workerToken, "anthropic/v1/messages?x=1", "claude-opus-5-5"), http.StatusNotFound},
 	}
 	for _, c := range cases {
@@ -158,10 +170,169 @@ func TestRelayRefuses(t *testing.T) {
 					Message string `json:"message"`
 				} `json:"error"`
 			}
-			if json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Type != "error" || body.Error.Message == "" {
+			if json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Error.Message == "" {
+				t.Fatalf("not an API error: %s", w.Body.String())
+			}
+			// Anthropic calls (and worker auth, before a call is known) get
+			// Anthropic's error shape.
+			anthropic := strings.HasPrefix(c.req.URL.Path, plane.RouteModelRelay+"anthropic/") || c.status == http.StatusUnauthorized
+			if anthropic && body.Type != "error" {
 				t.Fatalf("not an Anthropic-style error: %s", w.Body.String())
 			}
 		})
+	}
+}
+
+// An OpenAI key goes to OpenAI as a bearer token, on the saved base URL (which
+// includes /v1), with only the Responses call's own headers.
+func TestRelayForwardsOpenAIWithABearerKey(t *testing.T) {
+	s := newSetupFor(t, "active", "openai", map[string]string{
+		"OPENAI_API_KEY": "real-openai-key", "OPENAI_BASE_URL": "UPSTREAM/v1", "OPENAI_MODEL": "gpt-6.1-sol",
+	})
+	req := relayRequest(workerToken, "openai/v1/responses", "gpt-6.1-sol")
+	req.Header.Set("Session-Id", "s-1")
+	req.Header.Set("OpenAI-Organization", "org-guest")
+	w := httptest.NewRecorder()
+	s.relay.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || s.seen == nil {
+		t.Fatalf("status %d body %s", w.Code, w.Body)
+	}
+	if s.seen.URL.Path != "/v1/responses" {
+		t.Errorf("upstream path = %s", s.seen.URL.Path)
+	}
+	if got := s.seen.Header.Get("Authorization"); got != "Bearer real-openai-key" {
+		t.Errorf("upstream Authorization = %q", got)
+	}
+	if s.seen.Header.Get("Session-Id") != "s-1" {
+		t.Error("Session-Id was not passed on")
+	}
+	for _, leaked := range []string{"X-Api-Key", "OpenAI-Organization", "Cookie", "Anthropic-Version", plane.SandboxIDHeader} {
+		if s.seen.Header.Get(leaked) != "" {
+			t.Errorf("%s reached OpenAI", leaked)
+		}
+	}
+}
+
+// A DeepSeek key serves DeepSeek's OpenAI-style API and its Anthropic API
+// (Claude Code), both with the key as a bearer token and the default model.
+func TestRelayForwardsDeepSeeksTwoAPIs(t *testing.T) {
+	for path, want := range map[string]string{
+		"deepseek/responses":             "/responses",
+		"deepseek/chat/completions":      "/chat/completions",
+		"deepseek/anthropic/v1/messages": "/anthropic/v1/messages",
+	} {
+		s := newSetupFor(t, "active", "deepseek", map[string]string{"DEEPSEEK_API_KEY": "real-ds-key", "DEEPSEEK_BASE_URL": "UPSTREAM"})
+		w := httptest.NewRecorder()
+		s.relay.ServeHTTP(w, relayRequest(workerToken, path, DefaultDeepSeekModel))
+		if w.Code != http.StatusOK || s.seen == nil {
+			t.Fatalf("%s: status %d body %s", path, w.Code, w.Body)
+		}
+		if s.seen.URL.Path != want || s.seen.Header.Get("Authorization") != "Bearer real-ds-key" || s.seen.Header.Get("X-Api-Key") != "" {
+			t.Errorf("%s: upstream %s, auth %q, x-api-key %q", path, s.seen.URL.Path,
+				s.seen.Header.Get("Authorization"), s.seen.Header.Get("X-Api-Key"))
+		}
+		if anthropic := strings.Contains(path, "anthropic/"); anthropic != (s.seen.Header.Get("Anthropic-Version") != "") {
+			t.Errorf("%s: Anthropic-Version = %q", path, s.seen.Header.Get("Anthropic-Version"))
+		}
+	}
+}
+
+// OpenAI-style calls are refused in OpenAI's error shape, naming the provider
+// whose key is missing.
+func TestRelayRefusesOpenAICallsInOpenAIsShape(t *testing.T) {
+	s := newSetupFor(t, "active", "openai", map[string]string{"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "UPSTREAM/v1", "OPENAI_MODEL": "gpt-6.1-sol"})
+	w := httptest.NewRecorder()
+	s.relay.ServeHTTP(w, relayRequest(workerToken, "openai/v1/responses", "gpt-5.5"))
+	var body map[string]any
+	if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &body) != nil || body["type"] != nil || body["error"] == nil {
+		t.Fatalf("wrong model: status %d body %s", w.Code, w.Body)
+	}
+
+	s = newSetupFor(t, "active", "openai", nil)
+	w = httptest.NewRecorder()
+	s.relay.ServeHTTP(w, relayRequest(workerToken, "openai/v1/responses", "gpt-6.1-sol"))
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "no usable OpenAI credentials") {
+		t.Fatalf("no key: status %d body %s", w.Code, w.Body)
+	}
+}
+
+// unwrapOnly is a writer like the request logger's: it can be unwrapped but
+// has no Flush of its own.
+type unwrapOnly struct{ http.ResponseWriter }
+
+func (u unwrapOnly) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+// A streamed reply reaches the agent event by event, even through a wrapping
+// writer: the first event arrives while the provider is still answering.
+func TestRelayStreamsThroughAWrappedWriter(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {}\n\n")
+		http.NewResponseController(w).Flush()
+		<-release
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {}\n\n")
+	}))
+	defer upstream.Close()
+	key := make([]byte, 32)
+	store := fakeStore{sandbox: platform.SandboxRef{ID: sandboxID, State: "active", UserID: ownerID}, found: true, kind: "anthropic",
+		secret: seal(t, key, ownerID, "anthropic", map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": upstream.URL})}
+	relay := New(store, key, workerToken)
+	relay.transport = upstream.Client().Transport
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relay.ServeHTTP(unwrapOnly{w}, r)
+	}))
+	defer front.Close()
+	// Deferred after front.Close, so it runs first: closing the front server
+	// waits for the relayed request, which waits for the provider's release.
+	defer close(release)
+
+	req := relayRequest(workerToken, "anthropic/v1/messages", DefaultAnthropicModel)
+	req.RequestURI = ""
+	req.URL, _ = url.Parse(front.URL + plane.RouteModelRelay + "anthropic/v1/messages")
+	// Unflushed, even the reply's headers are held back, so the request itself
+	// is timed too.
+	first := make(chan string, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			first <- "error: " + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+		first <- line
+	}()
+	select {
+	case line := <-first:
+		if !strings.HasPrefix(line, "event: message_start") {
+			t.Fatalf("first line = %q", line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first event was held back until the reply ended")
+	}
+}
+
+func TestOpenAIAndDeepSeekCredentials(t *testing.T) {
+	openai, err := OpenAICredentials(map[string]string{"OPENAI_API_KEY": "k"})
+	if err != nil || openai.BaseURL != "https://api.openai.com/v1" || openai.Model != DefaultOpenAIModel || openai.Provider != "openai" {
+		t.Fatalf("openai = %+v, %v", openai, err)
+	}
+	deepseek, err := DeepSeekCredentials(map[string]string{"DEEPSEEK_API_KEY": "k", "DEEPSEEK_MODEL": "deepseek-v4-pro"})
+	if err != nil || deepseek.BaseURL != "https://api.deepseek.com" || deepseek.Model != "deepseek-v4-pro" || deepseek.Provider != "deepseek" {
+		t.Fatalf("deepseek = %+v, %v", deepseek, err)
+	}
+	if _, err := OpenAICredentials(map[string]string{"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "http://insecure/v1"}); err == nil {
+		t.Fatal("accepted a non-https base URL")
+	}
+	if _, err := DeepSeekCredentials(map[string]string{"OPENAI_API_KEY": "k"}); err != ErrNoCredentials {
+		t.Fatalf("err = %v, want ErrNoCredentials", err)
+	}
+	if u, _ := openai.upstream("v1/responses"); u.String() != "https://api.openai.com/v1/responses" {
+		t.Errorf("openai upstream = %s", u)
+	}
+	if u, _ := deepseek.upstream("anthropic/v1/messages"); u.String() != "https://api.deepseek.com/anthropic/v1/messages" {
+		t.Errorf("deepseek upstream = %s", u)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/middleware"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/modelaccess"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/modelrelay"
+	"github.com/renderops-ai/renderops-sandbox/shared/modelapi"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 )
 
@@ -71,13 +72,8 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 				return
 			}
 		}
-		switch request.Provider {
-		case "anthropic":
-		case "openai":
-			writeTerminalError(w, http.StatusBadRequest, "provider_unavailable", "GPT models are not available for agents yet", requestID)
-			return
-		default:
-			writeTerminalError(w, http.StatusBadRequest, "invalid_provider", "provider must be anthropic", requestID)
+		if !modelapi.Known(request.Provider) {
+			writeTerminalError(w, http.StatusBadRequest, "invalid_provider", "provider must be anthropic, openai or deepseek", requestID)
 			return
 		}
 		if request.EnvFile != "" {
@@ -100,6 +96,9 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 		grant, err := granter.Grant(r.Context(), auth.TenantID, sandboxID, request.Provider, token)
 		if err != nil {
 			status, code, message := modelAccessError(err)
+			if errors.Is(err, modelaccess.ErrCredentialsMissing) {
+				message = "save your " + modelapi.Name(request.Provider) + " credentials on the Secrets page first"
+			}
 			slog.Warn("model access grant refused", "request_id", requestID, "sandbox_id", sandboxID, "code", code, "err", err)
 			writeTerminalError(w, status, code, message, requestID)
 			return
@@ -154,10 +153,8 @@ func modelAccessError(err error) (int, string, string) {
 	switch {
 	case errors.Is(err, modelaccess.ErrUnavailable):
 		return http.StatusServiceUnavailable, "model_access_unavailable", "model access is not configured on this server"
-	case errors.Is(err, modelaccess.ErrProviderNotReady):
-		return http.StatusBadRequest, "provider_unavailable", "GPT models are not available for agents yet"
 	case errors.Is(err, modelaccess.ErrInvalidProvider):
-		return http.StatusBadRequest, "invalid_provider", "provider must be anthropic"
+		return http.StatusBadRequest, "invalid_provider", "provider must be anthropic, openai or deepseek"
 	case errors.Is(err, modelaccess.ErrSandboxNotFound):
 		return http.StatusNotFound, "sandbox_not_found", "sandbox not found"
 	case errors.Is(err, modelaccess.ErrSandboxNotActive):

@@ -71,14 +71,19 @@ func (f *fakeWorkers) GrantModelAccess(_ context.Context, endpoint, id string, r
 	return plane.ModelAccessResponse{BaseURL: "http://172.16.0.1:7081", ExpiresAt: req.ExpiresAt}, f.err
 }
 
-type fakeStore struct{ secret string }
+// fakeStore holds the owner's one saved secret, of kind (anthropic when empty).
+type fakeStore struct{ secret, kind string }
 
 func (f fakeStore) GetSandbox(context.Context, string) (platform.SandboxRef, bool, error) {
 	return platform.SandboxRef{}, false, nil
 }
 
 func (f fakeStore) ProviderSecret(_ context.Context, userID, kind string) (string, bool, error) {
-	return f.secret, f.secret != "" && userID == ownerID && kind == "anthropic", nil
+	saved := f.kind
+	if saved == "" {
+		saved = "anthropic"
+	}
+	return f.secret, f.secret != "" && userID == ownerID && kind == saved, nil
 }
 
 func newGranter(t *testing.T, state plane.SessionState) (*Granter, *fakeWorkers) {
@@ -140,7 +145,7 @@ func TestGrantRefusals(t *testing.T) {
 		want   error
 	}{
 		{"no secrets key", func(g *Granter) { g.SecretsKey = nil }, ownerID, "anthropic", testToken, ErrUnavailable},
-		{"openai", nil, ownerID, "openai", testToken, ErrProviderNotReady},
+		{"openai without an OpenAI key", nil, ownerID, "openai", testToken, ErrCredentialsMissing},
 		{"unknown provider", nil, ownerID, "gemini", testToken, ErrInvalidProvider},
 		{"short token", nil, ownerID, "anthropic", "short", ErrInvalidToken},
 		{"token with space", nil, ownerID, "anthropic", strings.Repeat("a", 40) + " x", ErrInvalidToken},
@@ -176,5 +181,56 @@ func TestNewTokenIsRandomHex(t *testing.T) {
 	}
 	if len(a) != 64 || a == b || strings.Trim(a, "0123456789abcdef") != "" {
 		t.Fatalf("tokens %q %q", a, b)
+	}
+}
+
+// An OpenAI or DeepSeek grant pins the model saved with that provider's key,
+// and the sandbox's env carries the proxy token, never the key.
+func TestGrantOpenAIAndDeepSeek(t *testing.T) {
+	for _, c := range []struct {
+		provider, model string
+		values          map[string]string
+	}{
+		{"openai", "gpt-6.1-sol", map[string]string{"OPENAI_API_KEY": "sk-openai-test"}},
+		{"deepseek", "deepseek-v4-pro", map[string]string{"DEEPSEEK_API_KEY": "sk-deepseek-test", "DEEPSEEK_MODEL": "deepseek-v4-pro"}},
+	} {
+		g, workers := newGranter(t, plane.StateActive)
+		g.Store = fakeStore{kind: c.provider, secret: seal(t, g.SecretsKey, ownerID, c.provider, c.values)}
+		grant, err := g.Grant(context.Background(), ownerID, sandboxID, c.provider, testToken)
+		if err != nil {
+			t.Fatalf("%s: %v", c.provider, err)
+		}
+		if grant.Model != c.model || len(workers.requests) != 1 || workers.requests[0].Provider != c.provider ||
+			workers.requests[0].Model != c.model {
+			t.Fatalf("%s: grant %+v, worker requests %+v", c.provider, grant, workers.requests)
+		}
+		if grant.Env["SPAWN_MODEL_TOKEN"] != testToken || grant.Env["SPAWN_MODEL"] != c.model {
+			t.Fatalf("%s: env = %v", c.provider, grant.Env)
+		}
+		for k, v := range grant.Env {
+			if strings.Contains(v, "sk-") {
+				t.Fatalf("%s: provider key leaked into %s", c.provider, k)
+			}
+		}
+	}
+}
+
+// Each provider gets the variables its APIs' clients read, plus SPAWN_MODEL_*.
+func TestAgentEnv(t *testing.T) {
+	const base = "http://172.16.0.1:7081"
+	anthropic := AgentEnv("anthropic", base, testToken, "claude-opus-5-5")
+	if anthropic["ANTHROPIC_BASE_URL"] != base || anthropic["ANTHROPIC_AUTH_TOKEN"] != testToken ||
+		anthropic["SPAWN_MODEL_PROVIDER"] != "anthropic" || anthropic["OPENAI_API_KEY"] != "" {
+		t.Errorf("anthropic env = %v", anthropic)
+	}
+	openai := AgentEnv("openai", base, testToken, "gpt-6.1-sol")
+	if openai["OPENAI_BASE_URL"] != base+"/v1" || openai["OPENAI_API_KEY"] != testToken ||
+		openai["SPAWN_OPENAI_BASE_URL"] != base+"/v1" || openai["ANTHROPIC_BASE_URL"] != "" || openai["SPAWN_MODEL_BASE_URL"] != base {
+		t.Errorf("openai env = %v", openai)
+	}
+	deepseek := AgentEnv("deepseek", base, testToken, "deepseek-flash")
+	if deepseek["ANTHROPIC_BASE_URL"] != base+"/anthropic" || deepseek["ANTHROPIC_MODEL"] != "deepseek-flash" ||
+		deepseek["SPAWN_OPENAI_BASE_URL"] != base || deepseek["OPENAI_API_KEY"] != "" || deepseek["SPAWN_MODEL_PROVIDER"] != "deepseek" {
+		t.Errorf("deepseek env = %v", deepseek)
 	}
 }
