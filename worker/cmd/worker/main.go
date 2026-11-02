@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"syscall"
 	"time"
 
@@ -23,11 +22,10 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 	"github.com/renderops-ai/renderops-sandbox/shared/rpc"
 	workerv1 "github.com/renderops-ai/renderops-sandbox/shared/rpc/worker/v1"
-	"github.com/renderops-ai/renderops-sandbox/shared/sandboximage"
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
-	"github.com/renderops-ai/renderops-sandbox/worker/internal/cgroup"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/checkpoint"
 	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/content"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/firecracker"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/gitproxy"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/host"
@@ -168,34 +166,6 @@ func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Cli
 	}()
 }
 
-// createTemplateWithRetry wraps CreateTemplate with bounded retries. Template VM
-// warm-up occasionally fails because the guest-agent vsock isn't ready in time —
-// especially during the startup burst, when several size templates warm up back
-// to back and the previous template VM's kernel-side teardown (netns / vsock CID /
-// TAP) is still settling. A short settle delay plus a retry turns that transient
-// flake into a reliably warm template, so a size never silently drops to cold-boot
-// (which disables pause/resume for that size). This mirrors the resume-path vsock
-// handshake retry (2103f8f); the host has ample spare capacity, so the retry cost
-// is negligible on the rare flaky boot.
-func createTemplateWithRetry(mgr *firecracker.FireCrackerManager, cfg firecracker.VMConfig, snapDir string, attempts int) (*firecracker.SnapshotTemplate, error) {
-	var lastErr error
-	for i := 0; i < attempts; i++ {
-		if i > 0 {
-			time.Sleep(2 * time.Second) // let the previous template VM's teardown settle
-		}
-		tmpl, err := mgr.CreateTemplate(context.Background(), cfg, snapDir)
-		if err == nil {
-			if i > 0 {
-				slog.Info("template creation succeeded on retry", "attempt", i+1, "snap_dir", snapDir)
-			}
-			return tmpl, nil
-		}
-		lastErr = err
-		slog.Warn("template creation failed, retrying", "attempt", i+1, "attempts", attempts, "snap_dir", snapDir, "err", err)
-	}
-	return nil, lastErr
-}
-
 // guestKernelVersion returns the release from the "Linux version ..." banner
 // embedded in a vmlinux image, or "unknown". Used only for the startup log.
 func guestKernelVersion(path string) string {
@@ -266,58 +236,17 @@ func main() {
 		BootArgs:   "console=ttyS0 reboot=k panic=1 pci=off random.trust_cpu=on rng_core.default_quality=1024",
 	}
 
-	// Templates: download a prebuilt release from object storage (TEMPLATE_SOURCE=
-	// prebuilt — restore-only) or build them locally at startup (default). Fail closed
-	// on resolution failure — production must not silently cold-boot.
-	resolvedTemplates, err := resolveTemplates(context.Background(), cfg, vmManager, baseCfg)
+	// Every image this worker serves, with a template and a pool per size:
+	// alpine from the host's rootfs, the pinned images (WORKER_IMAGES) from
+	// Blob. Prebuilt templates (TEMPLATE_SOURCE=prebuilt) that can't be loaded
+	// stop startup: production must not silently cold-boot.
+	images, err := content.Build(context.Background(), cfg, vmManager, baseCfg, slotCount)
 	if err != nil {
 		slog.Error("template resolution failed", "err", err)
 		os.Exit(1)
 	}
-	// Pools and registration are derived from the boot catalog so worker
-	// capabilities cannot drift from the images the worker can actually start.
-	imageConfigs := map[string]firecracker.VMConfig{
-		sandboximage.Default: baseCfg,
-	}
-	defaultTemplate := resolvedTemplates[vmsize.Default().Key()]
-	sizeTemplates := make(map[string]*firecracker.SnapshotTemplate, len(resolvedTemplates))
-	for sizeKey, tmpl := range resolvedTemplates {
-		sizeTemplates[sandboximage.PoolKey(sandboximage.Default, sizeKey)] = tmpl
-	}
-	// Pinned extra images (WORKER_IMAGES, e.g. agents); one that fails is left out.
-	// Agent sizes are the ones this worker serves (WORKER_AGENT_SIZES).
-	agentSizes := parseAgentSizes(cfg.Images.AgentSizes)
-	for key, tmpl := range addExtraImages(context.Background(), cfg, vmManager, baseCfg, imageConfigs, agentSizes) {
-		sizeTemplates[key] = tmpl
-	}
-
-	// One session pool per size (vmsize.Sizes is the single source of truth). cgroup
-	// limits are derived from the size, matching the monolith.
-	sizePools := make(map[string]*firecracker.VMPool, len(imageConfigs)*len(vmsize.Sizes))
-	for image, imageCfg := range imageConfigs {
-		for _, sz := range imageSizes(image, agentSizes) {
-			key := sandboximage.PoolKey(image, sz.Key())
-			if image != sandboximage.Default && sizeTemplates[key] == nil {
-				continue // its template failed: no pool, so creates go elsewhere
-			}
-			szCfg := imageCfg
-			szCfg.VCPUCount = sz.VCPUs
-			szCfg.MemSizeMiB = sz.MemoryMB
-			szCfg.DiskGB = sz.DiskGB
-			szCgroup := cgroup.Config{
-				CPUQuotaUS:  sz.CgroupCPUQuotaUS(),
-				CPUPeriodUS: vmsize.CgroupCPUPeriodUS,
-				MemMaxBytes: sz.CgroupMemMaxBytes(),
-			}
-			sizePools[key] = firecracker.NewVMPoolWithSnapshot(0, slotCount, szCfg, vmManager, szCgroup, sizeTemplates[key], false, false)
-		}
-	}
-	supportedImages := make([]string, 0, len(imageConfigs))
-	for image := range imageConfigs {
-		supportedImages = append(supportedImages, image)
-	}
-	sort.Strings(supportedImages)
-	slog.Info("worker execution engine initialized", "pools", len(sizePools), "images", supportedImages, "template_source", cfg.Images.TemplateSource)
+	supportedImages := images.Names()
+	slog.Info("worker execution engine initialized", "pools", len(images.Pools()), "images", supportedImages, "template_source", cfg.Images.TemplateSource)
 
 	admission := worker.NewAdmission(
 		h.Capacity.PhysicalVCPUs,
@@ -432,13 +361,11 @@ func main() {
 	// raw usage goes to the control plane's authenticated metering endpoint.
 	sessionMgr := session.NewManager(
 		vmManager,
-		defaultTemplate,
+		images,
 		baseCfg,
 		maxSessions,
 		5*time.Minute, // default idle timeout (per-session values from the request override)
 		24*time.Hour,  // default max lifetime
-		sizePools,
-		sizeTemplates,
 		onState,
 		onMeter,
 	)

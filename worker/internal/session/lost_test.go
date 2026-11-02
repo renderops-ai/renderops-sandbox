@@ -57,6 +57,16 @@ func writeMemoryEvents(t *testing.T, oomKills string) string {
 	return path
 }
 
+// defaultOnlyImages serve one template, the default image's at the default
+// size, and no pools.
+type defaultOnlyImages struct{ tmpl *firecracker.SnapshotTemplate }
+
+func (d defaultOnlyImages) Pool(string) *firecracker.VMPool                { return nil }
+func (d defaultOnlyImages) Template(string) *firecracker.SnapshotTemplate  { return nil }
+func (d defaultOnlyImages) DefaultTemplate() *firecracker.SnapshotTemplate { return d.tmpl }
+func (d defaultOnlyImages) Pools() []*firecracker.VMPool                   { return nil }
+func (d defaultOnlyImages) TemplateDisks() []string                        { return nil }
+
 // newLostTestManager returns a manager holding one active session on VM
 // lostVMID (no real Firecracker process), whose cgroup reads memoryEvents.
 func newLostTestManager(t *testing.T, memoryEvents string) (*Manager, *Session, *lostRecorder) {
@@ -69,7 +79,7 @@ func newLostTestManager(t *testing.T, memoryEvents string) (*Manager, *Session, 
 	m := &Manager{
 		store:       NewStore(10),
 		vmManager:   vmManager,
-		template:    &firecracker.SnapshotTemplate{},
+		images:      defaultOnlyImages{&firecracker.SnapshotTemplate{}},
 		pauseDir:    t.TempDir(),
 		meterLast:   make(map[string]time.Time),
 		meterTotals: make(map[string]MeterSample),

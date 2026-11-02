@@ -1,11 +1,10 @@
-package main
+package content
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
+	"time"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
 	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
@@ -13,54 +12,62 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/template"
 )
 
-// resolveTemplates returns the per-size snapshot templates keyed by vmsize.Key,
-// either by DOWNLOADING a prebuilt release from object storage (TEMPLATE_SOURCE=
-// prebuilt — the decoupled, restore-only path) or by BUILDING them locally at
-// startup (the default/legacy path).
-func resolveTemplates(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig) (map[string]*firecracker.SnapshotTemplate, error) {
-	if cfg.Images.TemplateSource == "prebuilt" {
-		return loadPrebuiltTemplates(ctx, cfg)
-	}
-	return buildTemplates(vmManager, cfg, baseCfg), nil
-}
-
-// buildTemplates is the legacy path: build one snapshot template per size at
-// startup. Unchanged behavior — extracted so the prebuilt path can replace it.
-func buildTemplates(vmManager *firecracker.FireCrackerManager, cfg *workerconfig.Config, baseCfg firecracker.VMConfig) map[string]*firecracker.SnapshotTemplate {
-	out := make(map[string]*firecracker.SnapshotTemplate, len(vmsize.Sizes))
-
-	var deflt *firecracker.SnapshotTemplate
-	if tmpl, err := createTemplateWithRetry(vmManager, baseCfg, cfg.SnapshotDir, 3); err != nil {
-		slog.Warn("snapshot template creation failed, falling back to cold boot", "err", err)
-	} else {
-		deflt = tmpl
-		slog.Info("snapshot template ready", "snap", tmpl.SnapPath)
-	}
-
-	for _, sz := range vmsize.Sizes {
-		if sz.IsDefault() {
-			out[sz.Key()] = deflt
-			continue
+// buildTemplates builds img's snapshot template at each of its sizes, keyed
+// by size key. A size whose template can't be built is missing from the
+// result: its VMs boot cold if img allows, else it isn't served.
+func buildTemplates(vmManager *firecracker.FireCrackerManager, cfg *workerconfig.Config, img image) map[string]*firecracker.SnapshotTemplate {
+	out := make(map[string]*firecracker.SnapshotTemplate, len(img.sizes))
+	for _, sz := range img.sizes {
+		dir := img.snapshotDir(sz)
+		var err error
+		if dir != cfg.SnapshotDir { // created and given to fcvm at host setup (PrepareHost, provision.sh)
+			err = prepareSnapshotDir(dir, cfg.FCRunUID, cfg.FCRunGID)
 		}
-		szCfg := baseCfg
-		szCfg.VCPUCount = sz.VCPUs
-		szCfg.MemSizeMiB = sz.MemoryMB
-		szCfg.DiskGB = sz.DiskGB
-		snapSubDir := filepath.Join(cfg.SnapshotDir, sz.Name)
-		if err := os.MkdirAll(snapSubDir, 0o755); err != nil {
-			slog.Warn("could not create size snapshot dir", "size", sz.Name, "err", err)
-		} else if cfg.FCRunUID > 0 {
-			os.Chown(snapSubDir, cfg.FCRunUID, cfg.FCRunGID)
+		var tmpl *firecracker.SnapshotTemplate
+		if err == nil {
+			tmpl, err = createTemplateWithRetry(vmManager, sizedConfig(img.config, sz), dir, 3)
 		}
-		if tmpl, err := createTemplateWithRetry(vmManager, szCfg, snapSubDir, 3); err != nil {
-			slog.Warn("size template creation failed, falling back to cold boot", "size", sz.Name, "err", err)
-			out[sz.Key()] = nil
-		} else {
+		switch {
+		case err == nil:
 			out[sz.Key()] = tmpl
-			slog.Info("size template ready", "size", sz.Name)
+			slog.Info("template ready", "image", img.name, "size", sz.Name, "snap", tmpl.SnapPath)
+		case img.coldBoot:
+			slog.Warn("template creation failed, falling back to cold boot", "image", img.name, "size", sz.Name, "err", err)
+		default:
+			// The worker has no pool for this size and answers no_capacity, so
+			// the orchestrator places it elsewhere.
+			slog.Error("image template failed; not serving this size", "image", img.name, "size", sz.Name, "err", err)
 		}
 	}
 	return out
+}
+
+// createTemplateWithRetry wraps CreateTemplate with bounded retries. Template VM
+// warm-up occasionally fails because the guest-agent vsock isn't ready in time —
+// especially during the startup burst, when several size templates warm up back
+// to back and the previous template VM's kernel-side teardown (netns / vsock CID /
+// TAP) is still settling. A short settle delay plus a retry turns that transient
+// flake into a reliably warm template, so a size never silently drops to cold-boot
+// (which disables pause/resume for that size). This mirrors the resume-path vsock
+// handshake retry (2103f8f); the host has ample spare capacity, so the retry cost
+// is negligible on the rare flaky boot.
+func createTemplateWithRetry(mgr *firecracker.FireCrackerManager, cfg firecracker.VMConfig, snapDir string, attempts int) (*firecracker.SnapshotTemplate, error) {
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(2 * time.Second) // let the previous template VM's teardown settle
+		}
+		tmpl, err := mgr.CreateTemplate(context.Background(), cfg, snapDir)
+		if err == nil {
+			if i > 0 {
+				slog.Info("template creation succeeded on retry", "attempt", i+1, "snap_dir", snapDir)
+			}
+			return tmpl, nil
+		}
+		lastErr = err
+		slog.Warn("template creation failed, retrying", "attempt", i+1, "attempts", attempts, "snap_dir", snapDir, "err", err)
+	}
+	return nil, lastErr
 }
 
 // loadPrebuiltTemplates downloads the configured release from object storage,

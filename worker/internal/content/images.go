@@ -1,4 +1,4 @@
-package main
+package content
 
 import (
 	"bytes"
@@ -102,84 +102,65 @@ func isAgentSize(sz vmsize.Size) bool {
 	return slices.ContainsFunc(vmsize.AgentSizes, func(a vmsize.Size) bool { return a.Name == sz.Name })
 }
 
-// addExtraImages fetches each pinned image's rootfs, builds its templates and adds
-// it to imageConfigs. An image that cannot be fetched or templated is left out,
-// so the worker keeps serving the others and never advertises a broken image.
-// Rootfs files are cached in WORKER_IMAGES_DIR (default ROOT_DIRECTORY/images);
-// an NVMe worker points it at its local disk, which a VM stop can wipe, and the
-// files are simply fetched again.
-// Returns the extra images' templates keyed by pool key.
-func addExtraImages(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig, imageConfigs map[string]firecracker.VMConfig, served map[string]bool) map[string]*firecracker.SnapshotTemplate {
-	templates := map[string]*firecracker.SnapshotTemplate{}
-	images, err := parseWorkerImages(cfg.Images.Pinned)
+// pinnedImages fetches the rootfs of each image pinned in WORKER_IMAGES. An
+// image that can't be fetched, or has no size this worker serves, is left out
+// (logged). Rootfs files are cached in WORKER_IMAGES_DIR (default
+// ROOT_DIRECTORY/images); an NVMe worker points it at its local disk, which a
+// VM stop can wipe, and the files are simply fetched again.
+func pinnedImages(ctx context.Context, cfg *workerconfig.Config, baseCfg firecracker.VMConfig, served map[string]bool) []image {
+	pinned, err := parseWorkerImages(cfg.Images.Pinned)
 	if err != nil {
 		slog.Error("extra images disabled", "err", err)
-		return templates
+		return nil
 	}
-	if len(images) == 0 {
-		return templates
+	if len(pinned) == 0 {
+		return nil
 	}
 	if cfg.Images.TemplateSource != "build" {
-		slog.Warn("extra images need TEMPLATE_SOURCE=build; not serving them", "count", len(images))
-		return templates
+		slog.Warn("extra images need TEMPLATE_SOURCE=build; not serving them", "count", len(pinned))
+		return nil
 	}
 	baseStore, err := blobStore(cfg.Blob)
 	if err != nil {
 		slog.Error("extra images disabled", "err", err)
-		return templates
+		return nil
 	}
 	store := template.NewCompressedStore(baseStore)
 
-	for _, img := range images {
-		logger := slog.With("image", img.Name, "version", img.Version)
-		sizes := imageSizes(img.Name, served)
+	var images []image
+	seen := map[string]bool{}
+	for _, p := range pinned {
+		logger := slog.With("image", p.Name, "version", p.Version)
+		if seen[p.Name] {
+			logger.Error("image pinned twice in WORKER_IMAGES; serving the version fetched first")
+			continue
+		}
+		sizes := imageSizes(p.Name, served)
 		if len(sizes) == 0 {
 			logger.Error("image has no sizes this worker serves (sandboximage, WORKER_AGENT_SIZES); not serving it")
 			continue
 		}
-		rootfs, err := fetchImageRootfs(ctx, store, cfg.ImagesDir(), img)
+		rootfs, err := fetchImageRootfs(ctx, store, cfg.ImagesDir(), p)
 		if err != nil {
 			logger.Error("fetch image rootfs failed; not serving it", "err", err)
 			continue
 		}
+		seen[p.Name] = true
 		imageCfg := baseCfg
 		imageCfg.RootfsPath = rootfs
-
-		imageTemplates := map[string]*firecracker.SnapshotTemplate{}
-		for _, sz := range sizes {
-			szCfg := imageCfg
-			szCfg.VCPUCount, szCfg.MemSizeMiB, szCfg.DiskGB = sz.VCPUs, sz.MemoryMB, sz.DiskGB
+		name := p.Name
+		images = append(images, image{
+			name:    name,
+			version: p.Version,
+			config:  imageCfg,
+			sizes:   sizes,
 			// On disk, not /dev/shm: these templates are large (4 GB of guest memory).
-			snapDir := filepath.Join(cfg.RootDirectory, "snapshots", img.Name+"-"+sz.Name)
-			if err := os.MkdirAll(snapDir, 0o755); err != nil {
-				logger.Error("create image snapshot dir failed", "dir", snapDir, "err", err)
-				break
-			}
-			if cfg.FCRunUID > 0 {
-				if err := os.Chown(snapDir, cfg.FCRunUID, cfg.FCRunGID); err != nil {
-					logger.Error("chown image snapshot dir failed", "dir", snapDir, "err", err)
-					break
-				}
-			}
-			tmpl, err := createTemplateWithRetry(vmManager, szCfg, snapDir, 3)
-			if err != nil {
-				// Only this size is left out: the worker has no pool for it and
-				// answers no_capacity, so the orchestrator places it elsewhere.
-				logger.Error("image template failed; not serving this size", "size", sz.Name, "err", err)
-				continue
-			}
-			imageTemplates[sandboximage.PoolKey(img.Name, sz.Key())] = tmpl
-		}
-		if len(imageTemplates) == 0 {
-			continue
-		}
-		imageConfigs[img.Name] = imageCfg
-		for key, tmpl := range imageTemplates {
-			templates[key] = tmpl
-		}
-		logger.Info("image ready", "rootfs", rootfs, "sizes", len(sizes))
+			snapshotDir: func(sz vmsize.Size) string {
+				return filepath.Join(cfg.RootDirectory, "snapshots", name+"-"+sz.Name)
+			},
+		})
 	}
-	return templates
+	return images
 }
 
 // fetchImageRootfs returns the local path of a pinned image rootfs, downloading and

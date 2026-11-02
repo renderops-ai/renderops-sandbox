@@ -6,7 +6,22 @@ import (
 
 	"github.com/renderops-ai/renderops-sandbox/shared/executor"
 	"github.com/renderops-ai/renderops-sandbox/shared/terminal"
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/firecracker"
 )
+
+// Images are the images the worker serves (content.Images): a VM pool and a
+// snapshot template per image and size, by sandboximage.PoolKey.
+type Images interface {
+	// Pool is nil when the worker doesn't serve the image at the size.
+	Pool(key string) *firecracker.VMPool
+	// Template is nil when there is none (not served, or booting cold).
+	Template(key string) *firecracker.SnapshotTemplate
+	// DefaultTemplate is the default image's template at the default size.
+	DefaultTemplate() *firecracker.SnapshotTemplate
+	Pools() []*firecracker.VMPool
+	// TemplateDisks are the templates' golden writable disks.
+	TemplateDisks() []string
+}
 
 type Service interface {
 	Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*Session, error)

@@ -90,16 +90,14 @@ type Manager struct {
 	onExit           ExitHook
 	onMeter          MeterHook
 	vmManager        *firecracker.FireCrackerManager
-	template         *firecracker.SnapshotTemplate
+	images           Images
 	idleTimeout      time.Duration
 	maxLifetime      time.Duration
 	vmConfig         firecracker.VMConfig
-	sizePools        map[string]*firecracker.VMPool           // keyed by vmsize.Key — one pool per resource shape
-	sizeTemplates    map[string]*firecracker.SnapshotTemplate // keyed by vmsize.Key — per-size baked device names (for pause/resume)
-	pauseDir         string                                   // disk-backed dir for per-session pause snapshots (NOT /dev/shm)
-	legacyPauseDir   string                                   // pause dir before it moved next to the writable disks
-	manifestPath     string                                   // recovery manifest of paused sessions
-	manifestMu       sync.Mutex                               // serializes concurrent pause manifest rewrites
+	pauseDir         string     // disk-backed dir for per-session pause snapshots (NOT /dev/shm)
+	legacyPauseDir   string     // pause dir before it moved next to the writable disks
+	manifestPath     string     // recovery manifest of paused sessions
+	manifestMu       sync.Mutex // serializes concurrent pause manifest rewrites
 	createLocksMu    sync.Mutex
 	createLocks      map[string]*createLock
 	meterMu          sync.Mutex
@@ -128,27 +126,23 @@ type createLock struct {
 
 func NewManager(
 	vmManager *firecracker.FireCrackerManager,
-	template *firecracker.SnapshotTemplate,
+	images Images,
 	vmConfig firecracker.VMConfig,
 	maxSessions int,
 	idleTimeout time.Duration,
 	maxLifetime time.Duration,
-	sizePools map[string]*firecracker.VMPool,
-	sizeTemplates map[string]*firecracker.SnapshotTemplate,
 	onState StateHook,
 	onMeter MeterHook,
 ) *Manager {
 	m := &Manager{
-		store:         NewStore(maxSessions),
-		onState:       onState,
-		onMeter:       onMeter,
-		vmManager:     vmManager,
-		template:      template,
-		vmConfig:      vmConfig,
-		idleTimeout:   idleTimeout,
-		maxLifetime:   maxLifetime,
-		sizePools:     sizePools,
-		sizeTemplates: sizeTemplates,
+		store:       NewStore(maxSessions),
+		onState:     onState,
+		onMeter:     onMeter,
+		vmManager:   vmManager,
+		images:      images,
+		vmConfig:    vmConfig,
+		idleTimeout: idleTimeout,
+		maxLifetime: maxLifetime,
 		// Next to the writable disks: each pause's memory file starts as a reflink of the
 		// previous one, which needs that reflink-capable filesystem.
 		pauseDir:       filepath.Join(vmManager.WritableDiskRoot(), "pause"),
@@ -310,8 +304,8 @@ func (m *Manager) recoverPaused() {
 	}
 	recovered := 0
 	for _, sess := range sessions {
-		if sess.RootfsPathAtPause == "" && m.template != nil {
-			sess.RootfsPathAtPause = m.template.RootfsPath
+		if tmpl := m.images.DefaultTemplate(); sess.RootfsPathAtPause == "" && tmpl != nil {
+			sess.RootfsPathAtPause = tmpl.RootfsPath
 		}
 		if err := m.store.Add(sess); err != nil {
 			slog.Warn("could not recover paused session", "session_id", sess.ID, "err", err)
@@ -340,13 +334,8 @@ func (m *Manager) cleanupOrphanedDisks() {
 	// (a) The template GOLDEN writable disks — every pool restore reflink-clones
 	// from these, so deleting them breaks all restores (create + resume). They
 	// live as writable-*.ext4 too, but belong to no session.
-	if m.template != nil && m.template.WritableDiskPath != "" {
-		keepDisk[m.template.WritableDiskPath] = true
-	}
-	for _, t := range m.sizeTemplates {
-		if t != nil && t.WritableDiskPath != "" {
-			keepDisk[t.WritableDiskPath] = true
-		}
+	for _, disk := range m.images.TemplateDisks() {
+		keepDisk[disk] = true
 	}
 	// (b) Disks + pause snapshots owned by recovered paused sessions.
 	for _, s := range m.store.All() {
@@ -432,7 +421,7 @@ func (m *Manager) Serves(image string, vcpus, memoryMB, diskGB int) bool {
 	if image == "" {
 		image = sandboximage.Default
 	}
-	return m.sizePools[sandboximage.PoolKey(image, vmsize.Key(vcpus, memoryMB, diskGB))] != nil
+	return m.images.Pool(sandboximage.PoolKey(image, vmsize.Key(vcpus, memoryMB, diskGB))) != nil
 }
 
 func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*Session, error) {
@@ -461,7 +450,7 @@ func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingMo
 
 	t0 := time.Now()
 
-	pool := m.sizePools[sandboximage.PoolKey(image, vmsize.Key(vcpus, memoryMB, diskGB))]
+	pool := m.images.Pool(sandboximage.PoolKey(image, vmsize.Key(vcpus, memoryMB, diskGB)))
 	if pool == nil {
 		return nil, fmt.Errorf("no VM pool for image %q and size %dvcpu/%dMB/%dGB", image, vcpus, memoryMB, diskGB)
 	}
@@ -914,10 +903,6 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 		return m.missingErr(sessionID)
 	}
 
-	if m.template == nil {
-		return fmt.Errorf("cannot pause session %s: no snapshot template (cold-boot mode)", sessionID)
-	}
-
 	// A pause that finds the VM dead loses the session; it is reported once
 	// the session lock is released (deferred before the unlock, so it runs after).
 	lost := false
@@ -942,6 +927,17 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 	}
 	if sess.State != StateActive || sess.VM == nil {
 		return nil
+	}
+	// Resume restores against the device paths this VM was restored with:
+	// recorded on the VM, else its size's template's (or the default
+	// template's). With neither (a VM that booted cold, and no template to
+	// fall back on) it can't be paused.
+	fallback := m.images.Template(sandboximage.PoolKey(sess.Image, vmsize.Key(sess.VCPUs, sess.MemoryMB, sess.DiskGB)))
+	if fallback == nil {
+		fallback = m.images.DefaultTemplate()
+	}
+	if sess.VM.SnapshotVsockPath == "" && fallback == nil {
+		return fmt.Errorf("cannot pause session %s: no snapshot template (cold-boot mode)", sessionID)
 	}
 	if sess.VsockConn != nil && len(sess.Terminals) > 0 {
 		client := firecracker.NewVsockClient(sess.VM.VsockPath)
@@ -986,12 +982,8 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 		sess.TapNameAtPause = sess.VM.SnapshotTapName
 	} else {
 		// Fallback for a VM without recorded restore paths: the session's own size template.
-		tmpl := m.sizeTemplates[sandboximage.PoolKey(sess.Image, vmsize.Key(sess.VCPUs, sess.MemoryMB, sess.DiskGB))]
-		if tmpl == nil {
-			tmpl = m.template
-		}
-		sess.VsockPathAtPause = tmpl.VsockPath
-		sess.TapNameAtPause = tmpl.TapName
+		sess.VsockPathAtPause = fallback.VsockPath
+		sess.TapNameAtPause = fallback.TapName
 	}
 	sess.WritableDiskPath = sess.VM.WritableDiskPath
 	sess.RootfsPathAtPause = sess.VM.Config.RootfsPath
@@ -1132,8 +1124,8 @@ func (m *Manager) Resume(ctx context.Context, sessionID string) error {
 
 	t0 := time.Now()
 	rootfsPath := sess.RootfsPathAtPause
-	if rootfsPath == "" {
-		rootfsPath = m.template.RootfsPath
+	if tmpl := m.images.DefaultTemplate(); rootfsPath == "" && tmpl != nil {
+		rootfsPath = tmpl.RootfsPath
 	}
 	tmpl := &firecracker.SnapshotTemplate{
 		SnapPath:         sess.SnapPath,
@@ -1620,7 +1612,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 			m.vmManager.Destroy(ctx, sess.VM.ID)
 		}
 	}
-	for _, p := range m.sizePools {
+	for _, p := range m.images.Pools() {
 		if p != nil {
 			p.Shutdown()
 		}
