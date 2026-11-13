@@ -76,9 +76,9 @@ func createTemplateWithRetry(mgr *firecracker.FireCrackerManager, cfg firecracke
 // config (DEFAULT_TEMPLATE_RELEASE, else the store's active pointer), never a
 // hardcoded name.
 func loadPrebuiltTemplates(ctx context.Context, cfg *workerconfig.Config) (map[string]*firecracker.SnapshotTemplate, error) {
-	baseStore, err := blobStore(cfg.Blob)
+	baseStore, err := AssetStore(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("TEMPLATE_SOURCE=prebuilt: %w", err)
 	}
 	repo := template.NewStoreManifestRepository(baseStore)
 	artifactStore := template.NewCompressedStore(baseStore)
@@ -162,14 +162,38 @@ func validateStandardRelease(m template.Manifest) error {
 	return nil
 }
 
-// blobStore builds the Azure Blob artifact store from the BLOB_* settings.
+// AssetStore is where the worker's images and templates live: S3 when
+// S3_ASSETS_BUCKET is set (AWS, instance-role credentials), else Azure Blob
+// from the BLOB_* settings. Error: neither is configured.
 //
-// NOTE: this uses the account KEY today. A runtime worker should use a READ-ONLY
-// SAS instead (workers run untrusted code and shouldn't hold write creds) — a
-// tracked follow-up requiring SAS support in AzureBlobStore.
-func blobStore(blob workerconfig.Blob) (template.ArtifactStore, error) {
-	if blob.Account == "" {
-		return nil, fmt.Errorf("TEMPLATE_SOURCE=prebuilt requires BLOB_STORAGE_ACCOUNT")
+// NOTE: Blob uses the account KEY today. A runtime worker should use a
+// READ-ONLY SAS instead (workers run untrusted code and shouldn't hold write
+// creds) — a tracked follow-up requiring SAS support in AzureBlobStore.
+func AssetStore(ctx context.Context, cfg *workerconfig.Config) (template.ArtifactStore, error) {
+	if cfg.S3.AssetsBucket != "" {
+		return template.NewS3Store(ctx, cfg.S3.Region, cfg.S3.AssetsBucket)
 	}
-	return template.NewAzureBlobStore(blob.Account, blob.Key, blob.Container)
+	if cfg.Blob.Account == "" {
+		return nil, fmt.Errorf("no asset store: set S3_ASSETS_BUCKET or BLOB_STORAGE_ACCOUNT")
+	}
+	return template.NewAzureBlobStore(cfg.Blob.Account, cfg.Blob.Key, cfg.Blob.Container)
+}
+
+// CheckpointStore is where paused sandboxes are saved: S3 when
+// S3_CHECKPOINT_BUCKET is set, else the Blob checkpoint container. label names
+// it without secrets (workers move sandboxes only between equal labels). A
+// nil store: durable checkpoints are off.
+func CheckpointStore(ctx context.Context, cfg *workerconfig.Config) (store template.ArtifactStore, label string, err error) {
+	if !cfg.Checkpoints.Enabled {
+		return nil, "", nil
+	}
+	if bucket := cfg.S3.CheckpointBucket; bucket != "" {
+		store, err := template.NewS3Store(ctx, cfg.S3.Region, bucket)
+		return store, "s3:" + cfg.S3.Region + "/" + bucket + "/" + cfg.Checkpoints.Prefix, err
+	}
+	if cfg.Blob.Account == "" {
+		return nil, "", nil
+	}
+	store, err = template.NewAzureBlobStore(cfg.Blob.Account, cfg.Blob.Key, cfg.Checkpoints.Container)
+	return store, "azure-blob:" + cfg.Blob.Account + "/" + cfg.Checkpoints.Container + "/" + cfg.Checkpoints.Prefix, err
 }

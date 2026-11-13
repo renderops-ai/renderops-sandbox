@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/renderops-ai/renderops-sandbox/shared/sandboximage"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/checkpoint"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/template"
 )
@@ -22,16 +22,20 @@ type rootfsCatalog struct {
 	mu      sync.Mutex
 	byPath  map[string]checkpoint.ImageRef
 	hashing map[string]bool
+	failed  map[string]bool                   // hashing failed: not retried
 	hash    func(path string) (string, error) // test seam; template.SHA256File
 
-	// fetch downloads a pinned image's rootfs from Blob; nil without Blob.
-	fetch func(ctx context.Context, img extraImage) (string, error)
+	// fetch downloads an image version's rootfs from the asset store; nil
+	// without one. publish stores one there (rootfs-release/<image>/<version>/).
+	fetch   func(ctx context.Context, img extraImage) (string, error)
+	publish func(ctx context.Context, img extraImage, path string) error
 }
 
 func newRootfsCatalog() *rootfsCatalog {
 	return &rootfsCatalog{
 		byPath:  map[string]checkpoint.ImageRef{},
 		hashing: map[string]bool{},
+		failed:  map[string]bool{},
 		hash:    template.SHA256File,
 	}
 }
@@ -55,7 +59,7 @@ func (c *rootfsCatalog) ref(image, path string) checkpoint.ImageRef {
 		return ref
 	}
 	ref := checkpoint.ImageRef{Name: image, Version: versionFromPath(image, path)}
-	if !c.hashing[path] {
+	if !c.hashing[path] && !c.failed[path] {
 		c.hashing[path] = true
 		go c.hashInBackground(path, ref)
 	}
@@ -68,6 +72,7 @@ func (c *rootfsCatalog) hashInBackground(path string, ref checkpoint.ImageRef) {
 	defer c.mu.Unlock()
 	delete(c.hashing, path)
 	if err != nil {
+		c.failed[path] = true
 		slog.Warn("hash rootfs failed; its checkpoints cannot move to another worker", "path", path, "err", err)
 		return
 	}
@@ -91,12 +96,11 @@ func (c *rootfsCatalog) ensure(ctx context.Context, ref checkpoint.ImageRef) (st
 	fetch := c.fetch
 	c.mu.Unlock()
 
-	if ref.Name == sandboximage.Default || ref.Version == "" {
-		// The default image's versions are not in Blob.
-		return "", fmt.Errorf("rootfs %s %s (sha256 %s) is not on this worker", ref.Name, ref.Version, ref.SHA256)
+	if ref.Version == "" {
+		return "", fmt.Errorf("rootfs %s (sha256 %s) is not on this worker and has no version to fetch", ref.Name, ref.SHA256)
 	}
 	if fetch == nil {
-		return "", fmt.Errorf("rootfs %s %s is not on this worker and Blob is not configured", ref.Name, ref.Version)
+		return "", fmt.Errorf("rootfs %s %s is not on this worker and no asset store is configured", ref.Name, ref.Version)
 	}
 	path, err := fetch(ctx, extraImage{Name: ref.Name, Version: ref.Version, SHA256: ref.SHA256})
 	if err != nil {
@@ -104,6 +108,60 @@ func (c *rootfsCatalog) ensure(ctx context.Context, ref checkpoint.ImageRef) (st
 	}
 	c.add(path, ref)
 	return path, nil
+}
+
+// published is a rootfs this worker serves, for publishAll.
+type published struct {
+	image, path string
+}
+
+// publishAll stores each rootfs this worker serves in the asset store, unless
+// it is there already, one after another: the default image's (Alpine, which
+// only reaches workers with their deploy) and each pinned image's. Another
+// worker can then fetch any version a sandbox runs on to adopt it, and a new
+// asset store fills itself from the workers. Runs in the background.
+func (c *rootfsCatalog) publishAll(ctx context.Context, rootfs []published) {
+	if c.publish == nil {
+		return
+	}
+	for _, r := range rootfs {
+		logger := slog.With("image", r.image, "path", r.path)
+		ref, ok := c.waitForChecksum(ctx, r.image, r.path)
+		if !ok {
+			logger.Warn("rootfs has no checksum; not publishing it")
+			continue
+		}
+		if ref.Version == "" {
+			logger.Warn("rootfs has no version in its name; not publishing it")
+			continue
+		}
+		if err := c.publish(ctx, extraImage{Name: ref.Name, Version: ref.Version, SHA256: ref.SHA256}, r.path); err != nil {
+			logger.Warn("publish rootfs to the asset store failed; workers without this version cannot adopt its sandboxes",
+				"version", ref.Version, "err", err)
+		}
+	}
+}
+
+// waitForChecksum returns path's ref once its checksum is known, hashing it
+// if nobody is. false: hashing failed or ctx ended.
+func (c *rootfsCatalog) waitForChecksum(ctx context.Context, image, path string) (checkpoint.ImageRef, bool) {
+	for {
+		ref := c.ref(image, path) // starts hashing if needed
+		if ref.SHA256 != "" {
+			return ref, true
+		}
+		c.mu.Lock()
+		failed := c.failed[path]
+		c.mu.Unlock()
+		if failed {
+			return checkpoint.ImageRef{}, false // logged by the hash
+		}
+		select {
+		case <-ctx.Done():
+			return checkpoint.ImageRef{}, false
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // versionFromPath reads the version from the rootfs layouts the worker uses:

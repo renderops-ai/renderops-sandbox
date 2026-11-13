@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/sandboximage"
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
@@ -22,7 +23,7 @@ import (
 )
 
 // Images served next to the default Alpine image. Each is a rootfs built by the
-// "Agents image" workflow and stored in Blob as
+// "Agents image" workflow and stored in the asset store (S3 or Blob) as
 //
 //	rootfs-release/<image>/<version>/rootfs.ext4   (gzip, read via CompressedStore)
 //
@@ -120,7 +121,7 @@ func pinnedImages(ctx context.Context, cfg *workerconfig.Config, baseCfg firecra
 		slog.Warn("extra images need TEMPLATE_SOURCE=build; not serving them", "count", len(pinned))
 		return nil
 	}
-	baseStore, err := blobStore(cfg.Blob)
+	baseStore, err := AssetStore(ctx, cfg)
 	if err != nil {
 		slog.Error("extra images disabled", "err", err)
 		return nil
@@ -208,6 +209,35 @@ func fetchImageRootfs(ctx context.Context, store template.ArtifactStore, dir str
 		return "", fmt.Errorf("install rootfs: %w", err)
 	}
 	return path, nil
+}
+
+// publishImageRootfs stores the rootfs at path as img's release in the
+// asset store (gzip, read via CompressedStore), with a SHA256SUMS like the
+// image workflow writes. A release already there is left as it is: versions
+// are immutable.
+func publishImageRootfs(ctx context.Context, store template.ArtifactStore, img extraImage, path string) error {
+	prefix := fmt.Sprintf("rootfs-release/%s/%s/", img.Name, img.Version)
+	if _, exists, err := store.Stat(ctx, prefix+"rootfs.ext4"); err != nil {
+		return fmt.Errorf("check %srootfs.ext4: %w", prefix, err)
+	} else if exists {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open rootfs: %w", err)
+	}
+	defer f.Close()
+	start := time.Now()
+	if err := template.NewCompressedStore(store).Put(ctx, prefix+"rootfs.ext4", f); err != nil {
+		return fmt.Errorf("upload %srootfs.ext4: %w", prefix, err)
+	}
+	sums := fmt.Sprintf("%s  rootfs.ext4\n", img.SHA256)
+	if err := store.Put(ctx, prefix+"SHA256SUMS", strings.NewReader(sums)); err != nil {
+		return fmt.Errorf("upload %sSHA256SUMS: %w", prefix, err)
+	}
+	slog.Info("published image rootfs", "image", img.Name, "version", img.Version, "sha256", img.SHA256,
+		"ms", time.Since(start).Milliseconds())
+	return nil
 }
 
 // writeSparse copies r into f, seeking over all-zero blocks so a mostly empty

@@ -52,17 +52,21 @@ type image struct {
 // cold-boot.
 func Build(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig, slotCount int) (*Images, error) {
 	out := &Images{pools: map[string]*firecracker.VMPool{}, templates: map[string]*firecracker.SnapshotTemplate{}, rootfs: newRootfsCatalog()}
-	if store, err := blobStore(cfg.Blob); err == nil {
+	if store, err := AssetStore(ctx, cfg); err == nil {
 		compressed := template.NewCompressedStore(store)
 		imagesDir := cfg.ImagesDir()
 		out.rootfs.fetch = func(ctx context.Context, img extraImage) (string, error) {
 			return fetchImageRootfs(ctx, compressed, imagesDir, img)
+		}
+		out.rootfs.publish = func(ctx context.Context, img extraImage, path string) error {
+			return publishImageRootfs(ctx, store, img, path)
 		}
 	}
 
 	def := defaultImage(cfg, baseCfg)
 	// Hash the default rootfs now, so checkpoints record it from the start.
 	out.rootfs.ref(def.name, def.config.RootfsPath)
+	serving := []published{{image: def.name, path: def.config.RootfsPath}}
 	var templates map[string]*firecracker.SnapshotTemplate
 	if cfg.Images.TemplateSource == "prebuilt" {
 		var err error
@@ -81,9 +85,12 @@ func Build(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker
 		}
 		out.add(img, templates, vmManager, slotCount)
 		out.rootfs.add(img.config.RootfsPath, checkpoint.ImageRef{Name: img.name, Version: img.version, SHA256: img.sha256})
+		serving = append(serving, published{image: img.name, path: img.config.RootfsPath})
 		slog.Info("image ready", "image", img.name, "version", img.version, "rootfs", img.config.RootfsPath, "sizes", len(img.sizes))
 	}
 	sort.Strings(out.names)
+	// Every rootfs served here goes to the asset store, for other workers.
+	go out.rootfs.publishAll(context.WithoutCancel(ctx), serving)
 	return out, nil
 }
 

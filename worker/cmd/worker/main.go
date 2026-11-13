@@ -398,12 +398,12 @@ func main() {
 	)
 	sessionMgr.SetExitHook(onExit)
 	var runtimeClass, checkpointStore string
-	if account := cfg.Blob.Account; account != "" && cfg.Checkpoints.Enabled {
-		store, err := template.NewAzureBlobStore(account, cfg.Blob.Key, cfg.Checkpoints.Container)
-		if err != nil {
-			slog.Error("configure durable sandbox checkpoints", "err", err)
-			os.Exit(1)
-		}
+	checkpointObjects, checkpointLabel, err := content.CheckpointStore(context.Background(), cfg)
+	if err != nil {
+		slog.Error("configure durable sandbox checkpoints", "err", err)
+		os.Exit(1)
+	}
+	if store := checkpointObjects; store != nil {
 		writer, err := checkpoint.NewWriter(store, cfg.Checkpoints.Prefix)
 		if err != nil {
 			slog.Error("configure durable sandbox checkpoint writer", "err", err)
@@ -419,9 +419,9 @@ func main() {
 		// Only with durable checkpoints can a paused sandbox move between
 		// workers: those of the same runtime class sharing this store.
 		runtimeClass = template.RuntimeClass(cfg.FirecrackerBinary)
-		checkpointStore = "azure-blob:" + account + "/" + cfg.Checkpoints.Container + "/" + cfg.Checkpoints.Prefix
+		checkpointStore = checkpointLabel
 		sessionMgr.SetRuntimeClass(runtimeClass)
-		slog.Info("durable sandbox checkpoints enabled", "container", cfg.Checkpoints.Container,
+		slog.Info("durable sandbox checkpoints enabled",
 			"runtime_class", runtimeClass, "checkpoint_store", checkpointStore)
 	} else {
 		slog.Warn("durable sandbox checkpoints disabled; paused state remains worker-local")

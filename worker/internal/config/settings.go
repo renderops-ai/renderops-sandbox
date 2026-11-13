@@ -68,9 +68,17 @@ type Blob struct {
 	Container string // BLOB_CONTAINER_NAME
 }
 
-// Checkpoints are durable copies of paused sandboxes in Blob.
+// S3 is the AWS storage an AWS worker uses instead of Blob. Credentials come
+// from the instance role, never the environment.
+type S3 struct {
+	Region           string // S3_REGION (default us-east-1)
+	AssetsBucket     string // S3_ASSETS_BUCKET: images and templates; "" = Blob
+	CheckpointBucket string // S3_CHECKPOINT_BUCKET: paused sandboxes; "" = Blob
+}
+
+// Checkpoints are durable copies of paused sandboxes, in S3 or Blob.
 type Checkpoints struct {
-	Enabled   bool   // SANDBOX_CHECKPOINTS_ENABLED: on unless "false" (and only with Blob)
+	Enabled   bool   // SANDBOX_CHECKPOINTS_ENABLED: on unless "false" (and only with S3 or Blob)
 	Container string // SANDBOX_CHECKPOINT_CONTAINER_NAME (default: BLOB_CONTAINER_NAME)
 	Prefix    string // SANDBOX_CHECKPOINT_PREFIX
 }
@@ -180,6 +188,11 @@ func load(getenv func(string) string) *Config {
 			Key:       r.str("BLOB_SECRET_KEY", ""),
 			Container: r.str("BLOB_CONTAINER_NAME", ""),
 		},
+		S3: S3{
+			Region:           r.str("S3_REGION", "us-east-1"),
+			AssetsBucket:     r.str("S3_ASSETS_BUCKET", ""),
+			CheckpointBucket: r.str("S3_CHECKPOINT_BUCKET", ""),
+		},
 		Sessions: Sessions{
 			MaxTerminals:   r.positive("WORKER_MAX_TERMINALS_PER_SANDBOX", 8),
 			AgentBusyGrace: r.duration("AGENT_BUSY_GRACE"),
@@ -238,6 +251,7 @@ func (c *Config) LogAttrs() []any {
 		slog.Group("images", "template_source", c.Images.TemplateSource, "pinned", c.Images.Pinned,
 			"agent_sizes", c.Images.AgentSizes, "dir", c.Images.Dir),
 		slog.Group("blob", "account", c.Blob.Account, "container", c.Blob.Container, "key", isSet(c.Blob.Key)),
+		slog.Group("s3", "region", c.S3.Region, "assets_bucket", c.S3.AssetsBucket, "checkpoint_bucket", c.S3.CheckpointBucket),
 		slog.Group("checkpoints", "enabled", c.Checkpoints.Enabled, "container", c.Checkpoints.Container, "prefix", c.Checkpoints.Prefix),
 		slog.Group("jail", "mode", orDefault(c.Jail.Mode, "on"), "uid_base", c.Jail.UIDBase),
 		slog.Group("shutdown", "grace_period", c.Shutdown.GracePeriod.String(), "pause_concurrency", c.Shutdown.PauseConcurrency),

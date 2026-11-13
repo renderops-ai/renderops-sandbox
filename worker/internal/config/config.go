@@ -33,6 +33,7 @@ type Config struct {
 	Identity    Identity
 	Images      Images
 	Blob        Blob
+	S3          S3
 	Checkpoints Checkpoints
 	Sessions    Sessions
 	Services    Services

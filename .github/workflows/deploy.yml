@@ -773,9 +773,11 @@ jobs:
           WORKER_MAX_TERMINALS_PER_SANDBOX: ${{ vars.WORKER_MAX_TERMINALS_PER_SANDBOX || '8' }}
           # The AWS control plane's API on its private IP (http://10.0.1.185:8081).
           CONTROL_PLANE_INTERNAL_URL: ${{ vars.AWS_CONTROL_PLANE_INTERNAL_URL }}
-          BLOB_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
-          BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
-          BLOB_SECRET_KEY: ${{ secrets.BLOB_SECRET_KEY }}
+          # Images, templates and paused sandboxes live in S3, reached through
+          # the worker's instance role: no storage key on the worker.
+          S3_REGION: us-east-1
+          S3_ASSETS_BUCKET: ${{ vars.AWS_S3_ASSETS_BUCKET || 'spawn-dev-assets-us-east-1' }}
+          S3_CHECKPOINT_BUCKET: ${{ vars.AWS_S3_CHECKPOINT_BUCKET || 'spawn-dev-checkpoints-us-east-1' }}
           ROOTFS_VERSION: ${{ github.sha }}
           # Templates are rebuilt on start, on local NVMe; wait up to 15 minutes.
           WORKER_HEALTH_ATTEMPTS: '450'
