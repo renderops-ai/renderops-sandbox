@@ -119,6 +119,27 @@ func (c *Client) Resume(ctx context.Context, id string) error {
 	return err
 }
 
+// Adopt resumes a sandbox that was paused on another worker, from its durable
+// checkpoint.
+func (c *Client) Adopt(ctx context.Context, id string, adoption plane.Adoption) error {
+	_, err := invoke(ctx, c, LifecycleTimeout, func(ctx context.Context) (*workerv1.ResumeSandboxResponse, error) {
+		return c.api.ResumeSandbox(ctx, &workerv1.ResumeSandboxRequest{SandboxId: id, Adopt: &workerv1.AdoptSandbox{
+			UserId:          adoption.UserID,
+			Image:           adoption.Image,
+			BillingModel:    adoption.BillingModel,
+			Vcpus:           int32(adoption.VCPUs),
+			MemoryMb:        int32(adoption.MemoryMB),
+			DiskGb:          int32(adoption.DiskGB),
+			Internet:        adoption.Internet,
+			IdleTimeoutS:    int32(adoption.IdleTimeoutS),
+			CreatedAtUnixMs: adoption.CreatedAt.UnixMilli(),
+			MaxLifetimeS:    int32(adoption.MaxLifetimeS),
+			FromWorkerId:    adoption.FromWorkerID,
+		}})
+	})
+	return err
+}
+
 // Destroy removes the sandbox. The exit reason in ctx (exitreason.With) goes
 // with it.
 func (c *Client) Destroy(ctx context.Context, id string) error {

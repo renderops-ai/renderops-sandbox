@@ -14,8 +14,10 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/shared/sandboximage"
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/cgroup"
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/checkpoint"
 	workerconfig "github.com/renderops-ai/renderops-sandbox/worker/internal/config"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/firecracker"
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/template"
 )
 
 // Images are the images a worker serves, with their templates and pools.
@@ -23,12 +25,14 @@ type Images struct {
 	pools     map[string]*firecracker.VMPool
 	templates map[string]*firecracker.SnapshotTemplate
 	names     []string
+	rootfs    *rootfsCatalog
 }
 
 // image is one image a worker serves.
 type image struct {
 	name    string
-	version string               // pinned images only, for the logs
+	version string               // pinned images only
+	sha256  string               // pinned images only: the rootfs checksum, verified at download
 	config  firecracker.VMConfig // RootfsPath is the image's rootfs
 	sizes   []vmsize.Size
 	// snapshotDir is where the image's template at a size is written.
@@ -47,9 +51,18 @@ type image struct {
 // (TEMPLATE_SOURCE=prebuilt) can't be loaded: production must not silently
 // cold-boot.
 func Build(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker.FireCrackerManager, baseCfg firecracker.VMConfig, slotCount int) (*Images, error) {
-	out := &Images{pools: map[string]*firecracker.VMPool{}, templates: map[string]*firecracker.SnapshotTemplate{}}
+	out := &Images{pools: map[string]*firecracker.VMPool{}, templates: map[string]*firecracker.SnapshotTemplate{}, rootfs: newRootfsCatalog()}
+	if store, err := blobStore(cfg.Blob); err == nil {
+		compressed := template.NewCompressedStore(store)
+		imagesDir := cfg.ImagesDir()
+		out.rootfs.fetch = func(ctx context.Context, img extraImage) (string, error) {
+			return fetchImageRootfs(ctx, compressed, imagesDir, img)
+		}
+	}
 
 	def := defaultImage(cfg, baseCfg)
+	// Hash the default rootfs now, so checkpoints record it from the start.
+	out.rootfs.ref(def.name, def.config.RootfsPath)
 	var templates map[string]*firecracker.SnapshotTemplate
 	if cfg.Images.TemplateSource == "prebuilt" {
 		var err error
@@ -67,6 +80,7 @@ func Build(ctx context.Context, cfg *workerconfig.Config, vmManager *firecracker
 			continue
 		}
 		out.add(img, templates, vmManager, slotCount)
+		out.rootfs.add(img.config.RootfsPath, checkpoint.ImageRef{Name: img.name, Version: img.version, SHA256: img.sha256})
 		slog.Info("image ready", "image", img.name, "version", img.version, "rootfs", img.config.RootfsPath, "sizes", len(img.sizes))
 	}
 	sort.Strings(out.names)

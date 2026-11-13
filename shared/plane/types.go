@@ -77,6 +77,25 @@ type CreateRequest struct {
 	MaxLifetimeS int               `json:"max_lifetime_s,omitempty"`
 }
 
+// Adoption is what the database knows about a paused sandbox moving to another
+// worker; the new worker reads the rest (environment, exact rootfs) from the
+// sandbox's durable checkpoint.
+type Adoption struct {
+	UserID       string
+	Image        string
+	BillingModel string
+	VCPUs        int
+	MemoryMB     int
+	DiskGB       int
+	Internet     bool
+	IdleTimeoutS int
+	// CreatedAt and MaxLifetimeS (0: no limit) keep the sandbox's lifetime
+	// from restarting on the new worker.
+	CreatedAt    time.Time
+	MaxLifetimeS int
+	FromWorkerID string
+}
+
 // CreateResponse is the agent's reply after booting a sandbox.
 type CreateResponse struct {
 	SandboxID string `json:"sandbox_id"`

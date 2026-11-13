@@ -2,11 +2,13 @@ package session
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/sandboximage"
 	"github.com/renderops-ai/renderops-sandbox/shared/vmsize"
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/checkpoint"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/firecracker"
 )
 
@@ -112,4 +114,12 @@ func TestPauseNeedsOnlyTheSandboxsOwnTemplate(t *testing.T) {
 	if sess.VsockPathAtPause != "/debian/vsock.sock" || sess.TapNameAtPause != "tap0" {
 		t.Fatalf("restore paths = %q, %q; want the sandbox's own template's", sess.VsockPathAtPause, sess.TapNameAtPause)
 	}
+}
+
+func (oneTemplateImages) RootfsRef(image, _ string) checkpoint.ImageRef {
+	return checkpoint.ImageRef{Name: image}
+}
+
+func (oneTemplateImages) EnsureRootfs(context.Context, checkpoint.ImageRef) (string, error) {
+	return "", errors.New("no rootfs in this test")
 }

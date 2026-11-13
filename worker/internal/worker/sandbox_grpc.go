@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/exitreason"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
@@ -108,7 +109,26 @@ func (s *SandboxGRPCServer) ResumeSandbox(ctx context.Context, request *workerv1
 	if err := requireSandboxID(request.GetSandboxId()); err != nil {
 		return nil, err
 	}
-	if err := s.ops.resumeSandbox(ctx, request.GetSandboxId()); err != nil {
+	resume := func() error { return s.ops.resumeSandbox(ctx, request.GetSandboxId()) }
+	if adopt := request.GetAdopt(); adopt != nil {
+		adoption := plane.Adoption{
+			UserID:       adopt.GetUserId(),
+			Image:        adopt.GetImage(),
+			BillingModel: adopt.GetBillingModel(),
+			VCPUs:        int(adopt.GetVcpus()),
+			MemoryMB:     int(adopt.GetMemoryMb()),
+			DiskGB:       int(adopt.GetDiskGb()),
+			Internet:     adopt.GetInternet(),
+			IdleTimeoutS: int(adopt.GetIdleTimeoutS()),
+			MaxLifetimeS: int(adopt.GetMaxLifetimeS()),
+			FromWorkerID: adopt.GetFromWorkerId(),
+		}
+		if ms := adopt.GetCreatedAtUnixMs(); ms > 0 {
+			adoption.CreatedAt = time.UnixMilli(ms)
+		}
+		resume = func() error { return s.ops.adoptSandbox(ctx, request.GetSandboxId(), adoption) }
+	}
+	if err := resume(); err != nil {
 		return nil, sandboxStatus(err)
 	}
 	return &workerv1.ResumeSandboxResponse{}, nil

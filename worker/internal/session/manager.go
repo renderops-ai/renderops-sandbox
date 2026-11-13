@@ -75,6 +75,8 @@ type CheckpointDeleter interface {
 
 type CheckpointReader interface {
 	Restore(context.Context, string, string, checkpoint.RestorePaths) (checkpoint.RestoreResult, error)
+	// Describe reads a checkpoint's metadata without downloading it.
+	Describe(ctx context.Context, sandboxID, manifestKey string) (checkpoint.Description, error)
 }
 
 type Manager struct {
@@ -107,6 +109,7 @@ type Manager struct {
 	agentBusyGrace   atomic.Int64 // time.Duration; see SetAgentBusyGrace
 	checkpoints      CheckpointWriter
 	checkpointReader CheckpointReader
+	runtimeClass     string // see SetRuntimeClass
 
 	// Lost sandboxes (see lost.go).
 	lostMu       sync.Mutex
@@ -214,7 +217,9 @@ func (m *Manager) meterTicker() {
 // the same bucket is safe because ingestion persists the maximum observed total.
 // Callers that already hold sess.mu may call this directly.
 func (m *Manager) meterSession(sess *Session, state SessionState, now time.Time) {
-	if m.onMeter == nil || sess == nil || sess.UserID == "" {
+	// A lost (or dropped) session uses nothing more; metering it after its
+	// last-meter time is forgotten would charge from its creation.
+	if m.onMeter == nil || sess == nil || sess.UserID == "" || state == StateLost {
 		return
 	}
 	m.meterMu.Lock()
@@ -836,12 +841,10 @@ func (m *Manager) Destroy(ctx context.Context, sessionID string) error {
 
 	if sess.State == StatePaused {
 		m.cleanupPausedFiles(sess)
-		m.purgeCheckpoints(sessionID)
 		m.persistManifest()
-		if err := m.notifyExit(sess, exitreason.From(ctx)); err != nil {
+		if err := m.finishDestroy(ctx, sess); err != nil {
 			return err
 		}
-		m.forgetMeter(sessionID)
 		slog.Info("paused session destroyed", "session_id", sessionID)
 		return nil
 	}
@@ -878,13 +881,29 @@ func (m *Manager) Destroy(ctx context.Context, sessionID string) error {
 	// A sandbox paused and resumed earlier still has its memory file locally and
 	// checkpoints in Blob.
 	m.removePauseDirs(sessionID)
-	m.purgeCheckpoints(sessionID)
-
-	if err := m.notifyExit(sess, exitreason.From(ctx)); err != nil {
+	if err := m.finishDestroy(ctx, sess); err != nil {
 		return err
 	}
-	m.forgetMeter(sessionID)
 	slog.Info("session destroyed", "session_id", sessionID)
+	return nil
+}
+
+// finishDestroy reports a destroyed session and deletes its durable
+// checkpoints, unless the orchestrator says the sandbox is placed on another
+// worker: it moved, and the checkpoints are the new worker's.
+func (m *Manager) finishDestroy(ctx context.Context, sess *Session) error {
+	err := m.notifyExit(sess, exitreason.From(ctx))
+	if errors.Is(err, ErrNotOwner) {
+		slog.Warn("destroyed a copy of a sandbox placed on another worker; its checkpoints stay",
+			"session_id", sess.ID, "err", err)
+		m.forgetMeter(sess.ID)
+		return nil
+	}
+	m.purgeCheckpoints(sess.ID)
+	if err != nil {
+		return err
+	}
+	m.forgetMeter(sess.ID)
 	return nil
 }
 
@@ -1035,6 +1054,9 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 			SnapshotPath:     snapPath,
 			MemoryPath:       memPath,
 			WritableDiskPath: sess.WritableDiskPath,
+			Env:              sess.Env,
+			Image:            m.images.RootfsRef(sess.Image, sess.RootfsPathAtPause),
+			RuntimeClass:     m.runtimeClass,
 		})
 		if err != nil {
 			return m.rollbackFailedCheckpoint(ctx, sess, vmID, snapPath, memPath, err)
@@ -1110,6 +1132,12 @@ func (m *Manager) Resume(ctx context.Context, sessionID string) error {
 
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	return m.resumeLocked(ctx, sess)
+}
+
+// resumeLocked is Resume with sess.mu held.
+func (m *Manager) resumeLocked(ctx context.Context, sess *Session) error {
+	sessionID := sess.ID
 	if sess.State == StateLost {
 		return m.missingErr(sessionID)
 	}
@@ -1247,6 +1275,9 @@ func (m *Manager) Resume(ctx context.Context, sessionID string) error {
 
 	m.persistManifest()
 	if err := m.notifyState(sess, "active"); err != nil {
+		if errors.Is(err, ErrNotOwner) && m.DurableCheckpoints() {
+			m.stopUntrackedLocked(ctx, sess)
+		}
 		return err
 	}
 	// Per-phase timing (cumulative ms from t0) to locate slow resumes, esp. cold restore
@@ -1301,10 +1332,22 @@ func (m *Manager) hydrateCheckpoint(ctx context.Context, sess *Session) error {
 			}
 		}
 	}
+	// The checkpoint names the rootfs path on the worker that took it. Another
+	// worker (or this one, after cleaning up an old version) finds or fetches
+	// the same rootfs by its checksum.
+	rootfsPath := result.Resume.RootfsPath
+	if image := result.Description.Image; !fileExists(rootfsPath) && image != nil && image.SHA256 != "" {
+		local, err := m.images.EnsureRootfs(ctx, *image)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("checkpoint rootfs: %w", err)
+		}
+		rootfsPath = local
+	}
 	sess.SnapPath = paths.Snapshot
 	sess.MemPath = paths.Memory
 	sess.WritableDiskPath = paths.WritableDisk
-	sess.RootfsPathAtPause = result.Resume.RootfsPath
+	sess.RootfsPathAtPause = rootfsPath
 	sess.VsockPathAtPause = result.Resume.VsockPath
 	sess.TapNameAtPause = result.Resume.TapName
 	sess.CheckpointRef = result.ManifestKey
@@ -1555,6 +1598,7 @@ func (m *Manager) reapOnce(ctx context.Context, now time.Time) {
 		action := reapActionFor(sess, now)
 		reason := reapExitReason(sess, now)
 		sessionID := sess.ID
+		paused := sess.State == StatePaused
 		sess.mu.Unlock()
 
 		switch action {
@@ -1566,6 +1610,13 @@ func (m *Manager) reapOnce(ctx context.Context, now time.Time) {
 				slog.Error("reaper auto-pause failed", "session_id", sessionID, "err", err)
 			}
 		case reapDestroy:
+			if paused {
+				// It may have moved to another worker meanwhile: see expirePaused.
+				if err := m.expirePaused(exitreason.With(ctx, reason), sessionID); err != nil {
+					slog.Error("reaper expiry of paused session failed; will retry", "session_id", sessionID, "err", err)
+				}
+				continue
+			}
 			if err := m.Destroy(exitreason.With(ctx, reason), sessionID); err != nil {
 				slog.Error("reaper destroy failed", "session_id", sessionID, "err", err)
 			}

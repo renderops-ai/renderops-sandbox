@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/renderops-ai/renderops-sandbox/shared/exitreason"
+	"log/slog"
 	"time"
+
+	"github.com/renderops-ai/renderops-sandbox/shared/exitreason"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/orchestrator"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // bestOfKSampleSize bounds scheduler work while avoiding the load imbalance of
@@ -69,13 +72,45 @@ func (c *Client) ListStuckDestroys(ctx context.Context, olderThan time.Duration,
 }
 
 func (c *Client) RegisterWorker(ctx context.Context, worker orchestrator.WorkerRegistration, heartbeatAt time.Time) error {
+	err := c.registerWorker(ctx, worker, heartbeatAt, true)
+	if isUndefinedColumn(err) {
+		// The platform migration adding runtime_class (0032) hasn't run yet: the
+		// worker still registers, and its sandboxes don't move until it has.
+		slog.Warn("worker_hosts has no runtime_class yet; registering without it",
+			"worker_id", worker.ID, "err", err)
+		err = c.registerWorker(ctx, worker, heartbeatAt, false)
+	}
+	if err != nil {
+		return fmt.Errorf("register worker %s: %w", worker.ID, err)
+	}
+	return nil
+}
+
+func (c *Client) registerWorker(ctx context.Context, worker orchestrator.WorkerRegistration, heartbeatAt time.Time, withRuntime bool) error {
+	columns, values, updates := "", "", ""
+	args := []any{
+		worker.ID,
+		worker.Endpoint,
+		worker.Pool,
+		worker.AllocatableVCPUs,
+		worker.AllocatableMemoryMB,
+		worker.AllocatableDiskGB,
+		worker.MaxSandboxes,
+		worker.SupportedImages,
+		heartbeatAt,
+	}
+	if withRuntime {
+		columns, values = ", runtime_class, checkpoint_store", ",$10,$11"
+		updates = ", runtime_class=EXCLUDED.runtime_class, checkpoint_store=EXCLUDED.checkpoint_store"
+		args = append(args, worker.RuntimeClass, worker.CheckpointStore)
+	}
 	_, err := c.pool.Exec(ctx, `
 		INSERT INTO worker_hosts (
 			id, endpoint, pool, status, draining,
 			allocatable_vcpus, allocatable_memory_mb, allocatable_disk_gb,
-			max_sandboxes, supported_images, last_heartbeat_at, updated_at
+			max_sandboxes, supported_images, last_heartbeat_at, updated_at`+columns+`
 		)
-		VALUES ($1,$2,$3,'active',false,$4,$5,$6,$7,$8,$9,now())
+		VALUES ($1,$2,$3,'active',false,$4,$5,$6,$7,$8,$9,now()`+values+`)
 		ON CONFLICT (id) DO UPDATE SET
 			endpoint=EXCLUDED.endpoint,
 			pool=EXCLUDED.pool,
@@ -87,21 +122,17 @@ func (c *Client) RegisterWorker(ctx context.Context, worker orchestrator.WorkerR
 			max_sandboxes=EXCLUDED.max_sandboxes,
 			supported_images=EXCLUDED.supported_images,
 			last_heartbeat_at=EXCLUDED.last_heartbeat_at,
-			updated_at=now()`,
-		worker.ID,
-		worker.Endpoint,
-		worker.Pool,
-		worker.AllocatableVCPUs,
-		worker.AllocatableMemoryMB,
-		worker.AllocatableDiskGB,
-		worker.MaxSandboxes,
-		worker.SupportedImages,
-		heartbeatAt,
+			updated_at=now()`+updates,
+		args...,
 	)
-	if err != nil {
-		return fmt.Errorf("register worker %s: %w", worker.ID, err)
-	}
-	return nil
+	return err
+}
+
+// isUndefinedColumn reports a query naming a column the database doesn't
+// have yet (SQLSTATE 42703): a platform migration that hasn't run.
+func isUndefinedColumn(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42703"
 }
 
 func (c *Client) RecordHeartbeat(

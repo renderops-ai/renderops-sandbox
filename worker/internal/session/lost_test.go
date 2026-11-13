@@ -351,3 +351,11 @@ func TestDestroyOfASandboxWhoseVMIsGoneReportsTheExit(t *testing.T) {
 		t.Fatal("the destroyed sandbox is still held")
 	}
 }
+
+func (defaultOnlyImages) RootfsRef(image, _ string) checkpoint.ImageRef {
+	return checkpoint.ImageRef{Name: image}
+}
+
+func (defaultOnlyImages) EnsureRootfs(context.Context, checkpoint.ImageRef) (string, error) {
+	return "", errors.New("no rootfs in this test")
+}

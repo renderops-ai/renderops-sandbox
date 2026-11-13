@@ -43,6 +43,17 @@ type fakeStore struct {
 	stuckAge       time.Duration
 	stuckHealthy   time.Time
 	err            error
+
+	// Moves (see move_test.go).
+	moveTarget   orchestrator.Placement
+	moveErr      error
+	moveFrom     string
+	moveCanceled bool
+	cancelMoveTo string
+	adoption     plane.Adoption
+	adoptionErr  error
+	movedAway    []string
+	movedAsked   []string
 }
 
 func (f *fakeStore) RegisterWorker(_ context.Context, registration orchestrator.WorkerRegistration, at time.Time) error {
@@ -123,6 +134,28 @@ func (f *fakeStore) MarkPlacementLost(_ context.Context, sandboxID, workerID str
 	return true, f.err
 }
 
+func (f *fakeStore) ReserveMove(_ context.Context, _, from string, _ orchestrator.PlacementPolicy, _ time.Time) (orchestrator.Placement, error) {
+	f.moveFrom = from
+	if f.moveErr == nil && f.moveTarget.WorkerID == "" {
+		return orchestrator.Placement{}, orchestrator.ErrNoCapacity
+	}
+	return f.moveTarget, f.moveErr
+}
+
+func (f *fakeStore) CancelMove(_ context.Context, _, to, _ string) error {
+	f.moveCanceled, f.cancelMoveTo = true, to
+	return nil
+}
+
+func (f *fakeStore) Adoption(_ context.Context, _ string) (plane.Adoption, error) {
+	return f.adoption, f.adoptionErr
+}
+
+func (f *fakeStore) ListMovedAway(_ context.Context, _ string, ids []string) ([]string, error) {
+	f.movedAsked = ids
+	return f.movedAway, nil
+}
+
 func (f *fakeStore) ListStuckDestroys(_ context.Context, olderThan time.Duration, healthyAfter time.Time, _ int) ([]string, error) {
 	f.stuckAge, f.stuckHealthy = olderThan, healthyAfter
 	return f.stuck, f.err
@@ -148,6 +181,7 @@ type fakeWorkerClient struct {
 	// destroyCtxErr is the destroy context's error when the call arrived.
 	destroyCtxErr error
 	destroyReason string
+	adopted       *plane.Adoption
 }
 
 func (f *fakeWorkerClient) Create(_ context.Context, request plane.CreateRequest) (plane.CreateResponse, error) {
@@ -162,6 +196,11 @@ func (f *fakeWorkerClient) Pause(_ context.Context, id string) error {
 
 func (f *fakeWorkerClient) Resume(_ context.Context, id string) error {
 	f.resumed = id
+	return f.resumeErr
+}
+
+func (f *fakeWorkerClient) Adopt(_ context.Context, id string, adoption plane.Adoption) error {
+	f.resumed, f.adopted = id, &adoption
 	return f.resumeErr
 }
 

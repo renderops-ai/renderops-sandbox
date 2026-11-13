@@ -149,6 +149,8 @@ func (c *Client) RegisterWorker(ctx context.Context, registration WorkerRegistra
 			AllocatableDiskGb:   int32(registration.AllocatableDiskGB),
 			MaxSandboxes:        int32(registration.MaxSandboxes),
 			SupportedImages:     registration.SupportedImages,
+			RuntimeClass:        registration.RuntimeClass,
+			CheckpointStore:     registration.CheckpointStore,
 		})
 	})
 	return err
@@ -221,7 +223,10 @@ func (c *Client) ReportInventory(ctx context.Context, workerID string, inventory
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	return ReconcileResult{MarkedLost: reconciled.GetMarkedLostSandboxIds()}, nil
+	return ReconcileResult{
+		MarkedLost: reconciled.GetMarkedLostSandboxIds(),
+		Released:   reconciled.GetReleasedSandboxIds(),
+	}, nil
 }
 
 // invoke runs one call (rpc.Invoke) and turns a failure into the errors

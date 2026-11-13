@@ -29,6 +29,7 @@ type Server struct {
 	dialer    namespaceDialer
 	git       gitAccessProxy   // nil until SetGitProxy
 	model     modelAccessProxy // nil until SetModelProxy
+	adopting  keyedMutex       // one adoption decision per sandbox at a time
 }
 
 // NewServer builds a worker server without local admission control. token is

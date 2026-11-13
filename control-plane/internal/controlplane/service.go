@@ -426,8 +426,12 @@ func activePlacement(ctx context.Context, orch placementResumer, sandboxID strin
 	if err := orch.Resume(ctx, sandboxID); err != nil {
 		return orchestrator.Placement{}, fmt.Errorf("resume paused sandbox %s: %w", sandboxID, err)
 	}
-	placement.State = "active"
-	return placement, nil
+	// Read it again: a sandbox whose worker was unavailable resumes on another.
+	resumed, err := orch.Placement(ctx, sandboxID)
+	if err != nil {
+		return orchestrator.Placement{}, fmt.Errorf("resolve resumed sandbox worker: %w", err)
+	}
+	return resumed, nil
 }
 
 // lostReasonReader is the part of the platform database LostSandbox needs.

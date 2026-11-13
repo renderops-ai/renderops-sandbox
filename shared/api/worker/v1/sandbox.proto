@@ -100,6 +100,28 @@ message PauseSandboxResponse {}
 
 message ResumeSandboxRequest {
   string sandbox_id = 1;
+  // Set when the sandbox was paused on another worker: this worker adopts it
+  // from its durable checkpoint.
+  AdoptSandbox adopt = 2;
+}
+
+// AdoptSandbox is what the database knows about a sandbox moving to this
+// worker. The checkpoint adds the rest (environment, exact rootfs).
+message AdoptSandbox {
+  string user_id = 1;
+  string image = 2;
+  string billing_model = 3;
+  int32 vcpus = 4;
+  int32 memory_mb = 5;
+  int32 disk_gb = 6;
+  bool internet = 7;
+  int32 idle_timeout_s = 8;
+  // When the sandbox was created and how long it may live from then (0: no
+  // limit), so its lifetime does not restart on the new worker.
+  int64 created_at_unix_ms = 9;
+  int32 max_lifetime_s = 10;
+  // The worker the sandbox was paused on, for the logs.
+  string from_worker_id = 11;
 }
 
 message ResumeSandboxResponse {}

@@ -25,7 +25,9 @@ import (
 )
 
 const (
-	manifestVersion  = 3 // 3: memory in chunks (MemoryChunks); 2: one memory object
+	// 4: also what a different worker needs to adopt the sandbox (Env, Image,
+	// RuntimeClass); 3: memory in chunks (MemoryChunks); 2: one memory object.
+	manifestVersion  = 4
 	defaultChunkSize = 4 * 1024 * 1024
 )
 
@@ -41,6 +43,19 @@ type Input struct {
 	SnapshotPath     string
 	MemoryPath       string
 	WritableDiskPath string
+	// What another worker needs to adopt the sandbox: its environment, the
+	// exact rootfs it runs on, and the hardware class its memory was saved on.
+	Env          map[string]string
+	Image        ImageRef
+	RuntimeClass string
+}
+
+// ImageRef identifies the exact rootfs a checkpoint was taken on. SHA256 is
+// empty when the worker could not tell, and such a checkpoint cannot move.
+type ImageRef struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
 }
 
 type Resources struct {
@@ -89,6 +104,11 @@ type Manifest struct {
 	// Version 3: guest memory in chunks, same layout as the writable disk. Empty
 	// chunks are left out and unchanged ones reuse the previous generation's objects.
 	MemoryChunks *WritableDisk `json:"memory_chunks,omitempty"`
+	// Version 4: what another worker needs to adopt the sandbox. Env holds the
+	// sandbox's own environment variables, which its memory holds anyway.
+	Env          map[string]string `json:"env,omitempty"`
+	Image        *ImageRef         `json:"image,omitempty"`
+	RuntimeClass string            `json:"runtime_class,omitempty"`
 }
 
 type activePointer struct {
@@ -228,6 +248,12 @@ func (w *Writer) Save(ctx context.Context, in Input) (string, error) {
 		Snapshot:     snapshot,
 		WritableDisk: writable,
 		MemoryChunks: &memory,
+		Env:          in.Env,
+		RuntimeClass: in.RuntimeClass,
+	}
+	if in.Image.Name != "" {
+		image := in.Image
+		manifest.Image = &image
 	}
 	manifestKey := path.Join(base, "manifest.json")
 	if err := w.putJSON(ctx, manifestKey, manifest); err != nil {

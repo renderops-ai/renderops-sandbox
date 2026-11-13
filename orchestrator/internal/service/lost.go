@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/renderops-ai/renderops-sandbox/shared/orchestrator"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 )
@@ -73,8 +75,24 @@ func (s *Service) ReconcileWorker(ctx context.Context, workerID string, inventor
 	var result orchestrator.ReconcileResult
 	var failures []error
 	held := make(map[string]bool, len(inventory.Sandboxes)+len(inventory.Lost))
+	heldIDs := make([]string, 0, len(inventory.Sandboxes))
 	for _, id := range inventory.Sandboxes {
-		held[strings.ToLower(strings.TrimSpace(id))] = true
+		id = strings.ToLower(strings.TrimSpace(id))
+		held[id] = true
+		if _, err := uuid.Parse(id); err == nil {
+			heldIDs = append(heldIDs, id)
+		}
+	}
+	// What the worker holds but another worker now owns: the sandbox moved
+	// while this worker was unavailable. The worker drops its stale copy.
+	released, err := s.store.ListMovedAway(ctx, workerID, heldIDs)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("list sandboxes moved away: %w", err))
+	}
+	result.Released = released
+	for _, id := range released {
+		logOrchestrator(ctx, slog.LevelInfo, "worker told to release a sandbox that moved",
+			"worker_id", workerID, "sandbox_id", id)
 	}
 	for _, lost := range inventory.Lost {
 		id := strings.ToLower(strings.TrimSpace(lost.ID))

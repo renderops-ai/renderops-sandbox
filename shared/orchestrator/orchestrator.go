@@ -32,6 +32,10 @@ type WorkerRegistration struct {
 	AllocatableDiskGB   int
 	MaxSandboxes        int
 	SupportedImages     []string
+	// RuntimeClass and CheckpointStore decide which workers a paused sandbox
+	// can move between: both must match. An empty RuntimeClass takes none.
+	RuntimeClass    string
+	CheckpointStore string
 }
 
 type PlacementRequest struct {
@@ -90,4 +94,7 @@ type PlacedSandbox struct {
 // ReconcileResult is what a reconcile changed.
 type ReconcileResult struct {
 	MarkedLost []string
+	// Released are sandboxes the worker holds that moved to another worker:
+	// it drops its local copy and must not delete their checkpoints.
+	Released []string
 }

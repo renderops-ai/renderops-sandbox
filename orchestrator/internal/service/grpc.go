@@ -130,6 +130,8 @@ func (s *WorkerGRPCServer) RegisterWorker(ctx context.Context, request *orchestr
 		AllocatableDiskGB:   int(request.GetAllocatableDiskGb()),
 		MaxSandboxes:        int(request.GetMaxSandboxes()),
 		SupportedImages:     request.GetSupportedImages(),
+		RuntimeClass:        request.GetRuntimeClass(),
+		CheckpointStore:     request.GetCheckpointStore(),
 	}); err != nil {
 		return nil, orchestratorStatus(err)
 	}
@@ -196,7 +198,10 @@ func (s *WorkerGRPCServer) ReportInventory(ctx context.Context, request *orchest
 	if err != nil {
 		return nil, orchestratorStatus(err)
 	}
-	return &orchestratorv1.ReportInventoryResponse{MarkedLostSandboxIds: result.MarkedLost}, nil
+	return &orchestratorv1.ReportInventoryResponse{
+		MarkedLostSandboxIds: result.MarkedLost,
+		ReleasedSandboxIds:   result.Released,
+	}, nil
 }
 
 // TokenAuth checks each call's token against its service's: the control

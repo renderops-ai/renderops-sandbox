@@ -152,6 +152,7 @@ func pinnedImages(ctx context.Context, cfg *workerconfig.Config, baseCfg firecra
 		images = append(images, image{
 			name:    name,
 			version: p.Version,
+			sha256:  p.SHA256,
 			config:  imageCfg,
 			sizes:   sizes,
 			// On disk, not /dev/shm: these templates are large (4 GB of guest memory).

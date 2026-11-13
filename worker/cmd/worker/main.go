@@ -6,6 +6,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -80,7 +82,15 @@ func workerInventory(mgr *session.Manager) orchestrator.WorkerInventory {
 
 // reportInventory sends the inventory and acknowledges the lost sandboxes the
 // orchestrator received.
-func reportInventory(ctx context.Context, client *orchestrator.Client, workerID string, mgr *session.Manager) error {
+// moves is what lets paused sandboxes move between workers (session/adopt.go).
+type moves struct {
+	runtimeClass    string // empty: no sandbox moves to or from this worker
+	checkpointStore string
+	// release drops the local copies of sandboxes that moved to another worker.
+	release func(sandboxIDs []string)
+}
+
+func reportInventory(ctx context.Context, client *orchestrator.Client, workerID string, mgr *session.Manager, release func([]string)) error {
 	inventory := workerInventory(mgr)
 	result, err := client.ReportInventory(ctx, workerID, inventory)
 	if err != nil {
@@ -95,10 +105,17 @@ func reportInventory(ctx context.Context, client *orchestrator.Client, workerID 
 		slog.Warn("orchestrator marked sandboxes missing from this worker as lost",
 			"worker_id", workerID, "sandbox_ids", result.MarkedLost)
 	}
+	if len(result.Released) > 0 {
+		slog.Info("orchestrator says sandboxes moved to another worker; dropping local copies",
+			"worker_id", workerID, "sandbox_ids", result.Released)
+		if release != nil {
+			release(result.Released)
+		}
+	}
 	return nil
 }
 
-func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Client, identity workerconfig.Identity, allocatableMemoryMB int, maxSessions int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager) {
+func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Client, identity workerconfig.Identity, allocatableMemoryMB int, maxSessions int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager, mv moves) {
 	if client == nil {
 		slog.Warn("ORCHESTRATOR_URL not set; worker registration and heartbeat are disabled")
 		return
@@ -113,6 +130,8 @@ func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Cli
 		AllocatableDiskGB:   currentCapacity.AllocatableDiskGB,
 		MaxSandboxes:        maxSessions,
 		SupportedImages:     supportedImages,
+		RuntimeClass:        mv.runtimeClass,
+		CheckpointStore:     mv.checkpointStore,
 	}
 	if registration.ID == "" ||
 		registration.Endpoint == "" ||
@@ -150,7 +169,7 @@ func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Cli
 				slog.Warn("worker heartbeat failed; registration will be retried", "worker_id", registration.ID, "err", err)
 			}
 			if registered && time.Since(lastInventory) >= inventoryInterval {
-				if err := reportInventory(ctx, client, registration.ID, sessions); err != nil {
+				if err := reportInventory(ctx, client, registration.ID, sessions, mv.release); err != nil {
 					slog.Warn("worker inventory report failed; will retry", "worker_id", registration.ID, "err", err)
 				} else {
 					lastInventory = time.Now()
@@ -353,8 +372,16 @@ func main() {
 			}
 			return orchestrationClient.ReportWorkerState(ctx, workerID, sandboxID, state)
 		}
-		onState = func(id, _ string, state string) error { return reportState(id, state, "") }
-		onExit = func(id, _ string, reason string) error { return reportState(id, "destroyed", reason) }
+		// A report the orchestrator refuses as invalid for this worker means the
+		// sandbox isn't placed here in that state: it moved, or it ended.
+		notOwner := func(err error) error {
+			if errors.Is(err, orchestrator.ErrInvalidState) {
+				return fmt.Errorf("%w: %w", session.ErrNotOwner, err)
+			}
+			return err
+		}
+		onState = func(id, _ string, state string) error { return notOwner(reportState(id, state, "")) }
+		onExit = func(id, _ string, reason string) error { return notOwner(reportState(id, "destroyed", reason)) }
 	}
 
 	// The worker never accesses the DB. Lifecycle events go to the orchestrator;
@@ -370,6 +397,7 @@ func main() {
 		onMeter,
 	)
 	sessionMgr.SetExitHook(onExit)
+	var runtimeClass, checkpointStore string
 	if account := cfg.Blob.Account; account != "" && cfg.Checkpoints.Enabled {
 		store, err := template.NewAzureBlobStore(account, cfg.Blob.Key, cfg.Checkpoints.Container)
 		if err != nil {
@@ -388,7 +416,13 @@ func main() {
 		}
 		sessionMgr.SetCheckpointWriter(writer)
 		sessionMgr.SetCheckpointReader(reader)
-		slog.Info("durable sandbox checkpoints enabled", "container", cfg.Checkpoints.Container)
+		// Only with durable checkpoints can a paused sandbox move between
+		// workers: those of the same runtime class sharing this store.
+		runtimeClass = template.RuntimeClass(cfg.FirecrackerBinary)
+		checkpointStore = "azure-blob:" + account + "/" + cfg.Checkpoints.Container + "/" + cfg.Checkpoints.Prefix
+		sessionMgr.SetRuntimeClass(runtimeClass)
+		slog.Info("durable sandbox checkpoints enabled", "container", cfg.Checkpoints.Container,
+			"runtime_class", runtimeClass, "checkpoint_store", checkpointStore)
 	} else {
 		slog.Warn("durable sandbox checkpoints disabled; paused state remains worker-local")
 	}
@@ -507,7 +541,8 @@ func main() {
 	}()
 
 	registrationCtx, stopRegistration := context.WithCancel(context.Background())
-	startOrchestratorRegistration(registrationCtx, orchestrationClient, cfg.Identity, cfg.Capacity.AllocatableMemoryMB, maxSessions, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr)
+	startOrchestratorRegistration(registrationCtx, orchestrationClient, cfg.Identity, cfg.Capacity.AllocatableMemoryMB, maxSessions, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr,
+		moves{runtimeClass: runtimeClass, checkpointStore: checkpointStore, release: workerServer.ReleaseMoved})
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

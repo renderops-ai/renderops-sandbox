@@ -15,6 +15,9 @@ type fakeOrchestrator struct {
 	placementErr error
 	resumeErr    error
 	calls        []string
+	// afterResume is the placement once a resume succeeds (default: the
+	// same worker, active).
+	afterResume *orchestrator.Placement
 }
 
 func (f *fakeOrchestrator) Placement(_ context.Context, sandboxID string) (orchestrator.Placement, error) {
@@ -24,6 +27,13 @@ func (f *fakeOrchestrator) Placement(_ context.Context, sandboxID string) (orche
 
 func (f *fakeOrchestrator) Resume(_ context.Context, sandboxID string) error {
 	f.calls = append(f.calls, "resume "+sandboxID)
+	if f.resumeErr == nil {
+		if f.afterResume != nil {
+			f.placement = *f.afterResume
+		} else {
+			f.placement.State = "active"
+		}
+	}
 	return f.resumeErr
 }
 
@@ -51,11 +61,30 @@ func TestActivePlacementResumesPausedSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("activePlacement: %v", err)
 	}
-	if got, want := strings.Join(orch.calls, ", "), "placement sandbox-1, resume sandbox-1"; got != want {
+	if got, want := strings.Join(orch.calls, ", "), "placement sandbox-1, resume sandbox-1, placement sandbox-1"; got != want {
 		t.Fatalf("calls = %q, want %q", got, want)
 	}
 	if placement.Endpoint != "http://worker-1:19876" || placement.State != "active" {
 		t.Fatalf("placement = %+v", placement)
+	}
+}
+
+// A sandbox whose worker was unavailable resumes on another one: the command
+// must go there, not to the worker it was paused on.
+func TestActivePlacementFollowsASandboxThatMoved(t *testing.T) {
+	orch := &fakeOrchestrator{
+		placement: orchestrator.Placement{SandboxID: "sandbox-1", WorkerID: "worker-1", Endpoint: "http://worker-1:19876", State: "paused"},
+		afterResume: &orchestrator.Placement{
+			SandboxID: "sandbox-1", WorkerID: "worker-2", Endpoint: "http://worker-2:19876", State: "active",
+		},
+	}
+
+	placement, err := activePlacement(context.Background(), orch, "sandbox-1")
+	if err != nil {
+		t.Fatalf("activePlacement: %v", err)
+	}
+	if placement.WorkerID != "worker-2" || placement.Endpoint != "http://worker-2:19876" {
+		t.Fatalf("placement = %+v, want worker-2", placement)
 	}
 }
 

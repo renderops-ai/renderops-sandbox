@@ -105,6 +105,13 @@ message RegisterWorkerRequest {
   int32 allocatable_disk_gb = 6;
   int32 max_sandboxes = 7;
   repeated string supported_images = 8;
+  // What the worker's memory snapshots are tied to (architecture, CPU model,
+  // Firecracker version). A paused sandbox moves only between workers of the
+  // same class. Empty: the worker takes no sandbox from another worker.
+  string runtime_class = 9;
+  // Where the worker keeps durable checkpoints (store/container/prefix, no
+  // secrets). A sandbox moves only between workers sharing it.
+  string checkpoint_store = 10;
 }
 
 message RegisterWorkerResponse {}
@@ -179,6 +186,9 @@ message ReportInventoryRequest {
 message ReportInventoryResponse {
   // Placed sandboxes the worker did not hold, now marked lost.
   repeated string marked_lost_sandbox_ids = 1;
+  // Sandboxes the worker holds that moved to another worker. The worker drops
+  // its local copy and never deletes their checkpoints, which the new worker owns.
+  repeated string released_sandbox_ids = 2;
 }
 
 enum OrchestratorErrorReason {

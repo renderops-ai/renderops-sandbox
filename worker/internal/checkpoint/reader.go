@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,6 +30,34 @@ type RestoreResult struct {
 	Resources   Resources
 	Resume      ResumeMetadata
 	Paths       RestorePaths
+	Description Description
+}
+
+// Description is a checkpoint's metadata, read without downloading its artifacts.
+type Description struct {
+	ManifestKey string
+	Version     int
+	Resources   Resources
+	Resume      ResumeMetadata
+	// Version 4 and later; empty before.
+	Env          map[string]string
+	Image        *ImageRef
+	RuntimeClass string
+}
+
+// Adoptable reports whether another worker has what it needs to adopt the
+// sandbox from this checkpoint: the exact rootfs and the hardware class.
+func (d Description) Adoptable() error {
+	if d.Version < 4 {
+		return fmt.Errorf("checkpoint version %d predates adoption", d.Version)
+	}
+	if d.Image == nil || d.Image.Name == "" || d.Image.SHA256 == "" {
+		return errors.New("checkpoint does not record its exact rootfs")
+	}
+	if d.RuntimeClass == "" {
+		return errors.New("checkpoint does not record its runtime class")
+	}
+	return nil
 }
 
 type legacyManifest struct {
@@ -59,65 +88,97 @@ func NewReader(store template.ArtifactStore, prefix string) (*Reader, error) {
 	return &Reader{store: store, prefix: prefix}, nil
 }
 
-// Restore downloads either manifestKey or the sandbox's active generation when the key
-// is empty. Artifacts are verified in temporary files before replacing destination files.
-func (r *Reader) Restore(ctx context.Context, sandboxID, manifestKey string, dst RestorePaths) (RestoreResult, error) {
+// Describe reads either manifestKey or the sandbox's active generation when the
+// key is empty, without downloading any artifact.
+func (r *Reader) Describe(ctx context.Context, sandboxID, manifestKey string) (Description, error) {
+	description, _, err := r.describe(ctx, sandboxID, manifestKey)
+	return description, err
+}
+
+func (r *Reader) describe(ctx context.Context, sandboxID, manifestKey string) (Description, []byte, error) {
 	if _, err := uuid.Parse(sandboxID); err != nil {
-		return RestoreResult{}, fmt.Errorf("invalid sandbox id %q: %w", sandboxID, err)
-	}
-	if dst.Snapshot == "" || dst.Memory == "" || dst.WritableDisk == "" {
-		return RestoreResult{}, fmt.Errorf("checkpoint restore requires snapshot, memory and writable disk destinations")
+		return Description{}, nil, fmt.Errorf("invalid sandbox id %q: %w", sandboxID, err)
 	}
 	var err error
 	if manifestKey == "" {
 		manifestKey, err = r.activeManifestKey(ctx, sandboxID)
 		if err != nil {
-			return RestoreResult{}, err
+			return Description{}, nil, err
 		}
 	}
 	if err := r.validateObjectKey(sandboxID, manifestKey); err != nil {
-		return RestoreResult{}, fmt.Errorf("invalid checkpoint manifest key: %w", err)
+		return Description{}, nil, fmt.Errorf("invalid checkpoint manifest key: %w", err)
 	}
 
 	data, err := r.readObject(ctx, manifestKey)
 	if err != nil {
-		return RestoreResult{}, fmt.Errorf("read checkpoint manifest: %w", err)
+		return Description{}, nil, fmt.Errorf("read checkpoint manifest: %w", err)
 	}
 	var header struct {
 		Version   int    `json:"version"`
 		SandboxID string `json:"sandbox_id"`
 	}
 	if err := json.Unmarshal(data, &header); err != nil {
-		return RestoreResult{}, fmt.Errorf("decode checkpoint manifest header: %w", err)
+		return Description{}, nil, fmt.Errorf("decode checkpoint manifest header: %w", err)
 	}
 	if header.SandboxID != sandboxID {
-		return RestoreResult{}, fmt.Errorf("checkpoint belongs to sandbox %q, not %q", header.SandboxID, sandboxID)
+		return Description{}, nil, fmt.Errorf("checkpoint belongs to sandbox %q, not %q", header.SandboxID, sandboxID)
 	}
-
-	result := RestoreResult{ManifestKey: manifestKey, Paths: dst}
+	description := Description{ManifestKey: manifestKey, Version: header.Version}
 	switch header.Version {
 	case 1:
 		var manifest legacyManifest
 		if err := json.Unmarshal(data, &manifest); err != nil {
+			return Description{}, nil, fmt.Errorf("decode legacy checkpoint manifest: %w", err)
+		}
+		description.Resources, description.Resume = manifest.Resources, manifest.Resume
+	case 2, 3, manifestVersion:
+		var manifest Manifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return Description{}, nil, fmt.Errorf("decode checkpoint manifest: %w", err)
+		}
+		description.Resources, description.Resume = manifest.Resources, manifest.Resume
+		description.Env, description.Image, description.RuntimeClass = manifest.Env, manifest.Image, manifest.RuntimeClass
+	default:
+		return Description{}, nil, fmt.Errorf("unsupported checkpoint manifest version %d", header.Version)
+	}
+	return description, data, nil
+}
+
+// Restore downloads either manifestKey or the sandbox's active generation when the key
+// is empty. Artifacts are verified in temporary files before replacing destination files.
+func (r *Reader) Restore(ctx context.Context, sandboxID, manifestKey string, dst RestorePaths) (RestoreResult, error) {
+	if dst.Snapshot == "" || dst.Memory == "" || dst.WritableDisk == "" {
+		return RestoreResult{}, fmt.Errorf("checkpoint restore requires snapshot, memory and writable disk destinations")
+	}
+	description, data, err := r.describe(ctx, sandboxID, manifestKey)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if description.Version == 1 {
+		var manifest legacyManifest
+		if err := json.Unmarshal(data, &manifest); err != nil {
 			return RestoreResult{}, fmt.Errorf("decode legacy checkpoint manifest: %w", err)
 		}
-		result.Resources, result.Resume = manifest.Resources, manifest.Resume
 		if err := r.restoreArtifacts(ctx, sandboxID, dst, manifest.Snapshot, manifest.Memory, nil, &manifest.WritableDisk, nil); err != nil {
 			return RestoreResult{}, err
 		}
-	case 2, manifestVersion:
+	} else {
 		var manifest Manifest
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return RestoreResult{}, fmt.Errorf("decode checkpoint manifest: %w", err)
 		}
-		result.Resources, result.Resume = manifest.Resources, manifest.Resume
 		if err := r.restoreArtifacts(ctx, sandboxID, dst, manifest.Snapshot, manifest.Memory, manifest.MemoryChunks, nil, &manifest.WritableDisk); err != nil {
 			return RestoreResult{}, err
 		}
-	default:
-		return RestoreResult{}, fmt.Errorf("unsupported checkpoint manifest version %d", header.Version)
 	}
-	return result, nil
+	return RestoreResult{
+		ManifestKey: description.ManifestKey,
+		Resources:   description.Resources,
+		Resume:      description.Resume,
+		Paths:       dst,
+		Description: description,
+	}, nil
 }
 
 func (r *Reader) activeManifestKey(ctx context.Context, sandboxID string) (string, error) {

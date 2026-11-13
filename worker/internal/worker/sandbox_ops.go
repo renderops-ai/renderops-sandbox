@@ -40,6 +40,13 @@ type lostReasoner interface {
 	LostReason(sessionID string) (string, bool)
 }
 
+// adopter takes over sandboxes from durable checkpoints and drops stale local
+// copies of ones that moved (session.Manager).
+type adopter interface {
+	Adopt(ctx context.Context, sessionID string, adoption plane.Adoption) error
+	Release(sessionID string) error
+}
+
 func (s *Server) createSandbox(ctx context.Context, req plane.CreateRequest) (plane.CreateResponse, error) {
 	// A draining worker has no capacity for new sandboxes: the orchestrator
 	// then places the sandbox on another worker instead of failing it.
@@ -122,6 +129,84 @@ func (s *Server) pauseSandbox(ctx context.Context, sandboxID string) error {
 		s.admission.MarkPaused(sandboxID)
 	}
 	return nil
+}
+
+// adoptSandbox resumes a sandbox with what the database knows about it, so a
+// worker that doesn't hold it adopts it from its durable checkpoint. When it
+// is moving here from another worker (FromWorkerID), a local copy this worker
+// still holds from an earlier stay is stale: it is dropped for the checkpoint.
+func (s *Server) adoptSandbox(ctx context.Context, sandboxID string, adoption plane.Adoption) error {
+	adopt, ok := s.svc.(adopter)
+	if !ok {
+		return s.resumeSandbox(ctx, sandboxID)
+	}
+	// Two resumes of a sandbox being adopted: the second waits, then finds it
+	// held and resumes it (a no-op when the first succeeded).
+	unlock := s.adopting.lock(sandboxID)
+	defer unlock()
+	_, held := s.svc.GetSession(sandboxID)
+	if held && adoption.FromWorkerID != "" {
+		if err := adopt.Release(sandboxID); err != nil {
+			return fmt.Errorf("drop stale local copy: %w", err)
+		}
+		if s.admission != nil {
+			s.admission.Release(sandboxID)
+		}
+		held = false
+	}
+	if held {
+		return s.resumeSandbox(ctx, sandboxID)
+	}
+	// A sandbox this worker lost stays lost: its checkpoint predates the loss.
+	if adoption.FromWorkerID == "" {
+		if lost, ok := s.svc.(lostReasoner); ok {
+			if reason, isLost := lost.LostReason(sandboxID); isLost {
+				return &plane.LostError{Reason: reason}
+			}
+		}
+	}
+	if s.draining.Load() {
+		return fmt.Errorf("%w: worker is draining", plane.ErrNoCapacity)
+	}
+	if s.admission != nil {
+		if err := s.admission.ReserveCreate(plane.CreateRequest{
+			SandboxID: sandboxID, UserID: adoption.UserID, Image: adoption.Image,
+			BillingModel: adoption.BillingModel, VCPUs: adoption.VCPUs,
+			MemoryMB: adoption.MemoryMB, DiskGB: adoption.DiskGB,
+		}); err != nil {
+			return reservationError(err)
+		}
+	}
+	// Like resume: an adoption cancelled halfway leaves a half-restored VM.
+	if err := adopt.Adopt(context.WithoutCancel(ctx), sandboxID, adoption); err != nil {
+		if s.admission != nil {
+			if _, stillHeld := s.svc.GetSession(sandboxID); stillHeld {
+				s.admission.MarkPaused(sandboxID)
+			} else {
+				s.admission.Release(sandboxID)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// ReleaseMoved drops the local copies of sandboxes that moved to another
+// worker (the orchestrator's inventory reply). Never their checkpoints.
+func (s *Server) ReleaseMoved(sandboxIDs []string) {
+	adopt, ok := s.svc.(adopter)
+	if !ok {
+		return
+	}
+	for _, id := range sandboxIDs {
+		if err := adopt.Release(id); err != nil {
+			slog.Error("release moved sandbox failed", "sandbox_id", id, "err", err)
+			continue
+		}
+		if s.admission != nil {
+			s.admission.Release(id)
+		}
+	}
 }
 
 func (s *Server) resumeSandbox(ctx context.Context, sandboxID string) error {

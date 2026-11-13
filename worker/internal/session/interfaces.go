@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/renderops-ai/renderops-sandbox/worker/internal/checkpoint"
+
 	"github.com/renderops-ai/renderops-sandbox/shared/executor"
 	"github.com/renderops-ai/renderops-sandbox/shared/terminal"
 	"github.com/renderops-ai/renderops-sandbox/worker/internal/firecracker"
@@ -21,6 +23,11 @@ type Images interface {
 	Pools() []*firecracker.VMPool
 	// TemplateDisks are the templates' golden writable disks.
 	TemplateDisks() []string
+	// RootfsRef identifies the exact rootfs at path (image's) for a
+	// checkpoint; SHA256 is empty while it isn't known yet.
+	RootfsRef(image, path string) checkpoint.ImageRef
+	// EnsureRootfs returns a local path holding exactly ref's rootfs.
+	EnsureRootfs(ctx context.Context, ref checkpoint.ImageRef) (string, error)
 }
 
 type Service interface {

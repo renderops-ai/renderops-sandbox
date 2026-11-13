@@ -36,6 +36,9 @@ type WorkerClient interface {
 	Create(context.Context, plane.CreateRequest) (plane.CreateResponse, error)
 	Pause(context.Context, string) error
 	Resume(context.Context, string) error
+	// Adopt resumes a sandbox the worker may not hold, from its durable
+	// checkpoint: one moving here, or one whose local copy the worker dropped.
+	Adopt(context.Context, string, plane.Adoption) error
 	Destroy(context.Context, string) error
 }
 
@@ -51,6 +54,15 @@ type Store interface {
 	PausePlacement(context.Context, string, string) error
 	ReserveResume(context.Context, string, string, orchestrator.PlacementPolicy, time.Time) error
 	CancelResume(context.Context, string, string) error
+	// ReserveMove re-points a paused sandbox from an unavailable worker to a
+	// compatible one and marks it resuming; ErrNoCapacity when none fits.
+	ReserveMove(ctx context.Context, sandboxID, fromWorkerID string, policy orchestrator.PlacementPolicy, healthyAfter time.Time) (orchestrator.Placement, error)
+	// CancelMove returns a failed move to the old worker, paused.
+	CancelMove(ctx context.Context, sandboxID, toWorkerID, fromWorkerID string) error
+	// Adoption is what a worker needs, besides the checkpoint, to take over a sandbox.
+	Adoption(ctx context.Context, sandboxID string) (plane.Adoption, error)
+	// ListMovedAway returns the ids placed on a worker other than workerID.
+	ListMovedAway(ctx context.Context, workerID string, ids []string) ([]string, error)
 	ReleasePlacement(context.Context, string, string) error
 	ReleaseWorkerPlacement(context.Context, string, string, string) error
 	// ListWorkerPlacements returns the rows placed on a worker in the given states.
@@ -108,6 +120,8 @@ func NewService(store Store, heartbeatTTL time.Duration, options ...Option) *Ser
 
 func (s *Service) RegisterWorker(ctx context.Context, registration orchestrator.WorkerRegistration) error {
 	registration.ID = strings.TrimSpace(registration.ID)
+	registration.RuntimeClass = strings.TrimSpace(registration.RuntimeClass)
+	registration.CheckpointStore = strings.TrimSpace(registration.CheckpointStore)
 	registration.Endpoint = strings.TrimRight(strings.TrimSpace(registration.Endpoint), "/")
 	registration.Pool = strings.TrimSpace(registration.Pool)
 	if registration.Pool == "" {
@@ -153,7 +167,9 @@ func (s *Service) RegisterWorker(ctx context.Context, registration orchestrator.
 		"allocatable_vcpus", registration.AllocatableVCPUs,
 		"allocatable_memory_mb", registration.AllocatableMemoryMB,
 		"allocatable_disk_gb", registration.AllocatableDiskGB,
-		"max_sandboxes", registration.MaxSandboxes)
+		"max_sandboxes", registration.MaxSandboxes,
+		"runtime_class", registration.RuntimeClass,
+		"checkpoint_store", registration.CheckpointStore)
 	return nil
 }
 
@@ -429,18 +445,30 @@ func (s *Service) Resume(ctx context.Context, sandboxID string) (resultErr error
 	workerID = placement.WorkerID
 
 	healthyAfter := s.now().UTC().Add(-s.heartbeatTTL)
-	if err := s.store.ReserveResume(
+	err = s.store.ReserveResume(
 		ctx,
 		sandboxID,
 		placement.WorkerID,
 		s.placementPolicy,
 		healthyAfter,
-	); err != nil {
+	)
+	if errors.Is(err, orchestrator.ErrNoCapacity) && placement.State == "paused" {
+		// Its worker is draining, silent or gone: resume it on another one.
+		return s.resumeElsewhere(ctx, sandboxID, placement.WorkerID, healthyAfter, &workerID)
+	}
+	if err != nil {
 		return err
+	}
+	adoption, err := s.store.Adoption(ctx, sandboxID)
+	if err != nil {
+		return s.cancelResume(ctx, sandboxID, placement.WorkerID, fmt.Errorf("read sandbox for resume: %w", err))
 	}
 
 	client := s.workerClient(placement.Endpoint)
-	if err := client.Resume(ctx, sandboxID); err != nil {
+	// With the adoption, a worker that no longer holds the sandbox's local copy
+	// (it was released after a move that then failed, or its record was lost)
+	// restores it from the durable checkpoint instead of failing.
+	if err := client.Adopt(ctx, sandboxID, adoption); err != nil {
 		// The worker lost the sandbox: no VM runs, nothing can resume it.
 		var lost *plane.LostError
 		if errors.As(err, &lost) {
@@ -449,9 +477,14 @@ func (s *Service) Resume(ctx context.Context, sandboxID string) (resultErr error
 		}
 		// A timed-out restore may still have created a running VM. Pause it before
 		// returning the compute reservation to avoid an untracked active sandbox.
+		// A worker that holds nothing (an adoption that failed) has nothing to
+		// pause, and the sandbox stays resumable from its checkpoint.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		cleanupErr := client.Pause(cleanupCtx, sandboxID)
 		cancel()
+		if errors.Is(cleanupErr, plane.ErrSandboxNotFound) {
+			cleanupErr = nil
+		}
 		if cleanupErr != nil {
 			return errors.Join(
 				fmt.Errorf("resume sandbox on worker: %w", err),
@@ -480,6 +513,77 @@ func (s *Service) Resume(ctx context.Context, sandboxID string) (resultErr error
 		[]string{"resuming"},
 		"active",
 	)
+}
+
+// cancelResume returns a reservation that never reached the worker to paused.
+func (s *Service) cancelResume(ctx context.Context, sandboxID, workerID string, cause error) error {
+	storeCtx, storeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer storeCancel()
+	if err := s.store.CancelResume(storeCtx, sandboxID, workerID); err != nil {
+		return errors.Join(cause, fmt.Errorf("release resume reservation: %w", err))
+	}
+	return cause
+}
+
+// resumeElsewhere resumes a paused sandbox on another worker when its own is
+// unavailable: the new worker adopts it from its durable checkpoint. If that
+// fails the sandbox goes back to its worker, paused, and the caller sees the
+// same no-capacity error as before moves existed. *workerID follows the move
+// for the lifecycle log.
+func (s *Service) resumeElsewhere(ctx context.Context, sandboxID, fromWorkerID string, healthyAfter time.Time, workerID *string) error {
+	target, err := s.store.ReserveMove(ctx, sandboxID, fromWorkerID, s.placementPolicy, healthyAfter)
+	if err != nil {
+		if errors.Is(err, orchestrator.ErrNoCapacity) {
+			logOrchestrator(ctx, slog.LevelWarn, "sandbox worker unavailable and no compatible worker to move to",
+				"sandbox_id", sandboxID, "from_worker_id", fromWorkerID)
+		}
+		return err
+	}
+	*workerID = target.WorkerID
+	logOrchestrator(ctx, slog.LevelInfo, "sandbox moving to another worker",
+		"sandbox_id", sandboxID, "from_worker_id", fromWorkerID, "to_worker_id", target.WorkerID)
+
+	cancelMove := func(cause error) error {
+		storeCtx, storeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer storeCancel()
+		if err := s.store.CancelMove(storeCtx, sandboxID, target.WorkerID, fromWorkerID); err != nil {
+			return errors.Join(cause, fmt.Errorf("return sandbox to worker %s: %w", fromWorkerID, err))
+		}
+		logOrchestrator(ctx, slog.LevelWarn, "sandbox move failed; returned to its worker",
+			"sandbox_id", sandboxID, "from_worker_id", fromWorkerID, "to_worker_id", target.WorkerID, "err", cause)
+		return errors.Join(orchestrator.ErrNoCapacity, cause)
+	}
+
+	adoption, err := s.store.Adoption(ctx, sandboxID)
+	if err != nil {
+		return cancelMove(fmt.Errorf("read sandbox for move: %w", err))
+	}
+	adoption.FromWorkerID = fromWorkerID
+
+	client := s.workerClient(target.Endpoint)
+	if err := client.Adopt(ctx, sandboxID, adoption); err != nil {
+		// A timed-out adoption may still have started a VM: pause it before the
+		// sandbox goes back. A worker that holds nothing has nothing to pause.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		cleanupErr := client.Pause(cleanupCtx, sandboxID)
+		cancel()
+		var lost *plane.LostError
+		if cleanupErr != nil && !errors.Is(cleanupErr, plane.ErrSandboxNotFound) && !errors.As(cleanupErr, &lost) {
+			return errors.Join(
+				fmt.Errorf("move sandbox to worker %s: %w", target.WorkerID, err),
+				fmt.Errorf("move cleanup failed; the sandbox stays reserved there: %w", cleanupErr),
+			)
+		}
+		return cancelMove(fmt.Errorf("move sandbox to worker %s: %w", target.WorkerID, err))
+	}
+	storeCtx, storeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer storeCancel()
+	if err := s.store.UpdatePlacementState(storeCtx, sandboxID, target.WorkerID, []string{"resuming"}, "active"); err != nil {
+		return err
+	}
+	logOrchestrator(ctx, slog.LevelInfo, "sandbox moved to another worker",
+		"sandbox_id", sandboxID, "from_worker_id", fromWorkerID, "to_worker_id", target.WorkerID)
+	return nil
 }
 
 func (s *Service) Destroy(ctx context.Context, sandboxID string) (resultErr error) {

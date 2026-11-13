@@ -80,3 +80,17 @@ func assetBundleDigest(assetsPath string) string {
 	}
 	return strings.TrimSpace(string(data))
 }
+
+// RuntimeClass is what a memory snapshot is tied to: the architecture, the CPU
+// model (Firecracker bakes the CPU's features into a snapshot) and the
+// Firecracker version. A snapshot moves only between hosts of the same class.
+// Empty when any part is unknown, so such a host never takes a moved sandbox.
+func RuntimeClass(firecrackerBinary string) string {
+	arch := runtime.GOARCH
+	cpu := cpuCompatClass(arch)
+	version := firecrackerVersion(firecrackerBinary)
+	if cpu == "arch-"+arch || version == "unknown" {
+		return ""
+	}
+	return arch + "|" + cpu + "|" + version
+}
