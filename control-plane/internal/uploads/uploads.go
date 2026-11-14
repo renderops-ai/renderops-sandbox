@@ -46,7 +46,7 @@ const (
 	blobTimeout = 30 * time.Second
 )
 
-// PutHeaders must be sent with the PUT to the write URL.
+// PutHeaders must be sent with the PUT to an Azure Blob write URL.
 var PutHeaders = map[string]string{"x-ms-blob-type": "BlockBlob"}
 
 var (
@@ -123,6 +123,15 @@ func New(blobs Blobs, maxBytes int64, log *slog.Logger) *Service {
 // MaxBytes is the largest upload accepted.
 func (s *Service) MaxBytes() int64 {
 	return s.maxBytes
+}
+
+// PutHeaders are the headers a client must send with the PUT to a write URL:
+// the store's own (S3 needs none), else Azure Blob's.
+func (s *Service) PutHeaders() map[string]string {
+	if h, ok := s.blobs.(interface{ PutHeaders() map[string]string }); ok {
+		return h.PutHeaders()
+	}
+	return PutHeaders
 }
 
 // Create records an upload of size bytes with the given sha256 for the

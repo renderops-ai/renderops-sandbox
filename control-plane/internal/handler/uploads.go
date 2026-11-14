@@ -16,6 +16,8 @@ import (
 // uploads are not configured on this server.
 type UploadStore interface {
 	MaxBytes() int64
+	// PutHeaders are the headers the client must send with its PUT.
+	PutHeaders() map[string]string
 	Create(sandboxID, userID string, size int64, sum string) (uploads.Created, error)
 	Begin(ctx context.Context, id, sandboxID, userID string) (uploads.Ticket, error)
 	Finish(ctx context.Context, id string, discard bool)
@@ -109,7 +111,7 @@ func CreateUploadHandler(sandboxes plane.Service, execer FileExecer, store Uploa
 			RequestID:  req.requestID,
 			UploadID:   created.ID,
 			PutURL:     created.PutURL,
-			PutHeaders: uploads.PutHeaders,
+			PutHeaders: store.PutHeaders(),
 			ExpiresAt:  created.ExpiresAt.UTC(),
 			MaxBytes:   store.MaxBytes(),
 		})

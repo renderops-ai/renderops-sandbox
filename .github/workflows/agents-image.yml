@@ -1,6 +1,6 @@
 name: Sandbox image
 
-# Builds one extra sandbox rootfs and uploads it to Azure Blob as
+# Builds one extra sandbox rootfs and uploads it to the S3 assets bucket as
 # rootfs-release/<image>/<version>/rootfs.ext4 (gzip) + SHA256SUMS. Images:
 #   agents  Alpine + Claude Code, Codex, OpenCode (agents-rootfs-export)
 #   debian  Debian 13 base (apt-rootfs-export)
@@ -17,8 +17,11 @@ on:
         options: [agents, debian, ubuntu]
         default: agents
 
+# id-token: GitHub's OIDC login to AWS (role AWS_IMAGES_ROLE_ARN, which may
+# only write rootfs-release/ in the assets bucket, from this repo's main).
 permissions:
   contents: read
+  id-token: write
 
 defaults:
   run:
@@ -57,26 +60,28 @@ jobs:
           if [ "$file" != rootfs.ext4 ]; then mv "/tmp/image/$file" /tmp/image/rootfs.ext4; fi
           ls -la /tmp/image
 
-      - name: Upload to Blob
+      - name: Log in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGES_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Upload to S3
         env:
-          AZURE_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
-          AZURE_STORAGE_KEY: ${{ secrets.BLOB_SECRET_KEY }}
-          CONTAINER: ${{ secrets.BLOB_CONTAINER_NAME }}
+          BUCKET: ${{ vars.AWS_S3_ASSETS_BUCKET || 'spawn-dev-assets-us-east-1' }}
         run: |
           version="$IMAGE-$(date -u +%Y%m%d%H%M)-${GITHUB_SHA::7}"
           prefix="rootfs-release/$IMAGE/$version"
           sha="$(sha256sum /tmp/image/rootfs.ext4 | cut -d' ' -f1)"
-          if [ "$(az storage blob exists --container-name "$CONTAINER" --name "$prefix/rootfs.ext4" --query exists -o tsv --only-show-errors)" = true ]; then
+          if aws s3api head-object --bucket "$BUCKET" --key "$prefix/rootfs.ext4" > /dev/null 2>&1; then
             echo "$prefix already exists"
             exit 1
           fi
           # Workers read it through CompressedStore, which gunzips on download.
           gzip -1 -c /tmp/image/rootfs.ext4 > /tmp/image/rootfs.ext4.gz
-          az storage blob upload --container-name "$CONTAINER" --name "$prefix/rootfs.ext4" \
-            --file /tmp/image/rootfs.ext4.gz --overwrite false --only-show-errors > /dev/null
+          aws s3 cp --only-show-errors /tmp/image/rootfs.ext4.gz "s3://$BUCKET/$prefix/rootfs.ext4"
           printf '%s  rootfs.ext4\n' "$sha" > /tmp/image/SHA256SUMS
-          az storage blob upload --container-name "$CONTAINER" --name "$prefix/SHA256SUMS" \
-            --file /tmp/image/SHA256SUMS --overwrite false --only-show-errors > /dev/null
+          aws s3 cp --only-show-errors /tmp/image/SHA256SUMS "s3://$BUCKET/$prefix/SHA256SUMS"
           ls -la /tmp/image/rootfs.ext4.gz
           echo "Pin in ops/worker/images.lock:"
           echo "$IMAGE $version $sha" | tee -a "$GITHUB_STEP_SUMMARY"

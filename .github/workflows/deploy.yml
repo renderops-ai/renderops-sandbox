@@ -166,9 +166,15 @@ jobs:
 
   # Runs ON the basic server via the self-hosted runner (label: control-plane).
   # Pulls the freshly-pushed image and recreates ONLY the control-plane service.
+  # The Azure jobs (deploy-control-plane, deploy-orchestrator, deploy-worker-1,
+  # deploy-worker-3) run only with AZURE_DEPLOY_ENABLED=true: their runners are
+  # offline and their storage account is gone, and a queued job would hold the
+  # deploy concurrency group, blocking every later deploy.
   deploy-control-plane:
     needs: build-control-plane-image
-    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'control-plane'
+    if: >-
+      vars.AZURE_DEPLOY_ENABLED == 'true'
+      && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'control-plane')
     runs-on: [self-hosted, control-plane]
     environment: production
     permissions:
@@ -298,7 +304,8 @@ jobs:
   deploy-orchestrator:
     needs: build-orchestrator-image
     if: >-
-      vars.ORCHESTRATOR_DEPLOY_ENABLED == 'true'
+      vars.AZURE_DEPLOY_ENABLED == 'true'
+      && vars.ORCHESTRATOR_DEPLOY_ENABLED == 'true'
       && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'orchestrator')
     runs-on: [self-hosted, orchestrator]
     environment: production
@@ -505,10 +512,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The guest kernel pinned in ops/worker/kernel.lock, fetched only for a
-  # deploy_kernel run. fetch-kernel.sh needs the az CLI, which the control-plane
-  # runner doesn't have, so this one step runs on a GitHub-hosted runner and the
-  # worker deploys take the kernel as an artifact.
+  # The guest kernel pinned in ops/worker/kernel.lock, fetched from its public
+  # GitHub release only for a deploy_kernel run; the worker deploys take it as
+  # an artifact.
   fetch-kernel:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.deploy_kernel
@@ -520,10 +526,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Download pinned guest kernel
-        env:
-          AZURE_STORAGE_ACCOUNT: ${{ secrets.BLOB_STORAGE_ACCOUNT }}
-          AZURE_STORAGE_KEY: ${{ secrets.BLOB_SECRET_KEY }}
-          BLOB_CONTAINER_NAME: ${{ secrets.BLOB_CONTAINER_NAME }}
         run: bash ops/worker/fetch-kernel.sh /tmp/renderops-kernel-artifact
       - name: Upload pinned guest kernel
         uses: actions/upload-artifact@v4
@@ -540,6 +542,7 @@ jobs:
     needs: [build-worker, fetch-kernel]
     if: >-
       !cancelled()
+      && vars.AZURE_DEPLOY_ENABLED == 'true'
       && needs.build-worker.result == 'success'
       && (needs.fetch-kernel.result == 'success' || needs.fetch-kernel.result == 'skipped')
       && (
@@ -622,6 +625,7 @@ jobs:
     needs: [build-worker, deploy-worker-1, fetch-kernel]
     if: >-
       always()
+      && vars.AZURE_DEPLOY_ENABLED == 'true'
       && vars.WORKER_3_ENABLED == 'true'
       && needs.build-worker.result == 'success'
       && (needs.deploy-worker-1.result == 'success' || needs.deploy-worker-1.result == 'skipped')

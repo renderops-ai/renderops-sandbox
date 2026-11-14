@@ -31,8 +31,10 @@ type Config struct {
 	Uploads     Uploads
 }
 
-// Uploads configures CLI folder uploads (internal/uploads): an Azure Blob
-// container that clients PUT archives to through short-lived SAS URLs. Off
+// Uploads configures CLI folder uploads (internal/uploads): a bucket that
+// clients PUT archives to through short-lived signed URLs. On AWS that is the
+// S3 bucket UPLOADS_S3_BUCKET (region UPLOADS_S3_REGION, default us-east-1),
+// signed with the machine's instance role. Otherwise it is off
 // unless UPLOADS_CONTAINER_NAME is set; then UPLOADS_BLOB_ACCOUNT and
 // UPLOADS_BLOB_KEY (the account's shared key, used to sign the URLs) are
 // required. They name a storage account used only for uploads, never the
@@ -43,12 +45,14 @@ type Uploads struct {
 	Account    string
 	AccountKey string
 	Container  string
+	S3Bucket   string // set: uploads live in S3, not Blob
+	S3Region   string
 	MaxBytes   int64
 }
 
 // Enabled reports whether uploads are configured.
 func (u Uploads) Enabled() bool {
-	return u.Container != ""
+	return u.Container != "" || u.S3Bucket != ""
 }
 
 // AgentRunner configures the agent-session runner (internal/agentsession),
@@ -127,6 +131,17 @@ const (
 // loadUploads reads the UPLOADS_* settings. When uploads are on every
 // setting must be valid (fail closed).
 func loadUploads() (Uploads, error) {
+	if bucket := strings.TrimSpace(os.Getenv("UPLOADS_S3_BUCKET")); bucket != "" {
+		if !s3BucketPattern.MatchString(bucket) || strings.Contains(bucket, "..") {
+			return Uploads{}, fmt.Errorf("UPLOADS_S3_BUCKET %q is not a valid S3 bucket name", bucket)
+		}
+		region := strings.TrimSpace(os.Getenv("UPLOADS_S3_REGION"))
+		if region == "" {
+			region = "us-east-1"
+		}
+		uploads := Uploads{S3Bucket: bucket, S3Region: region}
+		return uploads, loadUploadMaxBytes(&uploads)
+	}
 	container := strings.TrimSpace(os.Getenv("UPLOADS_CONTAINER_NAME"))
 	if container == "" {
 		return Uploads{}, nil
@@ -146,14 +161,27 @@ func loadUploads() (Uploads, error) {
 	if uploads.AccountKey == "" {
 		return Uploads{}, errors.New("UPLOADS_BLOB_KEY must be set when UPLOADS_CONTAINER_NAME is set")
 	}
+	if err := loadUploadMaxBytes(&uploads); err != nil {
+		return Uploads{}, err
+	}
+	return uploads, nil
+}
+
+// s3BucketPattern is S3's bucket naming rule (3-63 lower-case letters,
+// digits, dots and hyphens, starting and ending with a letter or digit).
+var s3BucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
+// loadUploadMaxBytes reads UPLOADS_MAX_BYTES (default 500 MiB).
+func loadUploadMaxBytes(uploads *Uploads) error {
+	uploads.MaxBytes = defaultUploadMaxBytes
 	if raw := strings.TrimSpace(os.Getenv("UPLOADS_MAX_BYTES")); raw != "" {
 		value, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || value < minUploadMaxBytes || value > maxUploadMaxBytes {
-			return Uploads{}, fmt.Errorf("UPLOADS_MAX_BYTES must be a byte count from %d to %d, got %q", int64(minUploadMaxBytes), int64(maxUploadMaxBytes), raw)
+			return fmt.Errorf("UPLOADS_MAX_BYTES must be a byte count from %d to %d, got %q", int64(minUploadMaxBytes), int64(maxUploadMaxBytes), raw)
 		}
 		uploads.MaxBytes = value
 	}
-	return uploads, nil
+	return nil
 }
 
 // loadAgentRunner reads the AGENT_* settings. When the runner is enabled every

@@ -1,5 +1,5 @@
 # Images workers serve next to alpine: <image> <version> <sha256 of rootfs.ext4>
-# Built and uploaded to Azure Blob (rootfs-release/<image>/<version>/) by the
+# Built and uploaded to the S3 assets bucket (rootfs-release/<image>/<version>/) by the
 # "Sandbox image" workflow, which prints the line to add here. The deploy passes
 # these to workers as WORKER_IMAGES. No lines = workers serve alpine only.
 agents agents-202611011702-7a97b6a f8f5570f6bcd8082cab8e3979b43f46ca7eb8eaed0bd2879a18c72d4f3d12290

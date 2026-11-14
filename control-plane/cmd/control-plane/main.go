@@ -167,13 +167,20 @@ func main() {
 		slog.Info("agent session runner disabled (AGENT_RUNNER_ENABLED is not true)")
 	}
 
-	// CLI folder uploads: clients PUT archives to Azure Blob through
-	// short-lived SAS URLs (off unless UPLOADS_CONTAINER_NAME is set).
+	// CLI folder uploads: clients PUT archives to S3 (UPLOADS_S3_BUCKET) or
+	// Azure Blob (UPLOADS_CONTAINER_NAME) through short-lived signed URLs;
+	// off unless one is set.
 	var uploadStore handler.UploadStore
 	uploadsCtx, stopUploads := context.WithCancel(context.Background())
 	defer stopUploads()
 	if cfg.Uploads.Enabled() {
-		blobs, err := uploads.NewAzureBlobs(cfg.Uploads.Account, cfg.Uploads.AccountKey, cfg.Uploads.Container)
+		var blobs uploads.Blobs
+		var err error
+		if cfg.Uploads.S3Bucket != "" {
+			blobs, err = uploads.NewS3Blobs(uploadsCtx, cfg.Uploads.S3Region, cfg.Uploads.S3Bucket)
+		} else {
+			blobs, err = uploads.NewAzureBlobs(cfg.Uploads.Account, cfg.Uploads.AccountKey, cfg.Uploads.Container)
+		}
 		if err != nil {
 			slog.Error("upload storage initialization failed", "err", err)
 			os.Exit(1)
@@ -181,9 +188,10 @@ func main() {
 		store := uploads.New(blobs, cfg.Uploads.MaxBytes, slog.With("component", "uploads"))
 		go store.Run(uploadsCtx)
 		uploadStore = store
-		slog.Info("uploads enabled", "container", cfg.Uploads.Container, "max_bytes", cfg.Uploads.MaxBytes)
+		slog.Info("uploads enabled", "s3_bucket", cfg.Uploads.S3Bucket, "container", cfg.Uploads.Container,
+			"max_bytes", cfg.Uploads.MaxBytes)
 	} else {
-		slog.Info("uploads disabled (UPLOADS_CONTAINER_NAME is not set)")
+		slog.Info("uploads disabled (neither UPLOADS_S3_BUCKET nor UPLOADS_CONTAINER_NAME is set)")
 	}
 
 	publicMux := http.NewServeMux()
