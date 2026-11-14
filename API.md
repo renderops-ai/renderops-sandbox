@@ -778,7 +778,8 @@ Any unexpected failure inside the sandbox is `502 files_failed`.
 ## Uploads
 
 Send a folder to a sandbox without streaming it through the API: create an
-upload, PUT a `.tar.gz` straight to blob storage, then have the sandbox
+upload, PUT a `.tar.gz` straight to object storage (S3 on AWS, Azure Blob
+elsewhere), then have the sandbox
 download and unpack it. Both routes need the sandbox's owner (`404
 sandbox_not_found`) and an active sandbox (`409 sandbox_not_active`; never
 resumed here). A server without upload storage answers `503
@@ -800,17 +801,18 @@ and `sha256` its lower-case hex sha256. `201 Created`:
 {
   "status": "success",
   "upload_id": "0d3c6a52-5f7e-4f0a-9d1e-2b8f3c4a5e6d",
-  "put_url": "https://<account>.blob.core.windows.net/<container>/uploads/0d3c6a52-....tar.gz?sv=...&sp=cw&sr=b&spr=https&se=...&sig=...",
-  "put_headers": {"x-ms-blob-type": "BlockBlob"},
+  "put_url": "https://<bucket>.s3.us-east-1.amazonaws.com/uploads/0d3c6a52-....tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&...&X-Amz-Signature=...",
+  "put_headers": {},
   "expires_at": "2026-10-17T12:15:00Z",
   "max_bytes": 524288000
 }
 ```
 
-PUT the archive to `put_url` in one request with `put_headers`:
+PUT the archive to `put_url` in one request with every header in
+`put_headers` (none for S3; Azure Blob needs `x-ms-blob-type: BlockBlob`):
 
 ```bash
-curl -sS --fail -X PUT -H "x-ms-blob-type: BlockBlob" --data-binary @repo.tar.gz "$PUT_URL"
+curl -sS --fail -X PUT --data-binary @repo.tar.gz "$PUT_URL"
 ```
 
 The URL can only create or overwrite that one blob, over HTTPS, until
