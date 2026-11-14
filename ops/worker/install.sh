@@ -169,6 +169,16 @@ set_env_value() {
   fi
 }
 
+# Like set_env_value, but an empty value removes the setting: storage
+# settings follow the deploy exactly, so a worker moved to S3 keeps no Blob key.
+set_or_remove_env_value() {
+  if [ -n "$2" ]; then
+    set_env_value "$1" "$2"
+  else
+    sed -i "/^$1=/d" /etc/renderops/worker.env
+  fi
+}
+
 # Remove the legacy fixed slot count. The worker now derives network capacity
 # from detected vCPUs and the configured CPU overcommit ratio.
 sed -i '/^SLOT_COUNT=/d' /etc/renderops/worker.env
@@ -177,14 +187,14 @@ set_env_value WORKER_CPU_OVERCOMMIT_RATIO "$WORKER_CPU_OVERCOMMIT_RATIO"
 set_env_value WORKER_MEMORY_OVERCOMMIT_RATIO "$WORKER_MEMORY_OVERCOMMIT_RATIO"
 set_env_value WORKER_MAX_TERMINALS_PER_SANDBOX "$WORKER_MAX_TERMINALS_PER_SANDBOX"
 set_env_value CONTROL_PLANE_INTERNAL_URL "${CONTROL_PLANE_INTERNAL_URL:-}"
-set_env_value BLOB_STORAGE_ACCOUNT "${BLOB_STORAGE_ACCOUNT:-}"
-set_env_value BLOB_CONTAINER_NAME "${BLOB_CONTAINER_NAME:-}"
-set_env_value BLOB_SECRET_KEY "${BLOB_SECRET_KEY:-}"
-set_env_value S3_REGION "${S3_REGION:-}"
-set_env_value S3_ASSETS_BUCKET "${S3_ASSETS_BUCKET:-}"
-set_env_value S3_CHECKPOINT_BUCKET "${S3_CHECKPOINT_BUCKET:-}"
+set_or_remove_env_value BLOB_STORAGE_ACCOUNT "${BLOB_STORAGE_ACCOUNT:-}"
+set_or_remove_env_value BLOB_CONTAINER_NAME "${BLOB_CONTAINER_NAME:-}"
+set_or_remove_env_value BLOB_SECRET_KEY "${BLOB_SECRET_KEY:-}"
+set_or_remove_env_value S3_REGION "${S3_REGION:-}"
+set_or_remove_env_value S3_ASSETS_BUCKET "${S3_ASSETS_BUCKET:-}"
+set_or_remove_env_value S3_CHECKPOINT_BUCKET "${S3_CHECKPOINT_BUCKET:-}"
 set_env_value SANDBOX_CHECKPOINTS_ENABLED true
-set_env_value SANDBOX_CHECKPOINT_CONTAINER_NAME "${BLOB_CONTAINER_NAME:-}"
+set_or_remove_env_value SANDBOX_CHECKPOINT_CONTAINER_NAME "${BLOB_CONTAINER_NAME:-}"
 set_env_value SANDBOX_CHECKPOINT_PREFIX sandbox-checkpoints
 # Extra images follow ops/worker/images.lock exactly, including removal.
 if [ -n "${WORKER_IMAGES:-}" ]; then
