@@ -20,9 +20,10 @@
 #        INITRAMFS_FILE, INITRAMFS_SHA256, INITRAMFS_VERSION (optional, all or
 #        none: activates the guest initramfs built with the rootfs)
 #        WORKER_IMAGES (extra images from ops/worker/images.lock; empty removes them)
-#        JAILER_FILE, JAILER_SHA256, FIRECRACKER_SHA256, FIRECRACKER_RELEASE
-#        (optional, all or none: installs the jailer from ops/worker/firecracker.lock
-#        after checking the host's firecracker is the same release)
+#        FIRECRACKER_FILE, JAILER_FILE, FIRECRACKER_SHA256, JAILER_SHA256,
+#        FIRECRACKER_RELEASE (optional, all or none: activates the Firecracker
+#        release from ops/worker/firecracker.lock with activate-firecracker.sh,
+#        keeping the previous ones for the sandboxes they paused)
 set -euo pipefail
 
 BINARY="${1:?usage: install-worker.sh <binary>}"
@@ -77,7 +78,9 @@ if [ -n "${INITRAMFS_FILE:-}" ] || [ -n "${INITRAMFS_SHA256:-}" ] || [ -n "${INI
 	DEPLOY_INITRAMFS_VERSION="$INITRAMFS_VERSION"
 fi
 
-if [ -n "${JAILER_FILE:-}" ] || [ -n "${JAILER_SHA256:-}" ] || [ -n "${FIRECRACKER_SHA256:-}" ] || [ -n "${FIRECRACKER_RELEASE:-}" ]; then
+if [ -n "${FIRECRACKER_FILE:-}" ] || [ -n "${JAILER_FILE:-}" ] || [ -n "${JAILER_SHA256:-}" ] || [ -n "${FIRECRACKER_SHA256:-}" ] || [ -n "${FIRECRACKER_RELEASE:-}" ]; then
+	: "${FIRECRACKER_FILE:?FIRECRACKER_FILE required when deploying Firecracker}"
+	test -f "$FIRECRACKER_FILE"
 	: "${JAILER_FILE:?JAILER_FILE required when deploying the jailer}"
 	: "${JAILER_SHA256:?JAILER_SHA256 required when deploying the jailer}"
 	: "${FIRECRACKER_SHA256:?FIRECRACKER_SHA256 required when deploying the jailer}"
@@ -139,8 +142,10 @@ if [ -n "$DEPLOY_INITRAMFS_VERSION" ]; then
 	$SCP "$INITRAMFS_INSTALLER" "${SSH_USER}@${SSH_HOST}:/tmp/activate-initramfs.sh.new"
 fi
 if [ -n "${JAILER_FILE:-}" ]; then
-	echo "==> uploading jailer ${FIRECRACKER_RELEASE}"
+	echo "==> uploading firecracker and jailer ${FIRECRACKER_RELEASE}"
+	$SCP "$FIRECRACKER_FILE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-firecracker.new"
 	$SCP "$JAILER_FILE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-jailer.new"
+	$SCP "$(dirname "$0")/activate-firecracker.sh" "${SSH_USER}@${SSH_HOST}:/tmp/activate-firecracker.sh.new"
 fi
 
 echo "==> installing (idempotent) and restarting"
@@ -221,35 +226,17 @@ if [ -n "${INITRAMFS_VERSION:-}" ]; then
     /tmp/renderops-initramfs.cpio.gz.new "$INITRAMFS_SHA256" "$INITRAMFS_VERSION"
 fi
 if [ -n "${JAILER_SHA256:-}" ]; then
-  # Sandboxes run inside the jailer by default, and it must come from the same
-  # Firecracker release as the firecracker binary (from the asset bundle, which a
-  # new host may not have unpacked yet).
-  assets=/opt/renderops/worker/assets
-  bundle=/opt/renderops/worker/renderops-assets.tar.gz
-  fc_sum=""
-  if [ -f "$assets/firecracker" ]; then
-    fc_sum="$(sha256sum "$assets/firecracker" | awk '{ print $1 }')"
-  elif [ -f "$bundle" ]; then
-    # No early exit from the pipe (pipefail): read the whole listing, keep the first match.
-    entry="$(tar -tzf "$bundle" | grep -E '^(\./)?firecracker$' || true)"
-    entry="${entry%%$'\n'*}"
-    [ -n "$entry" ] && fc_sum="$(tar -xzOf "$bundle" "$entry" | sha256sum | awk '{ print $1 }')"
-  fi
-  if [ "$fc_sum" != "$FIRECRACKER_SHA256" ]; then
-    echo "ERROR: this host's firecracker (sha256 $fc_sum) is not Firecracker ${FIRECRACKER_RELEASE} from ops/worker/firecracker.lock." >&2
-    exit 1
-  fi
-  echo "$JAILER_SHA256  /tmp/renderops-jailer.new" | sha256sum -c --quiet -
-  if [ "$(sha256sum "$assets/jailer" 2>/dev/null | awk '{ print $1 }')" != "$JAILER_SHA256" ]; then
-    # Replace by rename: the running worker may be starting a jailer right now.
-    install -D -o root -g root -m 0755 /tmp/renderops-jailer.new "$assets/jailer.new"
-    mv -f "$assets/jailer.new" "$assets/jailer"
-    echo "installed jailer ${FIRECRACKER_RELEASE}"
-  fi
+  # The pinned Firecracker release becomes the active one; the release it
+  # replaces stays, for the sandboxes it paused. The worker switches on the
+  # restart below.
+  ROOT_DIRECTORY=/opt/renderops/worker bash /tmp/activate-firecracker.sh.new \
+    /tmp/renderops-firecracker.new /tmp/renderops-jailer.new \
+    "$FIRECRACKER_RELEASE" "$FIRECRACKER_SHA256" "$JAILER_SHA256"
 fi
 rm -f /tmp/renderops-worker.new /tmp/renderops-worker.service.new \
   /tmp/activate-rootfs.sh.new /tmp/renderops-rootfs.tar.gz.new /tmp/renderops-rootfs.sha256.new \
   /tmp/activate-kernel.sh.new /tmp/renderops-vmlinux.new /tmp/renderops-jailer.new \
+  /tmp/renderops-firecracker.new /tmp/activate-firecracker.sh.new \
   /tmp/activate-initramfs.sh.new /tmp/renderops-initramfs.cpio.gz.new
 systemctl daemon-reload
 systemctl enable renderops-worker >/dev/null 2>&1 || true

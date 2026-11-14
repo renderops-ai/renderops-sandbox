@@ -18,53 +18,55 @@ import (
 // durable checkpoint reader hydrates them before Firecracker restore.
 
 type pausedRecord struct {
-	ID                string            `json:"id"`
-	UserID            string            `json:"user_id"`
-	Image             string            `json:"image,omitempty"`
-	BillingModel      string            `json:"billing_model"`
-	LegacyTier        string            `json:"tier,omitempty"` // read-only compatibility for pre-PAYG manifests
-	VCPUs             int               `json:"vcpus"`
-	MemoryMB          int               `json:"memory_mb"`
-	DiskGB            int               `json:"disk_gb"`
-	Env               map[string]string `json:"env,omitempty"`
-	Internet          bool              `json:"internet"`
-	IdleTimeoutNs     int64             `json:"idle_timeout_ns"`
-	MaxLifetimeNs     int64             `json:"max_lifetime_ns"`
-	CreatedAt         time.Time         `json:"created_at"`
-	PausedAt          time.Time         `json:"paused_at"`
-	SnapPath          string            `json:"snap_path"`
-	MemPath           string            `json:"mem_path"`
-	WritableDiskPath  string            `json:"writable_disk_path"`
-	RootfsPathAtPause string            `json:"rootfs_path_at_pause,omitempty"`
-	VsockPathAtPause  string            `json:"vsock_path_at_pause"`
-	TapNameAtPause    string            `json:"tap_name_at_pause"`
-	CheckpointRef     string            `json:"checkpoint_ref,omitempty"`
-	BootID            string            `json:"boot_id,omitempty"`
+	ID                 string            `json:"id"`
+	UserID             string            `json:"user_id"`
+	Image              string            `json:"image,omitempty"`
+	BillingModel       string            `json:"billing_model"`
+	LegacyTier         string            `json:"tier,omitempty"` // read-only compatibility for pre-PAYG manifests
+	VCPUs              int               `json:"vcpus"`
+	MemoryMB           int               `json:"memory_mb"`
+	DiskGB             int               `json:"disk_gb"`
+	Env                map[string]string `json:"env,omitempty"`
+	FirecrackerVersion string            `json:"firecracker_version,omitempty"`
+	Internet           bool              `json:"internet"`
+	IdleTimeoutNs      int64             `json:"idle_timeout_ns"`
+	MaxLifetimeNs      int64             `json:"max_lifetime_ns"`
+	CreatedAt          time.Time         `json:"created_at"`
+	PausedAt           time.Time         `json:"paused_at"`
+	SnapPath           string            `json:"snap_path"`
+	MemPath            string            `json:"mem_path"`
+	WritableDiskPath   string            `json:"writable_disk_path"`
+	RootfsPathAtPause  string            `json:"rootfs_path_at_pause,omitempty"`
+	VsockPathAtPause   string            `json:"vsock_path_at_pause"`
+	TapNameAtPause     string            `json:"tap_name_at_pause"`
+	CheckpointRef      string            `json:"checkpoint_ref,omitempty"`
+	BootID             string            `json:"boot_id,omitempty"`
 }
 
 func recordFromSession(s *Session) pausedRecord {
 	return pausedRecord{
-		ID:                s.ID,
-		UserID:            s.UserID,
-		Image:             s.Image,
-		BillingModel:      s.BillingModel,
-		VCPUs:             s.VCPUs,
-		MemoryMB:          s.MemoryMB,
-		DiskGB:            s.DiskGB,
-		Env:               s.Env,
-		Internet:          s.Internet,
-		IdleTimeoutNs:     int64(s.IdleTimeout),
-		MaxLifetimeNs:     int64(s.MaxLifetime),
-		CreatedAt:         s.CreatedAt,
-		PausedAt:          s.PausedAt,
-		SnapPath:          s.SnapPath,
-		MemPath:           s.MemPath,
-		WritableDiskPath:  s.WritableDiskPath,
-		RootfsPathAtPause: s.RootfsPathAtPause,
-		VsockPathAtPause:  s.VsockPathAtPause,
-		TapNameAtPause:    s.TapNameAtPause,
-		CheckpointRef:     s.CheckpointRef,
-		BootID:            s.BootIDAtPause,
+		ID:                 s.ID,
+		UserID:             s.UserID,
+		Image:              s.Image,
+		BillingModel:       s.BillingModel,
+		VCPUs:              s.VCPUs,
+		MemoryMB:           s.MemoryMB,
+		DiskGB:             s.DiskGB,
+		Env:                s.Env,
+		FirecrackerVersion: s.FirecrackerVersionAtPause,
+		Internet:           s.Internet,
+		IdleTimeoutNs:      int64(s.IdleTimeout),
+		MaxLifetimeNs:      int64(s.MaxLifetime),
+		CreatedAt:          s.CreatedAt,
+		PausedAt:           s.PausedAt,
+		SnapPath:           s.SnapPath,
+		MemPath:            s.MemPath,
+		WritableDiskPath:   s.WritableDiskPath,
+		RootfsPathAtPause:  s.RootfsPathAtPause,
+		VsockPathAtPause:   s.VsockPathAtPause,
+		TapNameAtPause:     s.TapNameAtPause,
+		CheckpointRef:      s.CheckpointRef,
+		BootID:             s.BootIDAtPause,
 	}
 }
 
@@ -81,29 +83,30 @@ func (r pausedRecord) toSession() *Session {
 		billingModel = "payg"
 	}
 	return &Session{
-		ID:                r.ID,
-		UserID:            r.UserID,
-		Image:             image,
-		BillingModel:      billingModel,
-		VCPUs:             r.VCPUs,
-		MemoryMB:          r.MemoryMB,
-		DiskGB:            r.DiskGB,
-		Env:               r.Env,
-		Internet:          r.Internet,
-		IdleTimeout:       time.Duration(r.IdleTimeoutNs),
-		MaxLifetime:       time.Duration(r.MaxLifetimeNs),
-		CreatedAt:         r.CreatedAt,
-		LastUsed:          r.PausedAt,
-		State:             StatePaused,
-		PausedAt:          r.PausedAt,
-		SnapPath:          r.SnapPath,
-		MemPath:           r.MemPath,
-		WritableDiskPath:  r.WritableDiskPath,
-		RootfsPathAtPause: r.RootfsPathAtPause,
-		VsockPathAtPause:  r.VsockPathAtPause,
-		TapNameAtPause:    r.TapNameAtPause,
-		CheckpointRef:     r.CheckpointRef,
-		BootIDAtPause:     r.BootID,
+		ID:                        r.ID,
+		UserID:                    r.UserID,
+		Image:                     image,
+		BillingModel:              billingModel,
+		VCPUs:                     r.VCPUs,
+		MemoryMB:                  r.MemoryMB,
+		DiskGB:                    r.DiskGB,
+		Env:                       r.Env,
+		FirecrackerVersionAtPause: r.FirecrackerVersion,
+		Internet:                  r.Internet,
+		IdleTimeout:               time.Duration(r.IdleTimeoutNs),
+		MaxLifetime:               time.Duration(r.MaxLifetimeNs),
+		CreatedAt:                 r.CreatedAt,
+		LastUsed:                  r.PausedAt,
+		State:                     StatePaused,
+		PausedAt:                  r.PausedAt,
+		SnapPath:                  r.SnapPath,
+		MemPath:                   r.MemPath,
+		WritableDiskPath:          r.WritableDiskPath,
+		RootfsPathAtPause:         r.RootfsPathAtPause,
+		VsockPathAtPause:          r.VsockPathAtPause,
+		TapNameAtPause:            r.TapNameAtPause,
+		CheckpointRef:             r.CheckpointRef,
+		BootIDAtPause:             r.BootID,
 	}
 }
 

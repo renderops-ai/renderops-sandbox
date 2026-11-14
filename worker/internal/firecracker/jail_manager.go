@@ -308,6 +308,10 @@ const slotTAPHostIP = "172.16.0.1"
 // loadSnapshotJailed restores a snapshot taken in a jail into a new jail. Every VM
 // binds its vsock at its own jailVsock, so restores don't take restoreMu.
 func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfig, tmpl *SnapshotTemplate, cloneDisk bool) (*MicroVM, error) {
+	rt, err := f.runtimeFor(tmpl.FirecrackerVersion)
+	if err != nil {
+		return nil, err
+	}
 	t0 := time.Now()
 	vmID := uuid.New().String()
 
@@ -366,7 +370,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 			return fail("clone writable disk failed: %w", err)
 		}
 	}
-	if j, err = newVMJail(*f.jailCfg, vmID, uid, f.BinaryPath); err != nil {
+	if j, err = newVMJail(f.jailConfigFor(rt), vmID, uid, rt.Binary); err != nil {
 		return fail("%w", err)
 	}
 	if err := j.prepare(); err != nil {
@@ -390,7 +394,7 @@ func (f *FireCrackerManager) loadSnapshotJailed(ctx context.Context, cfg VMConfi
 			return fail("%w", err)
 		}
 	}
-	vm := &MicroVM{ID: vmID}
+	vm := &MicroVM{ID: vmID, FirecrackerVersion: rt.Version}
 	if err := f.pointSocketsIntoJail(vm, j); err != nil {
 		return fail("%w", err)
 	}

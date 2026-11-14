@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/exitreason"
@@ -22,9 +24,42 @@ import (
 var ErrNotOwner = errors.New("sandbox is placed on another worker")
 
 // SetRuntimeClass sets what this worker's memory snapshots are tied to
-// (template.RuntimeClass). Checkpoints record it; Adopt refuses another one.
+// (template.RuntimeClass: architecture|CPU|Firecracker release). Checkpoints
+// record it; Adopt refuses a checkpoint of other hardware, or of a release
+// this worker neither runs nor kept.
 func (m *Manager) SetRuntimeClass(class string) {
 	m.runtimeClass = class
+}
+
+// runtimeClassFor is this host's runtime class with Firecracker release
+// version: what a snapshot that release takes here is tied to.
+func (m *Manager) runtimeClassFor(version string) string {
+	i := strings.LastIndex(m.runtimeClass, "|")
+	if version == "" || i < 0 {
+		return m.runtimeClass
+	}
+	return m.runtimeClass[:i+1] + version
+}
+
+// firecrackerVersionOf is the Firecracker release in a runtime class.
+func firecrackerVersionOf(class string) string {
+	if i := strings.LastIndex(class, "|"); i >= 0 {
+		return class[i+1:]
+	}
+	return ""
+}
+
+// restorableVersion is the Firecracker release that restores a snapshot of
+// class here: on this hardware, the current release or one this host kept.
+func (m *Manager) restorableVersion(class string) (string, bool) {
+	version := firecrackerVersionOf(class)
+	if m.runtimeClass == "" || version == "" || m.runtimeClassFor(version) != class {
+		return "", false
+	}
+	if version == m.vmManager.CurrentVersion() || slices.Contains(m.vmManager.RetainedVersions(), version) {
+		return version, true
+	}
+	return "", false
 }
 
 // Adopt takes over a sandbox this worker does not hold, from its durable
@@ -92,8 +127,10 @@ func (m *Manager) Adopt(ctx context.Context, sessionID string, adoption plane.Ad
 	if err := description.Adoptable(); err != nil {
 		return fail(err)
 	}
-	if m.runtimeClass == "" || description.RuntimeClass != m.runtimeClass {
-		return fail(fmt.Errorf("checkpoint was taken on %q, this worker is %q", description.RuntimeClass, m.runtimeClass))
+	version, ok := m.restorableVersion(description.RuntimeClass)
+	if !ok {
+		return fail(fmt.Errorf("checkpoint was taken on %q, this worker is %q (keeping %v)",
+			description.RuntimeClass, m.runtimeClass, m.vmManager.RetainedVersions()))
 	}
 	if r := description.Resources; r.VCPUs != adoption.VCPUs || r.MemoryMB != adoption.MemoryMB || r.DiskGB != adoption.DiskGB {
 		return fail(fmt.Errorf("checkpoint is %dvcpu/%dMB/%dGB, the sandbox %dvcpu/%dMB/%dGB",
@@ -105,6 +142,7 @@ func (m *Manager) Adopt(ctx context.Context, sessionID string, adoption plane.Ad
 	sess.Image = description.Image.Name
 	sess.Env = description.Env
 	sess.CheckpointRef = description.ManifestKey
+	sess.FirecrackerVersionAtPause = version
 
 	if err := m.resumeLocked(ctx, sess); err != nil {
 		return fail(err)

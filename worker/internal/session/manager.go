@@ -312,6 +312,13 @@ func (m *Manager) recoverPaused() {
 		if tmpl := m.images.DefaultTemplate(); sess.RootfsPathAtPause == "" && tmpl != nil {
 			sess.RootfsPathAtPause = tmpl.RootfsPath
 		}
+		// Sessions paused before releases were recorded were paused by the
+		// release this host ran then, which is the current one: this code
+		// ships before any Firecracker upgrade, and stamps them on its first
+		// start so they keep resuming with it after one.
+		if sess.FirecrackerVersionAtPause == "" {
+			sess.FirecrackerVersionAtPause = m.vmManager.CurrentVersion()
+		}
 		if err := m.store.Add(sess); err != nil {
 			slog.Warn("could not recover paused session", "session_id", sess.ID, "err", err)
 			continue
@@ -1006,6 +1013,10 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 	}
 	sess.WritableDiskPath = sess.VM.WritableDiskPath
 	sess.RootfsPathAtPause = sess.VM.Config.RootfsPath
+	sess.FirecrackerVersionAtPause = sess.VM.FirecrackerVersion
+	if sess.FirecrackerVersionAtPause == "" {
+		sess.FirecrackerVersionAtPause = m.vmManager.CurrentVersion()
+	}
 
 	// Close the persistent connection and let the guest agent fall back into accept()
 	// BEFORE we freeze the VM. On a live (not-yet-frozen) VM the close propagates normally,
@@ -1056,7 +1067,7 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 			WritableDiskPath: sess.WritableDiskPath,
 			Env:              sess.Env,
 			Image:            m.images.RootfsRef(sess.Image, sess.RootfsPathAtPause),
-			RuntimeClass:     m.runtimeClass,
+			RuntimeClass:     m.runtimeClassFor(sess.FirecrackerVersionAtPause),
 		})
 		if err != nil {
 			return m.rollbackFailedCheckpoint(ctx, sess, vmID, snapPath, memPath, err)
@@ -1162,6 +1173,9 @@ func (m *Manager) resumeLocked(ctx context.Context, sess *Session) error {
 		WritableDiskPath: sess.WritableDiskPath, // the session's own disk, attached in place
 		VsockPath:        sess.VsockPathAtPause,
 		TapName:          sess.TapNameAtPause,
+		// The release that took the snapshot: an older one this host kept after
+		// an upgrade, or the current one.
+		FirecrackerVersion: sess.FirecrackerVersionAtPause,
 	}
 
 	// The resumed VM's cgroup, sized from the session's own resources (matches the
@@ -1348,6 +1362,9 @@ func (m *Manager) hydrateCheckpoint(ctx context.Context, sess *Session) error {
 	sess.MemPath = paths.Memory
 	sess.WritableDiskPath = paths.WritableDisk
 	sess.RootfsPathAtPause = rootfsPath
+	if version := firecrackerVersionOf(result.Description.RuntimeClass); version != "" {
+		sess.FirecrackerVersionAtPause = version
+	}
 	sess.VsockPathAtPause = result.Resume.VsockPath
 	sess.TapNameAtPause = result.Resume.TapName
 	sess.CheckpointRef = result.ManifestKey

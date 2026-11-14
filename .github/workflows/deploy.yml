@@ -593,6 +593,7 @@ jobs:
             export INITRAMFS_SHA256="$(awk '{ print $1 }' "$RUNNER_TEMP/renderops-rootfs-artifact/initramfs.cpio.gz.sha256")"
             export INITRAMFS_VERSION="$ROOTFS_VERSION"
           fi
+          export FIRECRACKER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/firecracker"
           export JAILER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/jailer"
           export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
           export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"
@@ -678,6 +679,7 @@ jobs:
             export INITRAMFS_SHA256="$(awk '{ print $1 }' "$RUNNER_TEMP/renderops-rootfs-artifact/initramfs.cpio.gz.sha256")"
             export INITRAMFS_VERSION="$ROOTFS_VERSION"
           fi
+          export FIRECRACKER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/firecracker"
           export JAILER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/jailer"
           export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
           export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"
@@ -760,6 +762,7 @@ jobs:
             export INITRAMFS_SHA256="$(awk '{ print $1 }' "$RUNNER_TEMP/renderops-rootfs-artifact/initramfs.cpio.gz.sha256")"
             export INITRAMFS_VERSION="$ROOTFS_VERSION"
           fi
+          export FIRECRACKER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/firecracker"
           export JAILER_FILE="$RUNNER_TEMP/renderops-jailer-artifact/jailer"
           export FIRECRACKER_RELEASE="$(sed -n 's/^FIRECRACKER_RELEASE=//p' ops/worker/firecracker.lock)"
           export FIRECRACKER_SHA256="$(sed -n 's/^FIRECRACKER_SHA256=//p' ops/worker/firecracker.lock)"

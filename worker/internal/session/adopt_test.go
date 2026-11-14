@@ -19,6 +19,7 @@ import (
 const (
 	adoptSandboxID = "5f0c8b52-6a39-4b7e-9d0e-3f2a1c4b5d6e"
 	adoptClass     = "amd64|Xeon 8375C|Firecracker v1.7.0"
+	adoptRelease   = "Firecracker v1.7.0"
 )
 
 // fakeCheckpoints is a durable checkpoint store holding one sandbox.
@@ -103,9 +104,11 @@ func newAdoptTestManager(t *testing.T, store *fakeCheckpoints) (*Manager, *rootf
 		t.Fatal(err)
 	}
 	images := &rootfsImages{path: filepath.Join(t.TempDir(), "rootfs.ext4")}
+	vmManager := firecracker.NewFirecrackerManager(t.TempDir(), t.TempDir(), "/bin/true", disks, 4, 4, 0, 0)
+	vmManager.SetRuntimes(adoptRelease, nil)
 	m := &Manager{
 		store:            NewStore(10),
-		vmManager:        firecracker.NewFirecrackerManager(t.TempDir(), t.TempDir(), "/bin/true", disks, 4, 4, 0, 0),
+		vmManager:        vmManager,
 		images:           images,
 		pauseDir:         t.TempDir(),
 		manifestPath:     filepath.Join(t.TempDir(), "paused-sessions.json"),
@@ -354,5 +357,79 @@ func TestLostSessionsAreNotMetered(t *testing.T) {
 	m.meterSession(sess, StateLost, time.Now())
 	if len(samples) != 0 {
 		t.Fatalf("metered a lost session: %+v", samples)
+	}
+}
+
+// A checkpoint taken by an older Firecracker release this worker kept is
+// adopted and restored with that release; one taken by a release it doesn't
+// have, or on other hardware, is refused before anything is downloaded.
+func TestAdoptAcceptsAKeptRelease(t *testing.T) {
+	for name, c := range map[string]struct {
+		class    string
+		accepted bool
+	}{
+		"current release":         {adoptClass, true},
+		"kept older release":      {"amd64|Xeon 8375C|Firecracker v1.6.0", true},
+		"release not kept":        {"amd64|Xeon 8375C|Firecracker v1.5.0", false},
+		"kept release, other cpu": {"amd64|EPYC 9V74|Firecracker v1.6.0", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeCheckpoints{description: adoptableDescription()}
+			store.description.RuntimeClass = c.class
+			m, _ := newAdoptTestManager(t, store)
+			m.vmManager.SetRuntimes(adoptRelease, []firecracker.Runtime{{Version: "Firecracker v1.6.0", Binary: "/bin/true"}})
+			err := m.Adopt(context.Background(), adoptSandboxID, adoptionFor())
+			if err == nil {
+				t.Fatal("adopt succeeded without Firecracker")
+			}
+			if accepted := store.restored == 1; accepted != c.accepted {
+				t.Fatalf("restored = %d (err %v), want accepted=%v", store.restored, err, c.accepted)
+			}
+		})
+	}
+}
+
+func TestRuntimeClassForARelease(t *testing.T) {
+	m := &Manager{runtimeClass: "amd64|Xeon 8375C|Firecracker v1.18.0"}
+	if got := m.runtimeClassFor("Firecracker v1.7.0"); got != "amd64|Xeon 8375C|Firecracker v1.7.0" {
+		t.Fatalf("class = %q", got)
+	}
+	if got := m.runtimeClassFor(""); got != m.runtimeClass {
+		t.Fatalf("class for no release = %q", got)
+	}
+	if got := firecrackerVersionOf("amd64|Xeon 8375C|Firecracker v1.7.0"); got != "Firecracker v1.7.0" {
+		t.Fatalf("version = %q", got)
+	}
+}
+
+// Sessions paused before releases were recorded are stamped with the current
+// one when the worker starts, so they keep resuming with it after an upgrade.
+func TestRecoveryStampsTheReleaseOnOldPausedSessions(t *testing.T) {
+	m, _ := newAdoptTestManager(t, &fakeCheckpoints{})
+	// Durable checkpoints keep them recoverable without local files.
+	old := &Session{ID: adoptSandboxID, UserID: "user-1", State: StatePaused, PausedAt: time.Now(), CreatedAt: time.Now(),
+		CheckpointRef: "sandbox-checkpoints/" + adoptSandboxID + "/generations/g1/manifest.json"}
+	stamped := &Session{ID: "6a1d9c63-7b4a-4c8f-9e1f-4a3b2c5d6e7f", UserID: "user-1", State: StatePaused,
+		PausedAt: time.Now(), CreatedAt: time.Now(), FirecrackerVersionAtPause: "Firecracker v1.6.0",
+		CheckpointRef: "sandbox-checkpoints/6a1d9c63-7b4a-4c8f-9e1f-4a3b2c5d6e7f/generations/g1/manifest.json"}
+	if err := writeManifest(m.manifestPath, []*Session{old, stamped}); err != nil {
+		t.Fatal(err)
+	}
+	m.recoverPaused()
+	for id, want := range map[string]string{old.ID: adoptRelease, stamped.ID: "Firecracker v1.6.0"} {
+		sess, ok := m.store.Get(id)
+		if !ok || sess.FirecrackerVersionAtPause != want {
+			t.Fatalf("session %s release = %+v, want %q", id, sess, want)
+		}
+	}
+	// And the stamp is written back for the next start.
+	again, err := readManifest(m.manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sess := range again {
+		if sess.FirecrackerVersionAtPause == "" {
+			t.Fatalf("session %s lost its release in the manifest", sess.ID)
+		}
 	}
 }

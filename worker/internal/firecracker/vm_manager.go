@@ -83,6 +83,10 @@ type MicroVM struct {
 	SnapshotVsockPath string
 	SnapshotTapName   string
 
+	// FirecrackerVersion is the release this VM runs, which its snapshots
+	// need to restore ("" when the host doesn't know; see Runtime).
+	FirecrackerVersion string
+
 	// Guest memory file this VM was restored from, or its last pause snapshot. Restored
 	// VMs track dirty pages, so SnapshotMemory writes only what changed since then. Empty
 	// when unknown (cold boot, failed snapshot): the next snapshot is a full one.
@@ -144,6 +148,9 @@ type SnapshotTemplate struct {
 	WritableDiskPath string // golden writable upper disk at snapshot time; reflink-cloned per restore
 	VsockPath        string // vsock UDS path baked into snapshot — renamed after each restore
 	TapName          string // host TAP name baked into snapshot — recreated before each restore
+	// FirecrackerVersion is the release that took the snapshot, which must
+	// restore it ("" = the current one; see Runtime).
+	FirecrackerVersion string
 }
 
 type SnapshotCreateRequest struct {
@@ -195,14 +202,20 @@ type FireCrackerManager struct {
 	SocketDir  string
 	AssetsPath string
 	BinaryPath string
-	Vms        map[string]*MicroVM
-	mu         sync.RWMutex
-	nextCID    atomic.Uint32
-	nextNetIdx atomic.Uint32 // for TAP subnet allocation used by cold-boot VMs
-	restoreMu  sync.Mutex    // serializes snapshot restores — prevents vsock path conflicts
-	slotPool   *SlotPool     // pre-created network slots from server.sh
-	egress     slotEgress    // which slots are in blocked_veths, see SetSlotEgress
-	tapOwners  tapOwnerCache // last confirmed owner of each slot TAP, see ensureTAPOwner
+
+	// Releases (see Runtime): the one BinaryPath is, and older ones kept for
+	// the snapshots they took. Guarded by runtimeMu.
+	runtimeMu      sync.RWMutex
+	currentVersion string
+	retained       map[string]Runtime
+	Vms            map[string]*MicroVM
+	mu             sync.RWMutex
+	nextCID        atomic.Uint32
+	nextNetIdx     atomic.Uint32 // for TAP subnet allocation used by cold-boot VMs
+	restoreMu      sync.Mutex    // serializes snapshot restores — prevents vsock path conflicts
+	slotPool       *SlotPool     // pre-created network slots from server.sh
+	egress         slotEgress    // which slots are in blocked_veths, see SetSlotEgress
+	tapOwners      tapOwnerCache // last confirmed owner of each slot TAP, see ensureTAPOwner
 	// Provisioning admission gate. There is one host-level budget because all pools share
 	// one physical CPU; provisioning (Firecracker spawn + memory page-in + vCPU resume)
 	// is CPU-heavy, and too many in parallel saturate the host and push the API-socket
@@ -397,6 +410,11 @@ func startVMProcess(cmd *exec.Cmd, cg *cgroup.Cgroup, dir *os.File) (*cgroup.Cgr
 // escaped guest lands as an unprivileged user. --init-groups re-derives the user's
 // supplementary groups so the dropped process keeps kvm-group access to /dev/kvm.
 func (f *FireCrackerManager) firecrackerCmd(netns string, args ...string) *exec.Cmd {
+	return f.firecrackerCmdWith(f.BinaryPath, netns, args...)
+}
+
+// firecrackerCmdWith is firecrackerCmd for a given release's VMM binary.
+func (f *FireCrackerManager) firecrackerCmdWith(binary, netns string, args ...string) *exec.Cmd {
 	var argv []string
 	if netns != "" {
 		argv = append(argv, "ip", "netns", "exec", netns)
@@ -413,7 +431,7 @@ func (f *FireCrackerManager) firecrackerCmd(netns string, args ...string) *exec.
 			"--regid", strconv.Itoa(f.FCGid),
 			"--init-groups")
 	}
-	argv = append(argv, f.BinaryPath)
+	argv = append(argv, binary)
 	argv = append(argv, args...)
 	return exec.Command(argv[0], argv[1:]...)
 }
@@ -500,15 +518,16 @@ func (f *FireCrackerManager) Create(ctx context.Context, cfg VMConfig) (*MicroVM
 	}
 
 	vm := &MicroVM{
-		ID:               vmID,
-		Config:           cfg,
-		State:            VMStateCreated,
-		SocketPath:       socketPath,
-		VsockPath:        vsockPath,
-		WritableDiskPath: writableDiskPath,
-		Slot:             -1, // cold-boot VM, not using slot pool
-		CreatedAt:        time.Now(),
-		Process:          nil,
+		ID:                 vmID,
+		FirecrackerVersion: f.CurrentVersion(),
+		Config:             cfg,
+		State:              VMStateCreated,
+		SocketPath:         socketPath,
+		VsockPath:          vsockPath,
+		WritableDiskPath:   writableDiskPath,
+		Slot:               -1, // cold-boot VM, not using slot pool
+		CreatedAt:          time.Now(),
+		Process:            nil,
 	}
 
 	f.mu.Lock()
@@ -877,6 +896,10 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 		}
 		return f.loadSnapshotJailed(ctx, cfg, tmpl, cloneDisk)
 	}
+	rt, err := f.runtimeFor(tmpl.FirecrackerVersion)
+	if err != nil {
+		return nil, err
+	}
 	t0 := time.Now()
 	lastPhase := t0
 	vmID := uuid.New().String()
@@ -918,7 +941,7 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	// Unix sockets (API socket, vsock UDS) are filesystem-based and work across netns.
 	// It starts inside its cgroup when cfg asks for one, so it is never moved.
 	var stdout, stderr bytes.Buffer
-	cmd := f.firecrackerCmd(nsName, "--api-sock", socketPath)
+	cmd := f.firecrackerCmdWith(rt.Binary, nsName, "--api-sock", socketPath)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	cg, cgDir := newVMCgroup(cfg, vmID)
@@ -1080,18 +1103,19 @@ func (f *FireCrackerManager) loadSnapshot(ctx context.Context, cfg VMConfig, tmp
 	// no virtio-vsock teardown interrupt, no ~4s stall.
 
 	vm := &MicroVM{
-		ID:               vmID,
-		Config:           cfg,
-		State:            VMStateRunning,
-		SocketPath:       socketPath,
-		VsockPath:        vsockPath,
-		WritableDiskPath: writableDiskPath,
-		TapName:          tapSlotName,
-		Slot:             slot,
-		CreatedAt:        time.Now(),
-		Process:          cmd,
-		Stdout:           &stdout,
-		Stderr:           &stderr,
+		ID:                 vmID,
+		FirecrackerVersion: rt.Version,
+		Config:             cfg,
+		State:              VMStateRunning,
+		SocketPath:         socketPath,
+		VsockPath:          vsockPath,
+		WritableDiskPath:   writableDiskPath,
+		TapName:            tapSlotName,
+		Slot:               slot,
+		CreatedAt:          time.Now(),
+		Process:            cmd,
+		Stdout:             &stdout,
+		Stderr:             &stderr,
 
 		SnapshotVsockPath: tmpl.VsockPath,
 		SnapshotTapName:   tmpl.TapName,

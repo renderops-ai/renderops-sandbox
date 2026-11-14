@@ -102,6 +102,13 @@ func Init(cfg *workerconfig.Config) (*Host, error) {
 		return nil, fmt.Errorf("initialize writable disk store: %w", err)
 	}
 
+	// assets/firecracker (and the jailer) link to the active release
+	// (activate-firecracker.sh). Pin this process to the file it is now, like
+	// the rootfs and kernel: a later activation takes effect on restart, and
+	// the jailer refuses a linked binary.
+	if resolved, err := filepath.EvalSymlinks(cfg.FirecrackerBinary); err == nil {
+		cfg.FirecrackerBinary = resolved
+	}
 	vmManager := firecracker.NewFirecrackerManager(
 		cfg.SocketDir, cfg.AssetsPath, cfg.FirecrackerBinary, writableDisks,
 		slotCount, maxProvisions, cfg.FCRunUID, cfg.FCRunGID,
@@ -109,6 +116,7 @@ func Init(cfg *workerconfig.Config) (*Host, error) {
 	if err := enableJail(vmManager, cfg.Jail, cfg.AssetsPath, writableDisks.Root()); err != nil {
 		return nil, err
 	}
+	registerRuntimes(vmManager, cfg.FirecrackerBinary, cfg.AssetsPath, vmManager.Jailed())
 
 	return &Host{
 		Config:        cfg,
@@ -138,7 +146,7 @@ func enableJail(m *firecracker.FireCrackerManager, jail workerconfig.Jail, asset
 		return fmt.Errorf("WORKER_JAILER=%q: want on (the default), restore-only or off", mode)
 	}
 	cfg := firecracker.JailConfig{
-		JailerPath: orDefault(jail.JailerPath, filepath.Join(assetsPath, "jailer")),
+		JailerPath: resolveLink(orDefault(jail.JailerPath, filepath.Join(assetsPath, "jailer"))),
 		BaseDir:    orDefault(jail.BaseDir, filepath.Join(diskRoot, "jail")),
 		AssetsDir:  orDefault(jail.AssetsDir, filepath.Join(diskRoot, "jail-assets")),
 		UIDBase:    jail.UIDBase,
