@@ -1,10 +1,10 @@
-# Firecracker release the workers run. The firecracker binary itself comes with
-# the one-time worker asset bundle; every worker deploy checks it is this release
-# and installs the matching jailer (sandboxes run inside it by default), which
-# ops/worker/fetch-firecracker.sh downloads from the official GitHub release.
+# Firecracker release the workers run. Every worker deploy activates it
+# (ops/worker/activate-firecracker.sh: firecracker and its jailer, which
+# ops/worker/fetch-firecracker.sh downloads from the official GitHub release) and
+# keeps the releases before it for the sandboxes they paused.
 # All digests come from the release: the tarball's published .sha256.txt and the
 # binaries' own sha256 inside it.
-FIRECRACKER_RELEASE=v1.7.0
-FIRECRACKER_TGZ_SHA256=55bd3e6d599fdd108e36e52f9aee2319f06c18a90f2fa49b64e93fdf06f5ff53
-FIRECRACKER_SHA256=835bb33a7f4b75e924bc0635385951a55fbd4293964a956a6b4ad35345ce5419
-JAILER_SHA256=bef5f20dee6c5204c569f6827aa066c91e1fa7434aaa103624176096a7f094a4
+FIRECRACKER_RELEASE=v1.18.0
+FIRECRACKER_TGZ_SHA256=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+FIRECRACKER_SHA256=b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba
+JAILER_SHA256=ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460
