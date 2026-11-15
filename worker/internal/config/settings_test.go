@@ -30,7 +30,6 @@ func TestSettingsDefaults(t *testing.T) {
 		"Jail.UIDBase":            {c.Jail.UIDBase, 100000},
 		"AllocatableVCPUs":        {c.Capacity.AllocatableVCPUs, cpus},
 		"CPUOvercommitRatio":      {c.Capacity.CPUOvercommitRatio, 4.0},
-		"MaxSessions":             {c.Capacity.MaxSessions, 200},
 		"SlotCount":               {c.Capacity.SlotCount, 0},
 		"MaxConcurrentProvisions": {c.Capacity.MaxConcurrentProvisions, cpus},
 		"AllocatableMemoryMB":     {c.Capacity.AllocatableMemoryMB, 0},
@@ -69,7 +68,7 @@ func TestSettingsAreRead(t *testing.T) {
 		"SOCKET_DIR": "/s", "SNAPSHOT_DIR": "/snap", "ACTIVE_DISK_BACKEND": " FileSystem ", "ACTIVE_DISK_DIR": "/d",
 		"ACTIVE_DISK_CLONE_MODE": "required",
 		"WORKER_JAILER":          "restore-only", "JAILER_PATH": "/j", "JAIL_BASE_DIR": "/jb", "JAIL_ASSETS_DIR": "/ja", "JAIL_UID_BASE": "5000",
-		"WORKER_ALLOCATABLE_VCPUS": "96", "WORKER_CPU_OVERCOMMIT_RATIO": "2.5", "WORKER_MAX_SESSIONS": "50", "SLOT_COUNT": "48",
+		"WORKER_ALLOCATABLE_VCPUS": "96", "WORKER_CPU_OVERCOMMIT_RATIO": "2.5", "SLOT_COUNT": "48",
 		"MAX_CONCURRENT_PROVISIONS": "6", "WORKER_ALLOCATABLE_MEMORY_MB": "960000", "WORKER_MEMORY_OVERCOMMIT_RATIO": "1.5",
 		"WORKER_DISK_CAP_GB": "900", "WORKER_DISK_RESERVE_GB": "50", "WORKER_DISK_OVERCOMMIT_RATIO": "2",
 		"WORKER_ID": "aws-worker-1", "WORKER_POOL": "p", "WORKER_ADVERTISE_URL": "http://10.0.2.146:9876", "WORKER_BIND": "0.0.0.0:9876",
@@ -98,7 +97,7 @@ func TestSettingsAreRead(t *testing.T) {
 	for _, part := range []string{
 		"warn -1 7",
 		"{Mode:restore-only JailerPath:/j BaseDir:/jb AssetsDir:/ja UIDBase:5000}",
-		"{AllocatableVCPUs:96 CPUOvercommitRatio:2.5 MaxSessions:50 SlotCount:48 MaxConcurrentProvisions:6 AllocatableMemoryMB:960000 MemoryOvercommitRatio:1.5 DiskCapGB:900 DiskReserveGB:50 DiskOvercommitRatio:2}",
+		"{AllocatableVCPUs:96 CPUOvercommitRatio:2.5 SlotCount:48 MaxConcurrentProvisions:6 AllocatableMemoryMB:960000 MemoryOvercommitRatio:1.5 DiskCapGB:900 DiskReserveGB:50 DiskOvercommitRatio:2}",
 		"{ID:aws-worker-1 Pool:p AdvertiseURL:http://10.0.2.146:9876 Bind:0.0.0.0:9876 Token:tok OrchestratorURL:http://o:8090 ControlPlaneURL:http://cp}",
 		"{TemplateSource:prebuilt DefaultRelease:standard-1 TemplateCacheDir:/tc Pinned:agents=v1@" + strings.Repeat("a", 64) + " Dir:/img AgentSizes:8cpu-32gb}",
 		"{Account:acct Key:key Container:c}",
@@ -121,8 +120,6 @@ func TestUnusableValuesAreIgnoredWithAWarning(t *testing.T) {
 		key, value string
 		check      func(*Config) bool
 	}{
-		{"WORKER_MAX_SESSIONS", "abc", func(c *Config) bool { return c.Capacity.MaxSessions == 200 }},
-		{"WORKER_MAX_SESSIONS", "-3", func(c *Config) bool { return c.Capacity.MaxSessions == 200 }},
 		{"WORKER_ALLOCATABLE_VCPUS", "0", func(c *Config) bool { return c.Capacity.AllocatableVCPUs == runtime.NumCPU() }},
 		{"WORKER_CPU_OVERCOMMIT_RATIO", "0.5", func(c *Config) bool { return c.Capacity.CPUOvercommitRatio == 4 }},
 		{"WORKER_MEMORY_OVERCOMMIT_RATIO", "lots", func(c *Config) bool { return c.Capacity.MemoryOvercommitRatio == 1 }},
@@ -163,12 +160,12 @@ func TestRestatingTheDefaultIsNotAWarning(t *testing.T) {
 // tokens are used exactly as set.
 func TestOnlyNumbersAndNamesAreTrimmed(t *testing.T) {
 	c := load(envOf(map[string]string{
-		"WORKER_MAX_SESSIONS": " 50 ", "IDE_PORT": "+4000",
+		"SLOT_COUNT": " 50 ", "IDE_PORT": "+4000",
 		"WORKER_TOKEN": "tok ", "WORKER_ID": " w1", "WORKER_POOL": "p ", "WORKER_BIND": " :9876",
 		"WORKER_ADVERTISE_URL": "http://w ", "ORCHESTRATOR_URL": " http://o", "CONTROL_PLANE_INTERNAL_URL": "http://cp ",
 	}))
-	if len(c.Warnings) != 0 || c.Capacity.MaxSessions != 50 || c.Services.IDEPort != 4000 {
-		t.Fatalf("sessions %d, ide port %d, warnings %v", c.Capacity.MaxSessions, c.Services.IDEPort, c.Warnings)
+	if len(c.Warnings) != 0 || c.Capacity.SlotCount != 50 || c.Services.IDEPort != 4000 {
+		t.Fatalf("slots %d, ide port %d, warnings %v", c.Capacity.SlotCount, c.Services.IDEPort, c.Warnings)
 	}
 	want := Identity{ID: " w1", Pool: "p ", AdvertiseURL: "http://w ", Bind: " :9876", Token: "tok ",
 		OrchestratorURL: " http://o", ControlPlaneURL: "http://cp "}

@@ -87,7 +87,9 @@ func (s *Store) Add(sess *Session) error {
 	if _, exists := s.sessions[sess.ID]; exists {
 		return fmt.Errorf("session %s already exists", sess.ID)
 	}
-	if len(s.sessions) >= s.max {
+	// max <= 0: no limit. The worker sets none: admission bounds what runs
+	// (network slots, CPU, memory, disk) and paused sandboxes cost only disk.
+	if s.max > 0 && len(s.sessions) >= s.max {
 		return fmt.Errorf("session limit reached (%d)", s.max)
 	}
 

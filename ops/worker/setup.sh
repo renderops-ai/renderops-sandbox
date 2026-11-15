@@ -62,7 +62,6 @@ if [ ! -f "$ENV_FILE" ]; then
 		printf 'WORKER_DISK_RESERVE_GB=%s\n' "${WORKER_DISK_RESERVE_GB:-}"
 		printf 'WORKER_CPU_OVERCOMMIT_RATIO=%s\n' "${WORKER_CPU_OVERCOMMIT_RATIO:-4}"
 		printf 'WORKER_MEMORY_OVERCOMMIT_RATIO=%s\n' "${WORKER_MEMORY_OVERCOMMIT_RATIO:-1}"
-		printf 'WORKER_MAX_SESSIONS=%s\n' "${WORKER_MAX_SESSIONS:-200}"
 		# Agent sizes this worker builds templates and pools for (each costs its
 		# guest memory on disk at every start); empty means 2cpu-4gb,2cpu-8gb.
 		printf 'WORKER_AGENT_SIZES=%s\n' "${WORKER_AGENT_SIZES:-}"

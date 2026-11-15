@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -431,5 +432,18 @@ func TestRecoveryStampsTheReleaseOnOldPausedSessions(t *testing.T) {
 		if sess.FirecrackerVersionAtPause == "" {
 			t.Fatalf("session %s lost its release in the manifest", sess.ID)
 		}
+	}
+}
+
+// The worker keeps any number of sandboxes: admission bounds the running ones.
+func TestStoreWithoutALimit(t *testing.T) {
+	store := NewStore(0)
+	for i := range 5000 {
+		if err := store.Add(&Session{ID: fmt.Sprintf("s-%d", i)}); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	if store.Count() != 5000 {
+		t.Fatalf("count = %d", store.Count())
 	}
 }

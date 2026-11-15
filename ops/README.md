@@ -307,16 +307,18 @@ runtime cold-build fallback is for development.
 ### Capacity and networking
 
 The worker derives network-slot capacity from physical vCPUs multiplied by
-`WORKER_CPU_OVERCOMMIT_RATIO`, capped by `WORKER_MAX_SESSIONS`. Do not manually
+`WORKER_CPU_OVERCOMMIT_RATIO`: one slot per running sandbox. Do not manually
 maintain a separate static slot count. CPU is over-committed 4x and memory not
 at all, as E2B does; keep the orchestrator's ratios the same as the workers'.
+Running sandboxes are bounded by those slots and by CPU, memory and disk
+admission. Paused sandboxes hold no slot, CPU or memory, only disk, so nothing
+caps how many a worker keeps (there is no per-worker session cap).
 
 Common controls:
 
 ```text
 WORKER_CPU_OVERCOMMIT_RATIO=4
 WORKER_MEMORY_OVERCOMMIT_RATIO=1
-WORKER_MAX_SESSIONS=200
 MAX_CONCURRENT_PROVISIONS=8
 WORKER_MAX_TERMINALS_PER_SANDBOX=8
 ```

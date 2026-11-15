@@ -86,3 +86,34 @@ func TestAdmissionAppliesCPUOvercommitOnly(t *testing.T) {
 		t.Fatalf("overflow error=%v", err)
 	}
 }
+
+// Slots bound running sandboxes only: a paused sandbox frees its slot, and
+// resuming it needs one again.
+func TestAdmissionSlotsCountOnlyRunningSandboxes(t *testing.T) {
+	admission := NewAdmission(8, 8192, 100, 2, 1, 1)
+	req := func(id string) plane.CreateRequest {
+		return plane.CreateRequest{SandboxID: id, VCPUs: 1, MemoryMB: 256, DiskGB: 1}
+	}
+	for _, id := range []string{"a", "b"} {
+		if err := admission.ReserveCreate(req(id)); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+	if err := admission.ReserveCreate(req("c")); !errors.Is(err, plane.ErrNoCapacity) {
+		t.Fatalf("third running sandbox on two slots = %v, want no capacity", err)
+	}
+	admission.MarkPaused("a")
+	if err := admission.ReserveCreate(req("c")); err != nil {
+		t.Fatalf("create after a pause freed a slot: %v", err)
+	}
+	if err := admission.ReserveResume("a"); !errors.Is(err, plane.ErrNoCapacity) {
+		t.Fatalf("resume with no free slot = %v, want no capacity", err)
+	}
+	admission.Release("b")
+	if err := admission.ReserveResume("a"); err != nil {
+		t.Fatalf("resume once a slot is free: %v", err)
+	}
+	if c := admission.Capacity(); c.FreeSlots != 0 || c.ReservedSandboxes != 2 {
+		t.Fatalf("capacity = %+v", c)
+	}
+}

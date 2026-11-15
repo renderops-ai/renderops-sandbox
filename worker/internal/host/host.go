@@ -51,7 +51,6 @@ func Init(cfg *workerconfig.Config) (*Host, error) {
 		"worker capacity resolved",
 		"physical_vcpus", capacity.PhysicalVCPUs,
 		"cpu_overcommit_ratio", capacity.CPUOvercommitRatio,
-		"max_sessions", capacity.MaxSessions,
 		"network_slots", capacity.NetworkSlots,
 		"network_slots_explicit", capacity.NetworkSlotsExplicit,
 	)

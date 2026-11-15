@@ -30,8 +30,7 @@ type Jail struct {
 type Capacity struct {
 	AllocatableVCPUs        int     // WORKER_ALLOCATABLE_VCPUS (default: the host's CPUs)
 	CPUOvercommitRatio      float64 // WORKER_CPU_OVERCOMMIT_RATIO
-	MaxSessions             int     // WORKER_MAX_SESSIONS
-	SlotCount               int     // SLOT_COUNT; 0 = vCPUs × CPU ratio, at most MaxSessions
+	SlotCount               int     // SLOT_COUNT; 0 = vCPUs × CPU ratio
 	MaxConcurrentProvisions int     // MAX_CONCURRENT_PROVISIONS (default: the host's CPUs)
 	AllocatableMemoryMB     int     // WORKER_ALLOCATABLE_MEMORY_MB; 0 = unset (no registration)
 	MemoryOvercommitRatio   float64 // WORKER_MEMORY_OVERCOMMIT_RATIO
@@ -157,7 +156,6 @@ func load(getenv func(string) string) *Config {
 		Capacity: Capacity{
 			AllocatableVCPUs:        r.positive("WORKER_ALLOCATABLE_VCPUS", cpus),
 			CPUOvercommitRatio:      r.ratio("WORKER_CPU_OVERCOMMIT_RATIO", 4),
-			MaxSessions:             r.positive("WORKER_MAX_SESSIONS", 200),
 			SlotCount:               r.positive("SLOT_COUNT", 0),
 			MaxConcurrentProvisions: r.positive("MAX_CONCURRENT_PROVISIONS", cpus),
 			AllocatableMemoryMB:     r.positive("WORKER_ALLOCATABLE_MEMORY_MB", 0),
@@ -244,7 +242,7 @@ func (c *Config) LogAttrs() []any {
 			"advertise_url", c.Identity.AdvertiseURL, "orchestrator_url", c.Identity.OrchestratorURL,
 			"control_plane_url", c.Identity.ControlPlaneURL, "token", isSet(c.Identity.Token)),
 		slog.Group("capacity", "vcpus", c.Capacity.AllocatableVCPUs, "cpu_overcommit", c.Capacity.CPUOvercommitRatio,
-			"max_sessions", c.Capacity.MaxSessions, "slot_count", c.Capacity.SlotCount,
+			"slot_count", c.Capacity.SlotCount,
 			"memory_mb", c.Capacity.AllocatableMemoryMB, "memory_overcommit", c.Capacity.MemoryOvercommitRatio,
 			"disk_cap_gb", c.Capacity.DiskCapGB, "disk_reserve_gb", c.Capacity.DiskReserveGB,
 			"disk_overcommit", c.Capacity.DiskOvercommitRatio, "max_provisions", c.Capacity.MaxConcurrentProvisions),

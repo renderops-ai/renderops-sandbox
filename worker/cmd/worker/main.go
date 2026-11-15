@@ -115,7 +115,7 @@ func reportInventory(ctx context.Context, client *orchestrator.Client, workerID 
 	return nil
 }
 
-func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Client, identity workerconfig.Identity, allocatableMemoryMB int, maxSessions int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager, mv moves) {
+func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Client, identity workerconfig.Identity, allocatableMemoryMB int, maxRunning int, physicalVCPUs int, supportedImages []string, capacity func() plane.Capacity, sessions *session.Manager, mv moves) {
 	if client == nil {
 		slog.Warn("ORCHESTRATOR_URL not set; worker registration and heartbeat are disabled")
 		return
@@ -128,7 +128,7 @@ func startOrchestratorRegistration(ctx context.Context, client *orchestrator.Cli
 		AllocatableVCPUs:    physicalVCPUs,
 		AllocatableMemoryMB: allocatableMemoryMB,
 		AllocatableDiskGB:   currentCapacity.AllocatableDiskGB,
-		MaxSandboxes:        maxSessions,
+		MaxSandboxes:        maxRunning,
 		SupportedImages:     supportedImages,
 		RuntimeClass:        mv.runtimeClass,
 		CheckpointStore:     mv.checkpointStore,
@@ -224,7 +224,8 @@ func main() {
 	}
 	vmManager := h.VMManager
 	slotCount := h.SlotCount
-	maxSessions := h.Capacity.MaxSessions
+	// Running sandboxes need a network slot each; paused ones are not capped.
+	maxRunning := slotCount
 	resolvedRootfs, err := filepath.EvalSymlinks(cfg.RootfsPath)
 	if err != nil {
 		slog.Error("resolve immutable rootfs failed", "path", cfg.RootfsPath, "err", err)
@@ -271,7 +272,7 @@ func main() {
 		h.Capacity.PhysicalVCPUs,
 		cfg.Capacity.AllocatableMemoryMB,
 		1,
-		maxSessions,
+		maxRunning,
 		h.Capacity.CPUOvercommitRatio,
 		cfg.Capacity.MemoryOvercommitRatio,
 	)
@@ -390,7 +391,7 @@ func main() {
 		vmManager,
 		images,
 		baseCfg,
-		maxSessions,
+		0,             // no cap on sandboxes kept: admission bounds the running ones
 		5*time.Minute, // default idle timeout (per-session values from the request override)
 		24*time.Hour,  // default max lifetime
 		onState,
@@ -541,7 +542,7 @@ func main() {
 	}()
 
 	registrationCtx, stopRegistration := context.WithCancel(context.Background())
-	startOrchestratorRegistration(registrationCtx, orchestrationClient, cfg.Identity, cfg.Capacity.AllocatableMemoryMB, maxSessions, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr,
+	startOrchestratorRegistration(registrationCtx, orchestrationClient, cfg.Identity, cfg.Capacity.AllocatableMemoryMB, maxRunning, h.Capacity.PhysicalVCPUs, supportedImages, admission.Capacity, sessionMgr,
 		moves{runtimeClass: runtimeClass, checkpointStore: checkpointStore, release: workerServer.ReleaseMoved})
 
 	stop := make(chan os.Signal, 1)

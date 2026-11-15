@@ -99,7 +99,8 @@ func (a *Admission) ReserveResume(sandboxID string) error {
 		return nil
 	}
 	capacity := a.capacityLocked()
-	if capacity.AllocatableVCPUs-capacity.ReservedVCPUs < item.vcpus ||
+	if capacity.FreeSlots < 1 ||
+		capacity.AllocatableVCPUs-capacity.ReservedVCPUs < item.vcpus ||
 		capacity.AllocatableMemoryMB-capacity.ReservedMemoryMB < item.memoryMB {
 		return plane.ErrNoCapacity
 	}
@@ -146,9 +147,11 @@ func (a *Admission) capacityLocked() plane.Capacity {
 		AllocatableDiskGB:   a.allocatableDiskGB,
 		ReservedSandboxes:   len(a.reservations),
 	}
+	running := 0
 	for _, item := range a.reservations {
 		capacity.ReservedDiskGB += item.diskGB
 		if !item.paused {
+			running++
 			capacity.ReservedVCPUs += item.vcpus
 			capacity.ReservedMemoryMB += item.memoryMB
 		}
@@ -159,7 +162,8 @@ func (a *Admission) capacityLocked() plane.Capacity {
 			capacity.AllocatableDiskGB = detected
 		}
 	}
-	capacity.FreeSlots = capacity.MaxSlots - capacity.ReservedSandboxes
+	// A slot is a running sandbox's network: paused ones hold none.
+	capacity.FreeSlots = capacity.MaxSlots - running
 	if capacity.FreeSlots < 0 {
 		capacity.FreeSlots = 0
 	}
