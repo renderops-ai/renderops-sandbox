@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -343,6 +344,15 @@ func TestGRPCMoreTypedErrors(t *testing.T) {
 		sandboxes, _ := grpcClients(t, service)
 		_, err := sandboxes.PauseSandbox(withToken(testControlToken), &orchestratorv1.PauseSandboxRequest{SandboxId: "sandbox-1"})
 		if reason, _ := errorReason(err); status.Code(err) != codes.FailedPrecondition || reason != orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_INVALID_STATE {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("running sandbox limit", func(t *testing.T) {
+		service, store := placedService("", &fakeWorkerClient{})
+		store.reserveErrors = []error{fmt.Errorf("%w: 10 running, the limit is 10", orchestrator.ErrSandboxLimit)}
+		sandboxes, _ := grpcClients(t, service)
+		_, err := sandboxes.ProvisionSandbox(withToken(testControlToken), &orchestratorv1.ProvisionSandboxRequest{SandboxId: "sandbox-1", Vcpus: 1, MemoryMb: 128, DiskGb: 1})
+		if reason, _ := errorReason(err); status.Code(err) != codes.ResourceExhausted || reason != orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SANDBOX_LIMIT {
 			t.Fatalf("err = %v", err)
 		}
 	})

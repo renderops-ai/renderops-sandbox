@@ -49,6 +49,9 @@ func (c *Client) ReserveMove(
 	if currentWorkerID == nil || *currentWorkerID != fromWorkerID || currentState != "paused" {
 		return orchestrator.Placement{}, orchestrator.ErrInvalidState
 	}
+	if err := enforceRunningLimit(ctx, tx, sandboxID); err != nil {
+		return orchestrator.Placement{}, err
+	}
 
 	var pool, runtimeClass, checkpointStore string
 	err = tx.QueryRow(ctx, `

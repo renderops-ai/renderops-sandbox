@@ -120,7 +120,27 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			idleTimeout := resolveDuration(createReq.IdleTimeoutS, tc.SessionIdleTimeout, tc.SessionMaxLifetime)
 			maxLifetime := resolveDuration(createReq.MaxLifetimeS, tc.SessionMaxLifetime, tc.SessionMaxLifetime)
 
+			// Refuse before the sandbox's row is written, so a refused create
+			// leaves nothing in the owner's list. Placement enforces the same
+			// limit atomically (two creates at once).
+			running, limit, err := usageLogger.RunningSandboxes(r.Context(), auth.TenantID)
+			if err != nil {
+				slog.Error("running sandbox count failed", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "err", err)
+				writeTerminalError(w, http.StatusInternalServerError, "provision_failed", "could not check your running sandboxes; retry the request", requestID)
+				return
+			}
+			if running >= limit {
+				slog.Info("sandbox create refused by running limit", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "running", running, "limit", limit)
+				writeSandboxLimit(w, requestID, limit)
+				return
+			}
+
 			sess, err := mgr.Create(r.Context(), auth.TenantID, auth.Billing.Model, image, createReq.Env, size.VCPUs, size.MemoryMB, size.DiskGB, internet, idleTimeout, maxLifetime)
+			if errors.Is(err, orchestrator.ErrSandboxLimit) {
+				slog.Info("sandbox create refused by running limit", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "limit", limit, "err", err)
+				writeSandboxLimit(w, requestID, limit)
+				return
+			}
 			if err != nil {
 				slog.Error("failed to create session", "err", err)
 				status := http.StatusInternalServerError
@@ -194,8 +214,8 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 					ExpiresAt:    sess.LastUsed.Add(sess.IdleTimeout).Format(time.RFC3339),
 				},
 				Limits: &SessionLimits{
-					MaxSessions:    tc.MaxSessions,
-					ActiveSessions: 0, // no per-tenant count yet
+					MaxSessions:    limit,
+					ActiveSessions: running + 1, // counted before this one started
 					MaxExecutionMs: int(tc.MaxExecTimeout.Milliseconds()),
 					IdleTimeoutMs:  int(sess.IdleTimeout.Milliseconds()),
 				},

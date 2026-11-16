@@ -104,6 +104,10 @@ func (e *userError) Unwrap() error { return e.err }
 
 func asUserError(message string, err error) error { return &userError{message: message, err: err} }
 
+// sandboxLimitMessage is what a session shows when its owner already runs as
+// many sandboxes as the limit allows.
+const sandboxLimitMessage = "You've reached your limit of running sandboxes. Pause or delete one, then start the session again."
+
 // userMessage is what the session shows for err.
 func userMessage(err error, fallback string) string {
 	var ue *userError
@@ -222,6 +226,8 @@ func (rt *SandboxRuntime) Ensure(ctx context.Context, s *Session, emit EmitFunc)
 		switch {
 		case errors.Is(err, orchestrator.ErrNoCapacity):
 			return nil, asUserError("No sandbox capacity is available right now. Start the session again in a few minutes.", err)
+		case errors.Is(err, orchestrator.ErrSandboxLimit):
+			return nil, asUserError(sandboxLimitMessage, err)
 		case errors.Is(err, controlplane.ErrSandboxGone):
 			return nil, asUserError("This session's sandbox has expired or was deleted.", err)
 		case errors.Is(err, controlplane.ErrSandboxIDConflict):
@@ -237,6 +243,9 @@ func (rt *SandboxRuntime) Ensure(ctx context.Context, s *Session, emit EmitFunc)
 	if info.State == plane.StatePaused {
 		log.Info("resuming the session sandbox")
 		if err := rt.Sandboxes.Resume(ctx, sandboxID); err != nil {
+			if errors.Is(err, orchestrator.ErrSandboxLimit) {
+				return nil, asUserError(sandboxLimitMessage, err)
+			}
 			return nil, fmt.Errorf("resume sandbox: %w", err)
 		}
 		g.resumed = true
@@ -351,6 +360,9 @@ func (g *sandboxGuest) refresh(ctx context.Context) error {
 	if info.State == plane.StatePaused {
 		g.log.Info("sandbox was paused under a running session; resuming it")
 		if err := g.rt.Sandboxes.Resume(ctx, g.sandboxID); err != nil {
+			if errors.Is(err, orchestrator.ErrSandboxLimit) {
+				return asUserError(sandboxLimitMessage, err)
+			}
 			return fmt.Errorf("resume sandbox: %w", err)
 		}
 		regrant = true

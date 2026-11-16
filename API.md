@@ -106,6 +106,7 @@ id):
 | --- | --- | --- | --- |
 | 404 | `sandbox_not_found` | The sandbox is no longer running (its VM was reclaimed) | no: create a new one |
 | 409 | `sandbox_not_active` | The sandbox is in a state that does not allow the call | after it changes state |
+| 429 | `sandbox_limit_reached` | Resuming the paused sandbox (explicitly, or to run a command) would pass the account's running-sandbox limit | after pausing or deleting another sandbox |
 | 503 | `no_capacity` | No worker can fit the sandbox right now | yes, with backoff |
 | 503 | `scheduler_busy` | Placement is contended | yes, with backoff |
 | 503 | `sandbox_unavailable` | The sandbox's worker or the scheduler could not be reached, or the call timed out | yes, with backoff |
@@ -212,8 +213,8 @@ Success: `201 Created`
     "expires_at": "2026-08-17T11:02:00Z"
   },
   "limits": {
-    "max_sessions": 100,
-    "active_sessions": 0,
+    "max_sessions": 10,
+    "active_sessions": 1,
     "max_execution_ms": 30000,
     "idle_timeout_ms": 120000
   },
@@ -224,8 +225,11 @@ Success: `201 Created`
 }
 ```
 
-`limits.active_sessions` is currently a placeholder and is always `0`; do not
-use it for quota decisions.
+`limits.max_sessions` is how many sandboxes the account may have running at
+once, and `limits.active_sessions` how many it had running, this one included,
+when it was created. Running means starting, active or resuming; paused
+sandboxes don't count. A create or resume at the limit is refused with
+`429 sandbox_limit_reached` until one of them is paused or deleted.
 
 Important failures:
 
@@ -234,6 +238,7 @@ Important failures:
 | `400` | `invalid_resources` | The size or resource tuple is unsupported |
 | `403` | `sessions_not_allowed` | Current execution policy disables sessions |
 | `402` | n/a | Profile has insufficient balance |
+| `429` | `sandbox_limit_reached` | The account already runs `max_sessions` sandboxes; pause or delete one first (retrying alone doesn't help) |
 | `503` | `no_capacity` | No healthy worker can admit the sandbox |
 | `503` | `scheduler_busy` | Durable placement remained contended after retries |
 | `500` | `provision_failed` | Worker boot or lifecycle coordination failed |

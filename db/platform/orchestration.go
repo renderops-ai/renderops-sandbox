@@ -246,6 +246,10 @@ func (c *Client) ReservePlacement(
 		return placement, nil
 	}
 
+	if err := enforceRunningLimit(ctx, tx, sandboxID); err != nil {
+		return orchestrator.Placement{}, err
+	}
+
 	var placement orchestrator.Placement
 	placement.SandboxID = sandboxID
 	placement.State = "provisioning"
@@ -460,6 +464,9 @@ func (c *Client) ReserveResume(
 	}
 	if currentState != "paused" {
 		return orchestrator.ErrInvalidState
+	}
+	if err := enforceRunningLimit(ctx, tx, sandboxID); err != nil {
+		return err
 	}
 
 	var workerReady bool

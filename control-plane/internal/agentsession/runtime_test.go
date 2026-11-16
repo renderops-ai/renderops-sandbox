@@ -26,6 +26,7 @@ type fakeSandboxes struct {
 	state     plane.SessionState
 	owner     string
 	createErr error
+	resumeErr error
 	specs     []controlplane.SandboxSpec
 	scripts   []string
 	exec      func(script string) plane.ExecResult
@@ -65,6 +66,9 @@ func (f *fakeSandboxes) Resume(context.Context, string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("resume")
+	if f.resumeErr != nil {
+		return f.resumeErr
+	}
 	f.state = plane.StateActive
 	return nil
 }
@@ -334,6 +338,13 @@ func TestEnsureFailures(t *testing.T) {
 		{"no capacity", func(env *runtimeEnv, _ *Session) {
 			env.sandboxes.createErr = fmt.Errorf("provision: %w", orchestrator.ErrNoCapacity)
 		}, "No sandbox capacity"},
+		{"running limit on create", func(env *runtimeEnv, _ *Session) {
+			env.sandboxes.createErr = fmt.Errorf("provision: %w", orchestrator.ErrSandboxLimit)
+		}, "limit of running sandboxes"},
+		{"running limit on resume", func(env *runtimeEnv, _ *Session) {
+			env.sandboxes.state = plane.StatePaused
+			env.sandboxes.resumeErr = fmt.Errorf("resume: %w", orchestrator.ErrSandboxLimit)
+		}, "limit of running sandboxes"},
 		{"sandbox gone", func(env *runtimeEnv, _ *Session) {
 			env.sandboxes.createErr = fmt.Errorf("x: %w", controlplane.ErrSandboxGone)
 		}, "expired or was deleted"},

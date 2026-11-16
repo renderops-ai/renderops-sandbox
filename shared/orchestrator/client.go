@@ -259,6 +259,8 @@ func clientError(err error) error {
 			return fmt.Errorf("%w: %s", ErrSandboxNotFound, st.Message())
 		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_INVALID_STATE:
 			return fmt.Errorf("%w: %s", ErrInvalidState, st.Message())
+		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SANDBOX_LIMIT:
+			return fmt.Errorf("%w: %s", ErrSandboxLimit, st.Message())
 		case orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SANDBOX_LOST:
 			return &plane.LostError{Reason: orchestratorErr.GetLostReason()}
 		}

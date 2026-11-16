@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/handler"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/middleware"
@@ -14,6 +15,7 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -91,6 +93,125 @@ func TestSessionCreateReturnsServiceUnavailableWhenCapacityIsExhausted(t *testin
 	}
 	if response.Code != "no_capacity" {
 		t.Fatalf("code=%q want no_capacity", response.Code)
+	}
+}
+
+// A create at the owner's running limit is refused before anything is
+// written, with the limit in the message and no advice to retry.
+func TestSessionCreateRefusedAtTheRunningLimit(t *testing.T) {
+	sessions := &fakeSessionService{sessions: map[string]*plane.SessionInfo{}}
+	server := newTestServer(t, testDeps{
+		resolver: &fakePlatformService{
+			record:       platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10},
+			running:      10,
+			sandboxLimit: 10,
+		},
+		sessionSvc: sessions,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/session", nil)
+	req.Header.Set("Authorization", "Bearer ro_live_test-key")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var response handler.APIError
+	if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != "sandbox_limit_reached" || !strings.Contains(response.Message, "10 running sandboxes") || strings.Contains(response.Message, "retry") {
+		t.Fatalf("response = %+v", response)
+	}
+	if len(sessions.sessions) != 0 {
+		t.Fatalf("a refused create started a sandbox: %v", sessions.sessions)
+	}
+}
+
+// Two creates at once can both pass the first count; the one placement
+// refuses is the same 429.
+func TestSessionCreateRefusedByPlacementAtTheRunningLimit(t *testing.T) {
+	server := newTestServer(t, testDeps{
+		resolver: &fakePlatformService{
+			record:       platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10},
+			running:      9,
+			sandboxLimit: 10,
+		},
+		sessionSvc: &fakeSessionService{
+			sessions:  map[string]*plane.SessionInfo{},
+			createErr: fmt.Errorf("provision sandbox: %w", orchestrator.ErrSandboxLimit),
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/session", nil)
+	req.Header.Set("Authorization", "Bearer ro_live_test-key")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var response handler.APIError
+	if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != "sandbox_limit_reached" {
+		t.Fatalf("code=%q want sandbox_limit_reached", response.Code)
+	}
+}
+
+// A created sandbox reports the owner's running count (with itself) and limit.
+func TestSessionCreateReportsRunningSandboxes(t *testing.T) {
+	server := newTestServer(t, testDeps{
+		resolver: &fakePlatformService{
+			record:       platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10},
+			running:      3,
+			sandboxLimit: 10,
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/session", nil)
+	req.Header.Set("Authorization", "Bearer ro_live_test-key")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp handler.CreateSessionResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Limits == nil || resp.Limits.ActiveSessions != 4 || resp.Limits.MaxSessions != 10 {
+		t.Fatalf("limits = %+v, want 4 of 10", resp.Limits)
+	}
+}
+
+// When the running count can't be read, nothing is created.
+func TestSessionCreateFailsWhenTheRunningCountFails(t *testing.T) {
+	sessions := &fakeSessionService{sessions: map[string]*plane.SessionInfo{}}
+	server := newTestServer(t, testDeps{
+		resolver: &fakePlatformService{
+			record:     platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10},
+			runningErr: errors.New("database unreachable"),
+		},
+		sessionSvc: sessions,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/session", nil)
+	req.Header.Set("Authorization", "Bearer ro_live_test-key")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "database unreachable") {
+		t.Fatalf("body leaks internals: %s", rec.Body.String())
+	}
+	if len(sessions.sessions) != 0 {
+		t.Fatalf("a create without a running count started a sandbox: %v", sessions.sessions)
 	}
 }
 
@@ -482,6 +603,9 @@ type fakePlatformService struct {
 	auditCh       chan platform.AuditEvent
 	runCh         chan platform.SandboxRun // receives each InsertSandboxRun when set
 	sandboxLogCh  chan platform.SandboxLog // receives each InsertSandboxLog when set
+	running       int                      // RunningSandboxes' count
+	sandboxLimit  int                      // RunningSandboxes' limit; 0 = the test policy's 50
+	runningErr    error                    // RunningSandboxes fails with it when set
 }
 
 func (f *fakePlatformService) ResolveKey(keyHash string) (platform.KeyRecord, error) {
@@ -534,6 +658,17 @@ func (f *fakePlatformService) InsertSandboxRun(ctx context.Context, run platform
 }
 func (f *fakePlatformService) ListSandboxes(ctx context.Context, userID string) ([]platform.SandboxListItem, error) {
 	return nil, nil
+}
+
+func (f *fakePlatformService) RunningSandboxes(ctx context.Context, userID string) (int, int, error) {
+	if f.runningErr != nil {
+		return 0, 0, f.runningErr
+	}
+	limit := f.sandboxLimit
+	if limit == 0 {
+		limit = 50
+	}
+	return f.running, limit, nil
 }
 
 func (f *fakePlatformService) GetProfile(userID string) (platform.Profile, error) {

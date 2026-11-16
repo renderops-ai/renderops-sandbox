@@ -203,6 +203,8 @@ enum OrchestratorErrorReason {
   ORCHESTRATOR_ERROR_REASON_INVALID_STATE = 5;
   // The sandbox's VM is gone; it can only be removed.
   ORCHESTRATOR_ERROR_REASON_SANDBOX_LOST = 6;
+  // The owner already runs as many sandboxes as its policy allows.
+  ORCHESTRATOR_ERROR_REASON_SANDBOX_LIMIT = 7;
 }
 
 message OrchestratorError {

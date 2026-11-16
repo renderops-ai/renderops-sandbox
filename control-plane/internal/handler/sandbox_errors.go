@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/renderops-ai/renderops-sandbox/shared/orchestrator"
@@ -23,6 +24,8 @@ func writeSandboxCallError(w http.ResponseWriter, requestID, sessionID string, e
 		writeTerminalError(w, http.StatusNotFound, "sandbox_not_found", "this sandbox is no longer running; create a new one", requestID)
 	case errors.Is(err, plane.ErrSandboxNotActive), errors.Is(err, orchestrator.ErrInvalidState):
 		writeTerminalError(w, http.StatusConflict, "sandbox_not_active", "the sandbox is not in a state that allows this right now", requestID)
+	case errors.Is(err, orchestrator.ErrSandboxLimit):
+		writeSandboxLimit(w, requestID, 0)
 	case errors.Is(err, orchestrator.ErrNoCapacity), errors.Is(err, plane.ErrNoCapacity):
 		writeTerminalError(w, http.StatusServiceUnavailable, "no_capacity", "no capacity for this sandbox right now; retry shortly", requestID)
 	case errors.Is(err, orchestrator.ErrPlacementBusy):
@@ -32,4 +35,16 @@ func writeSandboxCallError(w http.ResponseWriter, requestID, sessionID string, e
 	default:
 		writeTerminalError(w, http.StatusInternalServerError, "sandbox_operation_failed", "the sandbox could not complete the request", requestID)
 	}
+}
+
+// writeSandboxLimit answers a create or resume refused because the owner
+// already runs as many sandboxes as its limit allows (limit, when known).
+// Retrying doesn't help until one of them is paused or deleted, so the
+// message doesn't say to retry.
+func writeSandboxLimit(w http.ResponseWriter, requestID string, limit int) {
+	message := "you have reached your limit of running sandboxes; pause or delete one first"
+	if limit > 0 {
+		message = fmt.Sprintf("you have reached your limit of %d running sandboxes; pause or delete one first", limit)
+	}
+	writeTerminalError(w, http.StatusTooManyRequests, "sandbox_limit_reached", message, requestID)
 }

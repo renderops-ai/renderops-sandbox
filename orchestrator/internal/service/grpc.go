@@ -315,6 +315,8 @@ func orchestratorStatus(err error) error {
 		return statusWithReason(codes.NotFound, err, orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SANDBOX_NOT_FOUND, "")
 	case errors.Is(err, orchestrator.ErrInvalidState):
 		return statusWithReason(codes.FailedPrecondition, err, orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_INVALID_STATE, "")
+	case errors.Is(err, orchestrator.ErrSandboxLimit):
+		return statusWithReason(codes.ResourceExhausted, err, orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_SANDBOX_LIMIT, "")
 	// The worker's own typed outcomes, passed through from a pause or resume.
 	case errors.Is(err, plane.ErrNoCapacity):
 		return statusWithReason(codes.ResourceExhausted, err, orchestratorv1.OrchestratorErrorReason_ORCHESTRATOR_ERROR_REASON_NO_CAPACITY, "")

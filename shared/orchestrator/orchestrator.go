@@ -17,6 +17,9 @@ var (
 	ErrWorkerNotFound  = errors.New("worker not found")
 	ErrSandboxNotFound = errors.New("sandbox not found")
 	ErrInvalidState    = errors.New("sandbox lifecycle transition is no longer valid")
+	// ErrSandboxLimit means the owner already has as many running sandboxes as
+	// the execution policy allows (max_sessions); paused ones don't count.
+	ErrSandboxLimit = errors.New("running sandbox limit reached")
 )
 
 // TokenMetadata is the gRPC metadata key that carries a caller's token: the
