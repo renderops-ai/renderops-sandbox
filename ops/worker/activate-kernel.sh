@@ -34,7 +34,10 @@ if [ "${#EXPECTED}" -ne 64 ]; then
 	exit 1
 fi
 
-test -f "$MANIFEST"
+[ -f "$MANIFEST" ] || {
+	echo "$MANIFEST is missing: this worker's assets aren't installed (run the worker setup)" >&2
+	exit 1
+}
 test -f "$KERNEL_FILE"
 ACTUAL="$(sha256sum "$KERNEL_FILE" | awk '{ print $1 }')"
 if [ "$ACTUAL" != "$EXPECTED" ]; then

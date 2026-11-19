@@ -32,7 +32,10 @@ if [ "${#EXPECTED}" -ne 64 ]; then
 	exit 1
 fi
 
-test -f "$MANIFEST"
+[ -f "$MANIFEST" ] || {
+	echo "$MANIFEST is missing: this worker's assets aren't installed (run the worker setup)" >&2
+	exit 1
+}
 install -d -m 0755 "$VERSIONS_DIR"
 STAGE="$(mktemp -d "$ROOTFS_DIR/.rootfs-stage.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -51,8 +54,11 @@ TARGET="$VERSIONS_DIR/$TARGET_NAME"
 if [ -e "$TARGET" ]; then
 	INSTALLED="$(sha256sum "$TARGET" | awk '{ print $1 }')"
 	if [ "$INSTALLED" != "$EXPECTED" ]; then
-		echo "existing rootfs version $VERSION has a different checksum" >&2
-		exit 1
+		# A redeploy of the same commit builds the rootfs again, and the build
+		# isn't byte-for-byte reproducible. Versions are immutable: keep the
+		# installed copy, verified when it was installed and at every worker start.
+		echo "rootfs version $VERSION is already installed ($INSTALLED); keeping it"
+		EXPECTED="$INSTALLED"
 	fi
 else
 	chmod 0644 "$CANDIDATE"

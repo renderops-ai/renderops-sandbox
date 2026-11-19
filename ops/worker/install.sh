@@ -163,6 +163,20 @@ if [ ! -f /opt/renderops/worker/assets/manifest.sha256 ] &&
   exit 1
 fi
 
+# A new host has only the asset bundle setup.sh left there. The worker unpacks
+# it at its first start, but the activations below need it unpacked now: do it
+# as the worker does (worker/internal/bootstrap/assets.go) - extract, verify
+# against the manifest, record the bundle so the worker won't extract it again.
+ASSETS=/opt/renderops/worker/assets
+BUNDLE=/opt/renderops/worker/renderops-assets.tar.gz
+if [ ! -f "$ASSETS/manifest.sha256" ] && [ -f "$BUNDLE" ]; then
+  install -d -m 0755 "$ASSETS"
+  tar -xzf "$BUNDLE" -C "$ASSETS"
+  (cd "$ASSETS" && sha256sum -c --quiet manifest.sha256)
+  sha256sum "$BUNDLE" | awk '{ print $1 }' > "$ASSETS/.installed-bundle"
+  echo "unpacked the first asset bundle"
+fi
+
 set_env_value() {
   local key="$1"
   local value="$2"

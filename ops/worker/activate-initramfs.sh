@@ -37,7 +37,10 @@ if [ "${#EXPECTED}" -ne 64 ]; then
 	exit 1
 fi
 
-test -f "$MANIFEST"
+[ -f "$MANIFEST" ] || {
+	echo "$MANIFEST is missing: this worker's assets aren't installed (run the worker setup)" >&2
+	exit 1
+}
 test -f "$INITRAMFS_FILE"
 ACTUAL="$(sha256sum "$INITRAMFS_FILE" | awk '{ print $1 }')"
 if [ "$ACTUAL" != "$EXPECTED" ]; then
@@ -50,8 +53,11 @@ TARGET="$VERSIONS_DIR/initramfs-$VERSION.cpio.gz"
 if [ -e "$TARGET" ]; then
 	INSTALLED="$(sha256sum "$TARGET" | awk '{ print $1 }')"
 	if [ "$INSTALLED" != "$EXPECTED" ]; then
-		echo "existing initramfs version $VERSION has a different checksum" >&2
-		exit 1
+		# A redeploy of the same commit builds the initramfs again, and the build
+		# isn't byte-for-byte reproducible. Versions are immutable: keep the
+		# installed copy, verified when it was installed and at every worker start.
+		echo "initramfs version $VERSION is already installed ($INSTALLED); keeping it"
+		EXPECTED="$INSTALLED"
 	fi
 else
 	# A plain copy, not cp -p: the jailer's shared copy of the initramfs is
