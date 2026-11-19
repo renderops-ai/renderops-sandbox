@@ -720,6 +720,17 @@ jobs:
     environment: production
     permissions:
       contents: read
+    # Rolling deploy: one worker at a time, in order, each healthy before the
+    # next starts (install.sh waits for health). A restarting worker marks itself
+    # draining and pauses its sandboxes; while it is down they resume on another
+    # worker of the same CPU and Firecracker release. A failed worker stops the
+    # rest. vars.AWS_WORKERS lists the workers by number, with secrets
+    # AWS_WORKER_<n>_{SSH_KEY,HOST,USER} each; unset means worker 1 only.
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        worker: ${{ fromJSON(vars.AWS_WORKERS || '[1]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Download worker binary
@@ -741,7 +752,7 @@ jobs:
           path: ${{ runner.temp }}/renderops-kernel-artifact
       - name: Download pinned jailer
         run: bash ops/worker/fetch-firecracker.sh "$RUNNER_TEMP/renderops-jailer-artifact"
-      - name: Deploy AWS worker 1
+      - name: Deploy AWS worker ${{ matrix.worker }}
         run: |
           args=()
           if [ -f "$RUNNER_TEMP/renderops-rootfs-artifact/rootfs-alpine.ext4.tar.gz" ]; then
@@ -769,9 +780,9 @@ jobs:
           export WORKER_IMAGES
           bash ops/worker/install.sh "$RUNNER_TEMP/renderops-worker-artifact/renderops-worker" "${args[@]}"
         env:
-          SSH_KEY: ${{ secrets.AWS_WORKER_1_SSH_KEY }}
-          SSH_HOST: ${{ secrets.AWS_WORKER_1_HOST }}
-          SSH_USER: ${{ secrets.AWS_WORKER_1_USER }}
+          SSH_KEY: ${{ secrets[format('AWS_WORKER_{0}_SSH_KEY', matrix.worker)] }}
+          SSH_HOST: ${{ secrets[format('AWS_WORKER_{0}_HOST', matrix.worker)] }}
+          SSH_USER: ${{ secrets[format('AWS_WORKER_{0}_USER', matrix.worker)] }}
           WORKER_CPU_OVERCOMMIT_RATIO: ${{ vars.WORKER_CPU_OVERCOMMIT_RATIO || '4' }}
           WORKER_MEMORY_OVERCOMMIT_RATIO: ${{ vars.ORCHESTRATOR_MEMORY_OVERCOMMIT_RATIO || '1' }}
           WORKER_MAX_TERMINALS_PER_SANDBOX: ${{ vars.WORKER_MAX_TERMINALS_PER_SANDBOX || '8' }}
