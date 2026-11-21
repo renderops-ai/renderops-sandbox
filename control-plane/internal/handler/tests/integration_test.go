@@ -188,6 +188,34 @@ func TestSessionCreateReportsRunningSandboxes(t *testing.T) {
 	}
 }
 
+// An account without a running limit creates past the policy's number, and
+// the response reports max_sessions -1.
+func TestSessionCreateForAnUnlimitedAccount(t *testing.T) {
+	server := newTestServer(t, testDeps{
+		resolver: &fakePlatformService{
+			record:    platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10},
+			running:   2000,
+			unlimited: true,
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/session", nil)
+	req.Header.Set("Authorization", "Bearer ro_live_test-key")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp handler.CreateSessionResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Limits == nil || resp.Limits.MaxSessions != -1 || resp.Limits.ActiveSessions != 2001 {
+		t.Fatalf("limits = %+v, want -1 (no limit) and 2001 running", resp.Limits)
+	}
+}
+
 // When the running count can't be read, nothing is created.
 func TestSessionCreateFailsWhenTheRunningCountFails(t *testing.T) {
 	sessions := &fakeSessionService{sessions: map[string]*plane.SessionInfo{}}
@@ -605,6 +633,7 @@ type fakePlatformService struct {
 	sandboxLogCh  chan platform.SandboxLog // receives each InsertSandboxLog when set
 	running       int                      // RunningSandboxes' count
 	sandboxLimit  int                      // RunningSandboxes' limit; 0 = the test policy's 50
+	unlimited     bool                     // the account has no running limit
 	runningErr    error                    // RunningSandboxes fails with it when set
 }
 
@@ -660,15 +689,18 @@ func (f *fakePlatformService) ListSandboxes(ctx context.Context, userID string) 
 	return nil, nil
 }
 
-func (f *fakePlatformService) RunningSandboxes(ctx context.Context, userID string) (int, int, error) {
+func (f *fakePlatformService) RunningSandboxes(ctx context.Context, userID string) (platform.RunningCount, error) {
 	if f.runningErr != nil {
-		return 0, 0, f.runningErr
+		return platform.RunningCount{}, f.runningErr
+	}
+	if f.unlimited {
+		return platform.RunningCount{Running: f.running, Limit: platform.RunningLimit{Unlimited: true}}, nil
 	}
 	limit := f.sandboxLimit
 	if limit == 0 {
 		limit = 50
 	}
-	return f.running, limit, nil
+	return platform.RunningCount{Running: f.running, Limit: platform.RunningLimit{Max: limit}}, nil
 }
 
 func (f *fakePlatformService) GetProfile(userID string) (platform.Profile, error) {

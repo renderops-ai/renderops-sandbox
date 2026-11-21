@@ -29,63 +29,113 @@ const runningLimitLockSpace int32 = 1397771617
 
 const noSandbox = "00000000-0000-0000-0000-000000000000"
 
-// RunningSandboxes returns how many sandboxes userID has running and the
-// limit the execution policy sets (max_sessions). It is the cheap check
-// before a create writes its row; the transactions that start a sandbox
-// enforce the limit themselves.
-func (c *Client) RunningSandboxes(ctx context.Context, userID string) (running, limit int, err error) {
-	limit, err = runningLimit(ctx, c.pool)
+// RunningLimit is an owner's limit on running sandboxes: an admin's exception
+// for that account (the platform's account_limits table) when there is one,
+// else the execution policy's max_sessions.
+type RunningLimit struct {
+	Max int
+	// Unlimited accounts are neither counted nor locked when they start a
+	// sandbox; the workers' capacity is their only bound.
+	Unlimited bool
+}
+
+// RunningCount is an owner's running sandboxes and the limit on them.
+type RunningCount struct {
+	Running int
+	Limit   RunningLimit
+}
+
+// RunningSandboxes returns how many sandboxes userID has running and its
+// limit. It is the cheap check before a create writes its row; the
+// transactions that start a sandbox enforce the limit themselves.
+func (c *Client) RunningSandboxes(ctx context.Context, userID string) (RunningCount, error) {
+	limit, err := runningLimit(ctx, c.pool, userID)
 	if err != nil {
-		return 0, 0, err
+		return RunningCount{}, err
 	}
+	var running int
 	if err := c.pool.QueryRow(ctx, countRunningSQL, userID, noSandbox).Scan(&running); err != nil {
-		return 0, 0, fmt.Errorf("count running sandboxes: %w", err)
+		return RunningCount{}, fmt.Errorf("count running sandboxes: %w", err)
 	}
-	return running, limit, nil
+	return RunningCount{Running: running, Limit: limit}, nil
 }
 
 type queryRower interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// runningLimit reads the policy's running-sandbox limit. With no policy row
-// nothing starts: the control plane can't start without one either.
-func runningLimit(ctx context.Context, db queryRower) (int, error) {
-	var limit int
-	err := db.QueryRow(ctx, `SELECT max_sessions FROM execution_policies WHERE id='default'`).Scan(&limit)
+// runningLimit reads userID's limit. With no policy row nothing starts: the
+// control plane can't start without one either. Before the platform migration
+// that adds account_limits, the policy alone applies. The table's existence is
+// asked first because, inside a transaction, querying a missing table would
+// abort the transaction.
+func runningLimit(ctx context.Context, db queryRower, userID string) (RunningLimit, error) {
+	var policyMax int
+	err := db.QueryRow(ctx, `SELECT max_sessions FROM execution_policies WHERE id='default'`).Scan(&policyMax)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, errors.New("read running sandbox limit: execution policy 'default' is missing")
+		return RunningLimit{}, errors.New("read running sandbox limit: execution policy 'default' is missing")
 	}
 	if err != nil {
-		return 0, fmt.Errorf("read running sandbox limit: %w", err)
+		return RunningLimit{}, fmt.Errorf("read running sandbox limit: %w", err)
 	}
-	return limit, nil
+
+	var haveExceptions bool
+	if err := db.QueryRow(ctx, `SELECT to_regclass('account_limits') IS NOT NULL`).Scan(&haveExceptions); err != nil {
+		return RunningLimit{}, fmt.Errorf("look for account limits: %w", err)
+	}
+	if !haveExceptions {
+		return RunningLimit{Max: policyMax}, nil
+	}
+
+	var unlimited bool
+	var accountMax *int
+	err = db.QueryRow(ctx, `
+		SELECT unlimited_running, max_running_sandboxes
+		FROM account_limits
+		WHERE user_id=$1::uuid`, userID).Scan(&unlimited, &accountMax)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RunningLimit{Max: policyMax}, nil
+	}
+	if err != nil {
+		return RunningLimit{}, fmt.Errorf("read account limits: %w", err)
+	}
+	switch {
+	case unlimited:
+		return RunningLimit{Unlimited: true}, nil
+	case accountMax != nil:
+		return RunningLimit{Max: *accountMax}, nil
+	default:
+		return RunningLimit{Max: policyMax}, nil
+	}
 }
 
 // enforceRunningLimit refuses to start sandboxID when its owner already runs
-// as many sandboxes as the policy allows. It runs in the transaction that
+// as many sandboxes as its limit allows. It runs in the transaction that
 // moves the sandbox into a running state, after that transaction locked the
 // sandbox's row. The owner's lock it takes holds until the transaction ends,
 // so one owner's concurrent starts are counted one at a time and can't all
-// pass on the same count.
+// pass on the same count. Unlimited owners skip the lock and the count.
 func enforceRunningLimit(ctx context.Context, tx pgx.Tx, sandboxID string) error {
 	var userID string
 	if err := tx.QueryRow(ctx, `SELECT user_id::text FROM sandboxes WHERE id=$1::uuid`, sandboxID).Scan(&userID); err != nil {
 		return fmt.Errorf("read sandbox owner: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, runningLimitLockSpace, userID); err != nil {
-		return fmt.Errorf("lock owner's running sandboxes: %w", err)
-	}
-	limit, err := runningLimit(ctx, tx)
+	limit, err := runningLimit(ctx, tx, userID)
 	if err != nil {
 		return err
+	}
+	if limit.Unlimited {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, runningLimitLockSpace, userID); err != nil {
+		return fmt.Errorf("lock owner's running sandboxes: %w", err)
 	}
 	var running int
 	if err := tx.QueryRow(ctx, countRunningSQL, userID, sandboxID).Scan(&running); err != nil {
 		return fmt.Errorf("count running sandboxes: %w", err)
 	}
-	if running >= limit {
-		return fmt.Errorf("%w: %d running, the limit is %d", orchestrator.ErrSandboxLimit, running, limit)
+	if running >= limit.Max {
+		return fmt.Errorf("%w: %d running, the limit is %d", orchestrator.ErrSandboxLimit, running, limit.Max)
 	}
 	return nil
 }

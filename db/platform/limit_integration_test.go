@@ -63,12 +63,12 @@ func TestRunningSandboxesCountsOnlyTheOwnersRunningOnes(t *testing.T) {
 	}
 	addOwnedSandbox(t, pool, other, "w1", "active")
 
-	running, limit, err := client.RunningSandboxes(context.Background(), owner)
+	count, err := client.RunningSandboxes(context.Background(), owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if running != 3 || limit != 7 {
-		t.Fatalf("RunningSandboxes = %d of %d, want 3 of 7", running, limit)
+	if count.Running != 3 || count.Limit != (RunningLimit{Max: 7}) {
+		t.Fatalf("RunningSandboxes = %+v, want 3 of 7", count)
 	}
 }
 
@@ -217,12 +217,12 @@ func TestRunningLimitHoldsUnderConcurrentStarts(t *testing.T) {
 	if started != limit || refused != len(creates)+len(resumes)-limit {
 		t.Fatalf("started %d, refused %d; want %d started", started, refused, limit)
 	}
-	running, _, err := client.RunningSandboxes(ctx, owner)
+	count, err := client.RunningSandboxes(ctx, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if running != limit {
-		t.Fatalf("%d running after the burst, want %d", running, limit)
+	if count.Running != limit {
+		t.Fatalf("%d running after the burst, want %d", count.Running, limit)
 	}
 }
 
@@ -243,5 +243,101 @@ func TestRunningLimitWithoutAPolicyStartsNothing(t *testing.T) {
 	}
 	if host, state := sandboxPlacement(t, pool, sandbox); host != "" || state != "scheduling" {
 		t.Fatalf("a refused placement changed the row: %q/%s", host, state)
+	}
+}
+
+func setAccountLimit(t *testing.T, pool *pgxpool.Pool, owner string, unlimited bool, max *int) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO account_limits(user_id, unlimited_running, max_running_sandboxes) VALUES ($1, $2, $3)
+		ON CONFLICT (user_id) DO UPDATE SET unlimited_running=EXCLUDED.unlimited_running,
+			max_running_sandboxes=EXCLUDED.max_running_sandboxes`, owner, unlimited, max); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startUntilRefused places new sandboxes of owner until the limit refuses one
+// (or n were placed) and returns how many started.
+func startUntilRefused(t *testing.T, client *Client, pool *pgxpool.Pool, owner string, n int) int {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < n; i++ {
+		id := addOwnedSandbox(t, pool, owner, "", "scheduling")
+		_, err := client.ReservePlacement(ctx, id, limitRequest, movePolicy, time.Now().Add(-time.Minute))
+		if errors.Is(err, orchestrator.ErrSandboxLimit) {
+			return i
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return n
+}
+
+// An account's own limit replaces the policy's, higher or lower; accounts
+// without a row keep the policy's.
+func TestAccountLimitReplacesThePolicy(t *testing.T) {
+	client, pool := moveTestClient(t)
+	addMoveWorker(t, pool, "w1", moveClass, moveStore, true, false)
+	setRunningLimit(t, pool, 2)
+	higher, lower, plain := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	four, one := 4, 1
+	setAccountLimit(t, pool, higher, false, &four)
+	setAccountLimit(t, pool, lower, false, &one)
+
+	for _, c := range []struct {
+		owner string
+		want  int
+	}{{higher, 4}, {lower, 1}, {plain, 2}} {
+		if got := startUntilRefused(t, client, pool, c.owner, 10); got != c.want {
+			t.Errorf("owner with limit %d started %d", c.want, got)
+		}
+		count, err := client.RunningSandboxes(context.Background(), c.owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count.Running != c.want || count.Limit != (RunningLimit{Max: c.want}) {
+			t.Errorf("RunningSandboxes = %+v, want %d of %d", count, c.want, c.want)
+		}
+	}
+}
+
+// An unlimited account is never refused, even with the policy at 0, and its
+// row without a number means the policy's limit when it isn't unlimited.
+func TestUnlimitedAccountIsNeverRefused(t *testing.T) {
+	client, pool := moveTestClient(t)
+	addMoveWorker(t, pool, "w1", moveClass, moveStore, true, false)
+	setRunningLimit(t, pool, 0)
+	owner, rowOnly := uuid.NewString(), uuid.NewString()
+	setAccountLimit(t, pool, owner, true, nil)
+	setAccountLimit(t, pool, rowOnly, false, nil)
+
+	if got := startUntilRefused(t, client, pool, owner, 25); got != 25 {
+		t.Fatalf("unlimited account started %d of 25", got)
+	}
+	count, err := client.RunningSandboxes(context.Background(), owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count.Running != 25 || !count.Limit.Unlimited {
+		t.Fatalf("RunningSandboxes = %+v, want 25 running, unlimited", count)
+	}
+
+	if got := startUntilRefused(t, client, pool, rowOnly, 3); got != 0 {
+		t.Fatalf("a row without a number started %d under a policy of 0", got)
+	}
+}
+
+// Before the platform migration adds account_limits, the policy applies and
+// nothing fails (inside the start transaction, too).
+func TestRunningLimitWithoutTheAccountLimitsTable(t *testing.T) {
+	client, pool := moveTestClient(t)
+	addMoveWorker(t, pool, "w1", moveClass, moveStore, true, false)
+	if _, err := pool.Exec(context.Background(), `DROP TABLE account_limits`); err != nil {
+		t.Fatal(err)
+	}
+	setRunningLimit(t, pool, 2)
+	if got := startUntilRefused(t, client, pool, uuid.NewString(), 5); got != 2 {
+		t.Fatalf("started %d without account_limits, want the policy's 2", got)
 	}
 }

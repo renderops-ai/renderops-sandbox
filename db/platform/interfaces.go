@@ -21,9 +21,9 @@ type UsageLogger interface {
 	InsertSandboxRun(ctx context.Context, run SandboxRun)
 	InsertAuditEvent(ctx context.Context, event AuditEvent) error
 	ListSandboxes(ctx context.Context, userID string) ([]SandboxListItem, error)
-	// RunningSandboxes returns the owner's running sandboxes and the policy's
-	// limit on them.
-	RunningSandboxes(ctx context.Context, userID string) (running, limit int, err error)
+	// RunningSandboxes returns the owner's running sandboxes and its limit on
+	// them (an account exception, or the policy's).
+	RunningSandboxes(ctx context.Context, userID string) (RunningCount, error)
 }
 
 type Service interface {

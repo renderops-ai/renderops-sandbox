@@ -19,7 +19,8 @@ import (
 // moveTestClient returns a client on a fresh schema of a disposable local
 // database holding the columns moves read and write, as the platform's
 // migrations define them (0032 adds runtime_class and checkpoint_store), and
-// the policy's running-sandbox limit (100, above what these tests start).
+// the policy's running-sandbox limit (100, above what these tests start) and
+// its per-account exceptions (platform migration 0033).
 func moveTestClient(t *testing.T) (*Client, *pgxpool.Pool) {
 	t.Helper()
 	url := os.Getenv("MOVE_TEST_DATABASE_URL")
@@ -70,7 +71,10 @@ func moveTestClient(t *testing.T) (*Client, *pgxpool.Pool) {
 		CREATE TABLE audit_events(scope_type text, scope_id uuid, actor_type text, action text,
 			resource_type text, resource_id text, outcome text, metadata jsonb);
 		CREATE TABLE execution_policies(id text PRIMARY KEY, max_sessions integer NOT NULL);
-		INSERT INTO execution_policies(id, max_sessions) VALUES ('default', 100);`); err != nil {
+		INSERT INTO execution_policies(id, max_sessions) VALUES ('default', 100);
+		CREATE TABLE account_limits(user_id uuid PRIMARY KEY, unlimited_running boolean NOT NULL DEFAULT false,
+			max_running_sandboxes integer CHECK (max_running_sandboxes >= 0), note text NOT NULL DEFAULT '',
+			created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());`); err != nil {
 		t.Fatal(err)
 	}
 	return &Client{pool: pool}, pool

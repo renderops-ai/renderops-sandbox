@@ -123,22 +123,22 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			// Refuse before the sandbox's row is written, so a refused create
 			// leaves nothing in the owner's list. Placement enforces the same
 			// limit atomically (two creates at once).
-			running, limit, err := usageLogger.RunningSandboxes(r.Context(), auth.TenantID)
+			count, err := usageLogger.RunningSandboxes(r.Context(), auth.TenantID)
 			if err != nil {
 				slog.Error("running sandbox count failed", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "err", err)
 				writeTerminalError(w, http.StatusInternalServerError, "provision_failed", "could not check your running sandboxes; retry the request", requestID)
 				return
 			}
-			if running >= limit {
-				slog.Info("sandbox create refused by running limit", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "running", running, "limit", limit)
-				writeSandboxLimit(w, requestID, limit)
+			if !count.Limit.Unlimited && count.Running >= count.Limit.Max {
+				slog.Info("sandbox create refused by running limit", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "running", count.Running, "limit", count.Limit.Max)
+				writeSandboxLimit(w, requestID, count.Limit.Max)
 				return
 			}
 
 			sess, err := mgr.Create(r.Context(), auth.TenantID, auth.Billing.Model, image, createReq.Env, size.VCPUs, size.MemoryMB, size.DiskGB, internet, idleTimeout, maxLifetime)
 			if errors.Is(err, orchestrator.ErrSandboxLimit) {
-				slog.Info("sandbox create refused by running limit", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "limit", limit, "err", err)
-				writeSandboxLimit(w, requestID, limit)
+				slog.Info("sandbox create refused by running limit", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "limit", count.Limit.Max, "err", err)
+				writeSandboxLimit(w, requestID, count.Limit.Max)
 				return
 			}
 			if err != nil {
@@ -214,8 +214,8 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 					ExpiresAt:    sess.LastUsed.Add(sess.IdleTimeout).Format(time.RFC3339),
 				},
 				Limits: &SessionLimits{
-					MaxSessions:    limit,
-					ActiveSessions: running + 1, // counted before this one started
+					MaxSessions:    maxSessionsField(count.Limit),
+					ActiveSessions: count.Running + 1, // counted before this one started
 					MaxExecutionMs: int(tc.MaxExecTimeout.Milliseconds()),
 					IdleTimeoutMs:  int(sess.IdleTimeout.Milliseconds()),
 				},
@@ -609,4 +609,13 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 func ownsSession(ctx context.Context, mgr plane.Service, sessionID, userID string) bool {
 	sess, ok := mgr.GetSession(ctx, sessionID)
 	return ok && sess.UserID == userID
+}
+
+// maxSessionsField is limits.max_sessions in a create response: the account's
+// limit on running sandboxes, or -1 for an account without one.
+func maxSessionsField(limit platform.RunningLimit) int {
+	if limit.Unlimited {
+		return -1
+	}
+	return limit.Max
 }

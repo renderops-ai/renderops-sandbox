@@ -226,8 +226,9 @@ Success: `201 Created`
 ```
 
 `limits.max_sessions` is how many sandboxes the account may have running at
-once, and `limits.active_sessions` how many it had running, this one included,
-when it was created. Running means starting, active or resuming; paused
+once (the policy's limit, or an admin-set limit for that account; `-1` means
+the account has no limit), and `limits.active_sessions` how many it had
+running, this one included, when it was created. Running means starting, active or resuming; paused
 sandboxes don't count. A create or resume at the limit is refused with
 `429 sandbox_limit_reached` until one of them is paused or deleted.
 
