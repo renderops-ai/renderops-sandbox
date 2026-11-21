@@ -73,7 +73,15 @@ export default function (data) {
 	let good = out != null && String(out).trim() === 'ok';
 	if (HOLD > 0) sleep(HOLD);
 	const deleting = Date.now();
-	good = api.destroy(key, id) && good;
+	// A delete lost to a connection reset never reached the API; left alone,
+	// its sandbox keeps running and holds a slot through every later round.
+	// Deleting twice is harmless.
+	let deleted = api.destroy(key, id);
+	if (!deleted) {
+		sleep(1);
+		deleted = api.destroy(key, id);
+	}
+	good = deleted && good;
 	downMs.add(Date.now() - deleting);
 	lifecycleMs.add(Date.now() - began);
 	lifecycleOK.add(good);
