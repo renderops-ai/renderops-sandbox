@@ -6,7 +6,7 @@
 #                 loadtest/results/ (nothing leaves this machine)
 #         stream  k6 on this machine, results streamed to Grafana Cloud
 #         cloud   Grafana Cloud runs the VUs (Ashburn, next to us-east-1)
-#   test  smoke | ramp | spike | mix | soak  (smoke: each test, tiny, in a row)
+#   test  smoke | ramp | spike | batches | mix | soak  (smoke: each test, tiny, in a row)
 #
 # The API key(s) come from $API_KEYS or a hidden prompt. stream and cloud need
 # K6_CLOUD_PROJECT_ID and a Grafana token stored once with
@@ -15,7 +15,7 @@
 # key after the round: a cloud run sends it to Grafana with the test.
 set -euo pipefail
 mode="${1:?usage: run-k6.sh <local|stream|cloud> <smoke|ramp|spike|mix|soak> [-e NAME=value ...]}"
-test="${2:?usage: run-k6.sh <local|stream|cloud> <smoke|ramp|spike|mix|soak> [-e NAME=value ...]}"
+test="${2:?usage: run-k6.sh <local|stream|cloud> <smoke|ramp|spike|batches|mix|soak> [-e NAME=value ...]}"
 shift 2
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/k6"

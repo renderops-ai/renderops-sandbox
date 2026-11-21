@@ -15,6 +15,7 @@ Two layers:
 |---|---|---|
 | `k6/ramp.js` | How many sandbox lifecycles per second does the stack sustain? | create -> `echo ok` -> delete at 10, 25, 50, 100, 200 /s (`RATES`), each held `STEP` (2m); per-step thresholds |
 | `k6/spike.js` | What happens when a burst lands in one instant? | `SANDBOXES` (1000) creates at once, held `HOLD` s, then deleted |
+| `k6/batches.js` | How fast do big batches come up and go away, round after round? | `BATCHES` rounds of `BATCH` (1000) sandboxes at once, every `PERIOD` (20 s): create -> `echo ok` -> hold `HOLD` (5 s) -> delete; `batch_up_ms`, `batch_down_ms` |
 | `k6/mix.js` | Does it hold up when sandboxes do real work? | sessions that run Python, write/read files, reach the internet, idle, sometimes pause/resume, then delete; `SESSIONS_PER_S` for `DURATION` |
 | `k6/soak.js` | What only shows over hours (leaks, creep)? | the mix at a steady rate for `DURATION` (3h) |
 | `k6/cleanup.js` | Leave nothing behind | deletes every sandbox named `k6` on the test accounts |
