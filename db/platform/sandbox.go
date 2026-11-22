@@ -321,6 +321,17 @@ func (c *Client) AccrueUsageMeters(ctx context.Context, samples []metering.Sampl
 			owed[ch.UserID] += ch.USD
 		}
 	}
+	// Billing-exempt accounts keep the cost on their meter rows but aren't
+	// debited.
+	if len(owed) > 0 {
+		exempt, err := billingExemptUsers(ctx, tx, owed)
+		if err != nil {
+			return err
+		}
+		for _, user := range exempt {
+			delete(owed, user)
+		}
+	}
 	if len(owed) > 0 {
 		users := make([]string, 0, len(owed))
 		amounts := make([]float64, 0, len(owed))
@@ -506,4 +517,36 @@ func (c *Client) ListSandboxesByState(ctx context.Context, states []string) ([]S
 		refs = append(refs, ref)
 	}
 	return refs, rows.Err()
+}
+
+// billingExemptUsers returns which of the owed users are billing-exempt
+// (account_limits.billing_exempt). The column is looked for first: before the
+// platform migration that adds it, querying it would abort the transaction.
+func billingExemptUsers(ctx context.Context, tx pgx.Tx, owed map[string]float64) ([]string, error) {
+	var haveColumn bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_name = 'account_limits' AND column_name = 'billing_exempt'
+			  AND table_schema = ANY(current_schemas(false)))`).Scan(&haveColumn); err != nil {
+		return nil, fmt.Errorf("look for billing exemptions: %w", err)
+	}
+	if !haveColumn {
+		return nil, nil
+	}
+	users := make([]string, 0, len(owed))
+	for user := range owed {
+		users = append(users, user)
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT user_id::text FROM account_limits
+		WHERE billing_exempt AND user_id = ANY($1::uuid[])`, users)
+	if err != nil {
+		return nil, fmt.Errorf("read billing exemptions: %w", err)
+	}
+	exempt, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("read billing exemptions: %w", err)
+	}
+	return exempt, nil
 }

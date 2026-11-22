@@ -216,6 +216,39 @@ func TestSessionCreateForAnUnlimitedAccount(t *testing.T) {
 	}
 }
 
+// At $0 an account is refused with 402, by API key and by dashboard session,
+// unless an admin made it billing-exempt.
+func TestZeroBalanceBlocksUnlessBillingExempt(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		exempt  bool
+		session bool
+		want    int
+	}{
+		{"api key, $0", false, false, http.StatusPaymentRequired},
+		{"api key, $0, exempt", true, false, http.StatusCreated},
+		{"session, $0", false, true, http.StatusPaymentRequired},
+		{"session, $0, exempt", true, true, http.StatusCreated},
+	} {
+		resolver := &fakePlatformService{
+			record: platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 0, BillingExempt: c.exempt},
+		}
+		token := "Bearer ro_live_test-key"
+		if c.session {
+			resolver.sessionUserID = "tenant-1"
+			token = "Bearer better-auth-session-token"
+		}
+		server := newTestServer(t, testDeps{resolver: resolver})
+		req := httptest.NewRequest(http.MethodPost, "/session", nil)
+		req.Header.Set("Authorization", token)
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		if rec.Code != c.want {
+			t.Errorf("%s: got %d, want %d: %s", c.name, rec.Code, c.want, rec.Body.String())
+		}
+	}
+}
+
 // When the running count can't be read, nothing is created.
 func TestSessionCreateFailsWhenTheRunningCountFails(t *testing.T) {
 	sessions := &fakeSessionService{sessions: map[string]*plane.SessionInfo{}}
@@ -704,7 +737,7 @@ func (f *fakePlatformService) RunningSandboxes(ctx context.Context, userID strin
 }
 
 func (f *fakePlatformService) GetProfile(userID string) (platform.Profile, error) {
-	return platform.Profile{BalanceUSD: f.record.BalanceUSD}, nil
+	return platform.Profile{BalanceUSD: f.record.BalanceUSD, BillingExempt: f.record.BillingExempt}, nil
 }
 
 type fakeSessionService struct {

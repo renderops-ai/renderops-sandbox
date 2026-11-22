@@ -172,7 +172,7 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 				watch.used(r, record)
 			}
 
-			if record.BalanceUSD <= 0 {
+			if record.BalanceUSD <= 0 && !record.BillingExempt {
 				writeAuthError(w, http.StatusPaymentRequired, "insufficient balance — add credits to continue")
 				return
 			}
@@ -203,7 +203,7 @@ func serveUser(next http.Handler, pc AuthResolver, executionPolicy policy.Execut
 		writeAuthError(w, http.StatusUnauthorized, "user profile not found")
 		return
 	}
-	if prof.BalanceUSD <= 0 {
+	if prof.BalanceUSD <= 0 && !prof.BillingExempt {
 		writeAuthError(w, http.StatusPaymentRequired, "insufficient balance — add credits to continue")
 		return
 	}

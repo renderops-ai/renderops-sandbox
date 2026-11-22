@@ -53,20 +53,40 @@ type KeyRecord struct {
 	IsActive   bool
 	ExpiresAt  *string
 	BalanceUSD float64
+	// BillingExempt is an admin's exception (account_limits.billing_exempt):
+	// a $0 balance doesn't block the account and its usage isn't debited.
+	BillingExempt bool
 }
 
 func (c *Client) ResolveKey(keyHash string) (KeyRecord, error) {
-	var record KeyRecord
-	var expiresAt *time.Time
-	err := c.pool.QueryRow(context.Background(), `
+	record, err := c.resolveKey(keyHash, `
 		SELECT k.id::text, k.user_id::text, k.is_active,
-		       k.expires_at, p.balance_usd::double precision
+		       k.expires_at, p.balance_usd::double precision,
+		       coalesce(a.billing_exempt, false)
 		FROM api_keys k
 		JOIN profiles p ON p.id = k.user_id
+		LEFT JOIN account_limits a ON a.user_id = k.user_id
 		WHERE k.key_hash = $1
-		LIMIT 1`, keyHash).Scan(
+		LIMIT 1`)
+	if isUndefinedTableOrColumn(err) {
+		// Before the platform migration adding account_limits.billing_exempt.
+		record, err = c.resolveKey(keyHash, `
+			SELECT k.id::text, k.user_id::text, k.is_active,
+			       k.expires_at, p.balance_usd::double precision, false
+			FROM api_keys k
+			JOIN profiles p ON p.id = k.user_id
+			WHERE k.key_hash = $1
+			LIMIT 1`)
+	}
+	return record, err
+}
+
+func (c *Client) resolveKey(keyHash, query string) (KeyRecord, error) {
+	var record KeyRecord
+	var expiresAt *time.Time
+	err := c.pool.QueryRow(context.Background(), query, keyHash).Scan(
 		&record.ID, &record.UserID, &record.IsActive,
-		&expiresAt, &record.BalanceUSD,
+		&expiresAt, &record.BalanceUSD, &record.BillingExempt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return KeyRecord{}, fmt.Errorf("key not found")

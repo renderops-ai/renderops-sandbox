@@ -7,13 +7,28 @@ import (
 
 type Profile struct {
 	BalanceUSD float64
+	// BillingExempt: see KeyRecord.BillingExempt.
+	BillingExempt bool
 }
 
 func (c *Client) GetProfile(userID string) (Profile, error) {
+	profile, err := c.getProfile(userID, `
+		SELECT p.balance_usd::double precision, coalesce(a.billing_exempt, false)
+		FROM profiles p
+		LEFT JOIN account_limits a ON a.user_id = p.id
+		WHERE p.id = $1`)
+	if isUndefinedTableOrColumn(err) {
+		// Before the platform migration adding account_limits.billing_exempt.
+		profile, err = c.getProfile(userID, `
+			SELECT balance_usd::double precision, false
+			FROM profiles WHERE id = $1`)
+	}
+	return profile, err
+}
+
+func (c *Client) getProfile(userID, query string) (Profile, error) {
 	var profile Profile
-	err := c.pool.QueryRow(context.Background(), `
-		SELECT balance_usd::double precision
-		FROM profiles WHERE id = $1`, userID).Scan(&profile.BalanceUSD)
+	err := c.pool.QueryRow(context.Background(), query, userID).Scan(&profile.BalanceUSD, &profile.BillingExempt)
 	if err != nil {
 		return Profile{}, fmt.Errorf("get profile: %w", err)
 	}

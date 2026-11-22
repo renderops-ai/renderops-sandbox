@@ -135,6 +135,13 @@ func isUndefinedColumn(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "42703"
 }
 
+// isUndefinedTableOrColumn reports a query that needs a table or column a
+// later platform migration adds.
+func isUndefinedTableOrColumn(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "42703")
+}
+
 func (c *Client) RecordHeartbeat(
 	ctx context.Context,
 	workerID string,
