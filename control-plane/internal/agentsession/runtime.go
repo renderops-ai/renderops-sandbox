@@ -108,6 +108,9 @@ func asUserError(message string, err error) error { return &userError{message: m
 // many sandboxes as the limit allows.
 const sandboxLimitMessage = "You've reached your limit of running sandboxes. Pause or delete one, then start the session again."
 
+// noCreditMessage is what a session shows when its owner's balance is $0.
+const noCreditMessage = "Your balance is $0. Add credits, then start the session again."
+
 // userMessage is what the session shows for err.
 func userMessage(err error, fallback string) string {
 	var ue *userError
@@ -228,6 +231,8 @@ func (rt *SandboxRuntime) Ensure(ctx context.Context, s *Session, emit EmitFunc)
 			return nil, asUserError("No sandbox capacity is available right now. Start the session again in a few minutes.", err)
 		case errors.Is(err, orchestrator.ErrSandboxLimit):
 			return nil, asUserError(sandboxLimitMessage, err)
+		case errors.Is(err, plane.ErrInsufficientBalance):
+			return nil, asUserError(noCreditMessage, err)
 		case errors.Is(err, controlplane.ErrSandboxGone):
 			return nil, asUserError("This session's sandbox has expired or was deleted.", err)
 		case errors.Is(err, controlplane.ErrSandboxIDConflict):
@@ -245,6 +250,9 @@ func (rt *SandboxRuntime) Ensure(ctx context.Context, s *Session, emit EmitFunc)
 		if err := rt.Sandboxes.Resume(ctx, sandboxID); err != nil {
 			if errors.Is(err, orchestrator.ErrSandboxLimit) {
 				return nil, asUserError(sandboxLimitMessage, err)
+			}
+			if errors.Is(err, plane.ErrInsufficientBalance) {
+				return nil, asUserError(noCreditMessage, err)
 			}
 			return nil, fmt.Errorf("resume sandbox: %w", err)
 		}
@@ -362,6 +370,9 @@ func (g *sandboxGuest) refresh(ctx context.Context) error {
 		if err := g.rt.Sandboxes.Resume(ctx, g.sandboxID); err != nil {
 			if errors.Is(err, orchestrator.ErrSandboxLimit) {
 				return asUserError(sandboxLimitMessage, err)
+			}
+			if errors.Is(err, plane.ErrInsufficientBalance) {
+				return asUserError(noCreditMessage, err)
 			}
 			return fmt.Errorf("resume sandbox: %w", err)
 		}

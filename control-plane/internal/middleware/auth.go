@@ -172,10 +172,9 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 				watch.used(r, record)
 			}
 
-			if record.BalanceUSD <= 0 && !record.BillingExempt {
-				writeAuthError(w, http.StatusPaymentRequired, "insufficient balance — add credits to continue")
-				return
-			}
+			// A $0 balance doesn't refuse the request here: listing, deleting and
+			// pausing still work. Starting or resuming a sandbox checks credit
+			// (controlplane.requireCredit), and the credit sweep pauses what runs.
 
 			info := AuthInfo{
 				TenantID:   record.UserID,
@@ -203,10 +202,7 @@ func serveUser(next http.Handler, pc AuthResolver, executionPolicy policy.Execut
 		writeAuthError(w, http.StatusUnauthorized, "user profile not found")
 		return
 	}
-	if prof.BalanceUSD <= 0 && !prof.BillingExempt {
-		writeAuthError(w, http.StatusPaymentRequired, "insufficient balance — add credits to continue")
-		return
-	}
+	// $0: see the API-key path above.
 	info := AuthInfo{
 		TenantID:   userID,
 		Config:     executionPolicy,

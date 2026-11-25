@@ -43,6 +43,7 @@ func TestFailedExecSaysWhatHappenedWithoutInternals(t *testing.T) {
 		"no capacity to resume": {err: fmt.Errorf("%w: worker-1", orchestrator.ErrNoCapacity), status: http.StatusServiceUnavailable, code: "no_capacity", retrying: true},
 		"scheduler busy":        {err: fmt.Errorf("%w: contended", orchestrator.ErrPlacementBusy), status: http.StatusServiceUnavailable, code: "scheduler_busy", retrying: true},
 		"running limit":         {err: fmt.Errorf("resume paused sandbox: %w", orchestrator.ErrSandboxLimit), status: http.StatusTooManyRequests, code: "sandbox_limit_reached"},
+		"no credit to resume":   {err: fmt.Errorf("resume paused sandbox: %w", plane.ErrInsufficientBalance), status: http.StatusPaymentRequired, code: "insufficient_balance"},
 		"orchestrator unreachable": {
 			err:    fmt.Errorf("resolve sandbox worker: orchestrator %w: dial tcp 10.0.0.180:8090: connect: connection refused", plane.ErrUnreachable),
 			status: http.StatusServiceUnavailable, code: "sandbox_unavailable", retrying: true,

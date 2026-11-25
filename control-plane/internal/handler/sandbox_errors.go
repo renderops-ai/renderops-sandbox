@@ -24,6 +24,8 @@ func writeSandboxCallError(w http.ResponseWriter, requestID, sessionID string, e
 		writeTerminalError(w, http.StatusNotFound, "sandbox_not_found", "this sandbox is no longer running; create a new one", requestID)
 	case errors.Is(err, plane.ErrSandboxNotActive), errors.Is(err, orchestrator.ErrInvalidState):
 		writeTerminalError(w, http.StatusConflict, "sandbox_not_active", "the sandbox is not in a state that allows this right now", requestID)
+	case errors.Is(err, plane.ErrInsufficientBalance):
+		writeTerminalError(w, http.StatusPaymentRequired, "insufficient_balance", "your balance is $0; add credits to resume this sandbox", requestID)
 	case errors.Is(err, orchestrator.ErrSandboxLimit):
 		writeSandboxLimit(w, requestID, 0)
 	case errors.Is(err, orchestrator.ErrNoCapacity), errors.Is(err, plane.ErrNoCapacity):

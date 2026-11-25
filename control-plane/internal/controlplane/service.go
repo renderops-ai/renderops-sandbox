@@ -60,6 +60,10 @@ func (s *Service) Create(ctx context.Context, userID, billingModel, image string
 	if err != nil {
 		return nil, err
 	}
+	// Before the row: a refused create leaves nothing behind.
+	if err := requireCredit(ctx, s.db, userID); err != nil {
+		return nil, err
+	}
 	sandboxID := uuid.NewString()
 	if err := s.db.InsertSandbox(ctx, platform.Sandbox{
 		ID:            sandboxID,
@@ -159,7 +163,7 @@ type provisioner interface {
 // provisioning is retried (scheduling or error). A row of another owner, a
 // destroyed row, or one that is provisioning/resuming right now is an error.
 func (s *Service) CreateWithID(ctx context.Context, spec SandboxSpec) (*plane.SessionInfo, error) {
-	return createWithID(ctx, s.db, s.orchestrator, spec)
+	return createWithID(ctx, s.db, creditProvisioner{provisioner: s.orchestrator, db: s.db}, spec)
 }
 
 func createWithID(ctx context.Context, rows sandboxRows, orch provisioner, spec SandboxSpec) (*plane.SessionInfo, error) {
@@ -384,7 +388,7 @@ func (s *Service) Pause(ctx context.Context, sessionID string) error {
 }
 
 func (s *Service) Resume(ctx context.Context, sessionID string) error {
-	return s.orchestrator.Resume(ctx, sessionID)
+	return creditResumer{placementResumer: s.orchestrator, db: s.db}.Resume(ctx, sessionID)
 }
 
 func (s *Service) Destroy(ctx context.Context, sessionID string) error {
@@ -394,7 +398,7 @@ func (s *Service) Destroy(ctx context.Context, sessionID string) error {
 // worker returns a client for the worker running the sandbox, resuming the
 // sandbox first if it is paused (see activePlacement).
 func (s *Service) worker(ctx context.Context, sandboxID string) (Worker, error) {
-	placement, err := activePlacement(ctx, s.orchestrator, sandboxID)
+	placement, err := activePlacement(ctx, creditResumer{placementResumer: s.orchestrator, db: s.db}, sandboxID)
 	if err != nil {
 		return nil, err
 	}

@@ -137,6 +137,8 @@ func main() {
 		os.Exit(1)
 	}
 	ideWorkers := agent.NewIDEClient(workers)
+	// Pauses the running sandboxes of accounts whose balance reached $0.
+	go svc.RunCreditSweep(retentionCtx, 30*time.Second)
 
 	// Model access: sandboxes call their agent's model through the worker's model
 	// proxy and this relay, which adds the owner's saved provider key.

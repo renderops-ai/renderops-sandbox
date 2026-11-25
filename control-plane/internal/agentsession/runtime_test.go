@@ -338,6 +338,13 @@ func TestEnsureFailures(t *testing.T) {
 		{"no capacity", func(env *runtimeEnv, _ *Session) {
 			env.sandboxes.createErr = fmt.Errorf("provision: %w", orchestrator.ErrNoCapacity)
 		}, "No sandbox capacity"},
+		{"no credit on create", func(env *runtimeEnv, _ *Session) {
+			env.sandboxes.createErr = fmt.Errorf("provision: %w", plane.ErrInsufficientBalance)
+		}, "balance is $0"},
+		{"no credit on resume", func(env *runtimeEnv, _ *Session) {
+			env.sandboxes.state = plane.StatePaused
+			env.sandboxes.resumeErr = fmt.Errorf("resume: %w", plane.ErrInsufficientBalance)
+		}, "balance is $0"},
 		{"running limit on create", func(env *runtimeEnv, _ *Session) {
 			env.sandboxes.createErr = fmt.Errorf("provision: %w", orchestrator.ErrSandboxLimit)
 		}, "limit of running sandboxes"},

@@ -98,6 +98,11 @@ restart`. The reason is also recorded as a `sandbox.lost` audit event
 (`metadata.reason`). `GET /session` lists lost sandboxes with `"state":
 "lost"`.
 
+At a $0 balance an account can still list, view, pause and delete its
+sandboxes. It can't create or resume any (`402 insufficient_balance`), and its
+running sandboxes are paused within about 30 seconds, keeping their files and
+memory; after the account is topped up they resume as usual.
+
 Other failures of run, exec, pause and resume answer the same JSON error with
 one of these codes (the cause stays in the server's logs, under the request
 id):
@@ -105,6 +110,7 @@ id):
 | Status | `code` | Meaning | Retry? |
 | --- | --- | --- | --- |
 | 404 | `sandbox_not_found` | The sandbox is no longer running (its VM was reclaimed) | no: create a new one |
+| 402 | `insufficient_balance` | The sandbox is paused and the account's balance is $0, so it can't be resumed | after adding credits |
 | 409 | `sandbox_not_active` | The sandbox is in a state that does not allow the call | after it changes state |
 | 429 | `sandbox_limit_reached` | Resuming the paused sandbox (explicitly, or to run a command) would pass the account's running-sandbox limit | after pausing or deleting another sandbox |
 | 503 | `no_capacity` | No worker can fit the sandbox right now | yes, with backoff |
@@ -238,7 +244,7 @@ Important failures:
 | ---: | --- | --- |
 | `400` | `invalid_resources` | The size or resource tuple is unsupported |
 | `403` | `sessions_not_allowed` | Current execution policy disables sessions |
-| `402` | n/a | Profile has insufficient balance |
+| `402` | `insufficient_balance` | The account's balance is $0: add credits to start sandboxes |
 | `429` | `sandbox_limit_reached` | The account already runs `max_sessions` sandboxes; pause or delete one first (retrying alone doesn't help) |
 | `503` | `no_capacity` | No healthy worker can admit the sandbox |
 | `503` | `scheduler_busy` | Durable placement remained contended after retries |

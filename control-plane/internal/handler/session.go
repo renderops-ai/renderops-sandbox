@@ -141,6 +141,10 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				writeSandboxLimit(w, requestID, count.Limit.Max)
 				return
 			}
+			if errors.Is(err, plane.ErrInsufficientBalance) {
+				writeTerminalError(w, http.StatusPaymentRequired, "insufficient_balance", "your balance is $0; add credits to start sandboxes", requestID)
+				return
+			}
 			if err != nil {
 				slog.Error("failed to create session", "err", err)
 				status := http.StatusInternalServerError

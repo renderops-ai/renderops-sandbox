@@ -7,6 +7,11 @@ import (
 
 var ErrNoCapacity = errors.New("worker has insufficient capacity")
 
+// ErrInsufficientBalance means the sandbox's owner has no credit left ($0 and
+// not billing-exempt): starting or resuming a sandbox is refused until the
+// account is topped up. Listing, deleting and pausing still work.
+var ErrInsufficientBalance = errors.New("insufficient balance")
+
 // ErrUnreachable means a call did not reach the service it was for: the
 // service is down, restarting or out of reach. Retrying later can succeed.
 var ErrUnreachable = errors.New("unreachable")

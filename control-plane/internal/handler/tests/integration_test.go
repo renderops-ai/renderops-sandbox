@@ -216,36 +216,61 @@ func TestSessionCreateForAnUnlimitedAccount(t *testing.T) {
 	}
 }
 
-// At $0 an account is refused with 402, by API key and by dashboard session,
-// unless an admin made it billing-exempt.
-func TestZeroBalanceBlocksUnlessBillingExempt(t *testing.T) {
-	for _, c := range []struct {
-		name    string
-		exempt  bool
-		session bool
-		want    int
-	}{
-		{"api key, $0", false, false, http.StatusPaymentRequired},
-		{"api key, $0, exempt", true, false, http.StatusCreated},
-		{"session, $0", false, true, http.StatusPaymentRequired},
-		{"session, $0, exempt", true, true, http.StatusCreated},
-	} {
+// At $0 an account can still sign in, list its sandboxes and delete them, by
+// API key and by dashboard session; only starting or resuming needs credit.
+func TestZeroBalanceStillListsAndDeletes(t *testing.T) {
+	for _, session := range []bool{false, true} {
 		resolver := &fakePlatformService{
-			record: platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 0, BillingExempt: c.exempt},
+			record: platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 0},
 		}
 		token := "Bearer ro_live_test-key"
-		if c.session {
+		if session {
 			resolver.sessionUserID = "tenant-1"
 			token = "Bearer better-auth-session-token"
 		}
-		server := newTestServer(t, testDeps{resolver: resolver})
-		req := httptest.NewRequest(http.MethodPost, "/session", nil)
-		req.Header.Set("Authorization", token)
-		rec := httptest.NewRecorder()
-		server.ServeHTTP(rec, req)
-		if rec.Code != c.want {
-			t.Errorf("%s: got %d, want %d: %s", c.name, rec.Code, c.want, rec.Body.String())
+		svc := newFakeSessionService()
+		svc.sessions["sandbox-1"] = &plane.SessionInfo{ID: "sandbox-1", UserID: "tenant-1", BillingModel: billing.PAYG}
+		server := newTestServer(t, testDeps{resolver: resolver, sessionSvc: svc})
+		for _, c := range []struct {
+			method, path string
+			want         int
+		}{
+			{http.MethodGet, "/session", http.StatusOK},
+			{http.MethodDelete, "/session/sandbox-1", http.StatusNoContent},
+		} {
+			req := httptest.NewRequest(c.method, c.path, nil)
+			req.Header.Set("Authorization", token)
+			rec := httptest.NewRecorder()
+			server.ServeHTTP(rec, req)
+			if rec.Code != c.want {
+				t.Errorf("session=%v %s %s at $0: got %d, want %d: %s", session, c.method, c.path, rec.Code, c.want, rec.Body.String())
+			}
 		}
+	}
+}
+
+// A create the service refuses for lack of credit is a 402 that says what to
+// do, without advice to retry.
+func TestSessionCreateWithoutCredit(t *testing.T) {
+	server := newTestServer(t, testDeps{
+		sessionSvc: &fakeSessionService{
+			sessions:  map[string]*plane.SessionInfo{},
+			createErr: fmt.Errorf("create sandbox: %w", plane.ErrInsufficientBalance),
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/session", nil)
+	req.Header.Set("Authorization", "Bearer ro_live_test-key")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("expected 402, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var response handler.APIError
+	if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != "insufficient_balance" || strings.Contains(response.Message, "retry") {
+		t.Fatalf("response = %+v", response)
 	}
 }
 
