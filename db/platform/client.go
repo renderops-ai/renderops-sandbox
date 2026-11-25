@@ -56,29 +56,58 @@ type KeyRecord struct {
 	// BillingExempt is an admin's exception (account_limits.billing_exempt):
 	// a $0 balance doesn't block the account and its usage isn't debited.
 	BillingExempt bool
+	// Unlimited is an admin's exception (account_limits.unlimited_running): no
+	// limit on running sandboxes and no API rate limit (the owner's account).
+	Unlimited bool
 }
 
 func (c *Client) ResolveKey(keyHash string) (KeyRecord, error) {
-	record, err := c.resolveKey(keyHash, `
-		SELECT k.id::text, k.user_id::text, k.is_active,
-		       k.expires_at, p.balance_usd::double precision,
-		       coalesce(a.billing_exempt, false)
-		FROM api_keys k
-		JOIN profiles p ON p.id = k.user_id
-		LEFT JOIN account_limits a ON a.user_id = k.user_id
-		WHERE k.key_hash = $1
-		LIMIT 1`)
-	if isUndefinedTableOrColumn(err) {
-		// Before the platform migration adding account_limits.billing_exempt.
-		record, err = c.resolveKey(keyHash, `
-			SELECT k.id::text, k.user_id::text, k.is_active,
-			       k.expires_at, p.balance_usd::double precision, false
-			FROM api_keys k
-			JOIN profiles p ON p.id = k.user_id
-			WHERE k.key_hash = $1
-			LIMIT 1`)
-	}
+	const keyColumns = `k.id::text, k.user_id::text, k.is_active, k.expires_at, p.balance_usd::double precision`
+	var record KeyRecord
+	err := firstWithSchema(
+		// Platform migrations 0033 (account_limits) and 0034 (billing_exempt).
+		func() error {
+			var err error
+			record, err = c.resolveKey(keyHash, `SELECT `+keyColumns+`,
+				coalesce(a.billing_exempt, false), coalesce(a.unlimited_running, false)
+				FROM api_keys k JOIN profiles p ON p.id = k.user_id
+				LEFT JOIN account_limits a ON a.user_id = k.user_id
+				WHERE k.key_hash = $1 LIMIT 1`)
+			return err
+		},
+		// 0033 only.
+		func() error {
+			var err error
+			record, err = c.resolveKey(keyHash, `SELECT `+keyColumns+`,
+				false, coalesce(a.unlimited_running, false)
+				FROM api_keys k JOIN profiles p ON p.id = k.user_id
+				LEFT JOIN account_limits a ON a.user_id = k.user_id
+				WHERE k.key_hash = $1 LIMIT 1`)
+			return err
+		},
+		// Neither.
+		func() error {
+			var err error
+			record, err = c.resolveKey(keyHash, `SELECT `+keyColumns+`, false, false
+				FROM api_keys k JOIN profiles p ON p.id = k.user_id
+				WHERE k.key_hash = $1 LIMIT 1`)
+			return err
+		},
+	)
 	return record, err
+}
+
+// firstWithSchema runs the queries from the newest schema to the oldest and
+// stops at the first that doesn't fail on a table or column a later platform
+// migration adds.
+func firstWithSchema(queries ...func() error) error {
+	var err error
+	for _, query := range queries {
+		if err = query(); !isUndefinedTableOrColumn(err) {
+			return err
+		}
+	}
+	return err
 }
 
 func (c *Client) resolveKey(keyHash, query string) (KeyRecord, error) {
@@ -86,7 +115,7 @@ func (c *Client) resolveKey(keyHash, query string) (KeyRecord, error) {
 	var expiresAt *time.Time
 	err := c.pool.QueryRow(context.Background(), query, keyHash).Scan(
 		&record.ID, &record.UserID, &record.IsActive,
-		&expiresAt, &record.BalanceUSD, &record.BillingExempt,
+		&expiresAt, &record.BalanceUSD, &record.BillingExempt, &record.Unlimited,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return KeyRecord{}, fmt.Errorf("key not found")

@@ -96,6 +96,13 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 	if store, ok := pc.(keyWatchStore); ok {
 		watch = newKeyWatch(store)
 	}
+	limiter := newRateLimiter(executionPolicy.RateLimit, executionPolicy.RateBurst)
+	if limiter == nil {
+		slog.Warn("API rate limit is off: the execution policy's rate_limit is 0", "component", "auth")
+	} else {
+		slog.Info("API rate limit per account", "component", "auth",
+			"rate_per_second", executionPolicy.RateLimit, "burst", executionPolicy.RateBurst)
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,7 +126,7 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 			if !strings.HasPrefix(key, "ro_live_") {
 				session, err := pc.ResolveSession(key)
 				if err == nil {
-					serveUser(next, pc, executionPolicy, billingConfig, session.UserID, w, r)
+					serveUser(next, pc, limiter, executionPolicy, billingConfig, session.UserID, w, r)
 					return
 				}
 				if !errors.Is(err, platform.ErrSessionNotFound) {
@@ -172,6 +179,10 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 				watch.used(r, record)
 			}
 
+			if limited(limiter, record.UserID, record.Unlimited, w, r) {
+				return
+			}
+
 			// A $0 balance doesn't refuse the request here: listing, deleting and
 			// pausing still work. Starting or resuming a sandbox checks credit
 			// (controlplane.requireCredit), and the credit sweep pauses what runs.
@@ -195,11 +206,14 @@ func Auth(pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig
 // serveUser resolves the app profile shared by Better Auth sessions and legacy
 // writes an auth error when needed, and calls the next handler on
 // success. Dashboard requests intentionally have no API key id.
-func serveUser(next http.Handler, pc AuthResolver, executionPolicy policy.ExecutionPolicy, billingConfig billing.Config, userID string, w http.ResponseWriter, r *http.Request) {
+func serveUser(next http.Handler, pc AuthResolver, limiter *rateLimiter, executionPolicy policy.ExecutionPolicy, billingConfig billing.Config, userID string, w http.ResponseWriter, r *http.Request) {
 	prof, err := pc.GetProfile(userID)
 	if err != nil {
 		slog.Warn("auth: profile lookup failed", "user_id", userID, "err", err)
 		writeAuthError(w, http.StatusUnauthorized, "user profile not found")
+		return
+	}
+	if limited(limiter, userID, prof.Unlimited, w, r) {
 		return
 	}
 	// $0: see the API-key path above.
@@ -211,6 +225,22 @@ func serveUser(next http.Handler, pc AuthResolver, executionPolicy policy.Execut
 	}
 	ctx := context.WithValue(r.Context(), authInfoKey{}, info)
 	next.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// limited answers 429 and reports true when the account is over its API rate;
+// unlimited accounts and a disabled limiter never are.
+func limited(limiter *rateLimiter, account string, unlimited bool, w http.ResponseWriter, r *http.Request) bool {
+	if limiter == nil || unlimited {
+		return false
+	}
+	ok, wait := limiter.allow(account)
+	if ok {
+		return false
+	}
+	slog.Info("API rate limit reached", "component", "auth", "user_id", account,
+		"request_id", RequestIDFromContext(r.Context()), "retry_after_ms", wait.Milliseconds())
+	writeRateLimited(w, RequestIDFromContext(r.Context()), wait)
+	return true
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

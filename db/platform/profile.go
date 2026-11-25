@@ -9,28 +9,42 @@ import (
 
 type Profile struct {
 	BalanceUSD float64
-	// BillingExempt: see KeyRecord.BillingExempt.
+	// BillingExempt and Unlimited: see KeyRecord.
 	BillingExempt bool
+	Unlimited     bool
 }
 
 func (c *Client) GetProfile(userID string) (Profile, error) {
-	profile, err := c.getProfile(userID, `
-		SELECT p.balance_usd::double precision, coalesce(a.billing_exempt, false)
-		FROM profiles p
-		LEFT JOIN account_limits a ON a.user_id = p.id
-		WHERE p.id = $1`)
-	if isUndefinedTableOrColumn(err) {
-		// Before the platform migration adding account_limits.billing_exempt.
-		profile, err = c.getProfile(userID, `
-			SELECT balance_usd::double precision, false
-			FROM profiles WHERE id = $1`)
-	}
+	var profile Profile
+	err := firstWithSchema(
+		func() error {
+			var err error
+			profile, err = c.getProfile(userID, `
+				SELECT p.balance_usd::double precision, coalesce(a.billing_exempt, false), coalesce(a.unlimited_running, false)
+				FROM profiles p LEFT JOIN account_limits a ON a.user_id = p.id
+				WHERE p.id = $1`)
+			return err
+		},
+		func() error {
+			var err error
+			profile, err = c.getProfile(userID, `
+				SELECT p.balance_usd::double precision, false, coalesce(a.unlimited_running, false)
+				FROM profiles p LEFT JOIN account_limits a ON a.user_id = p.id
+				WHERE p.id = $1`)
+			return err
+		},
+		func() error {
+			var err error
+			profile, err = c.getProfile(userID, `SELECT balance_usd::double precision, false, false FROM profiles WHERE id = $1`)
+			return err
+		},
+	)
 	return profile, err
 }
 
 func (c *Client) getProfile(userID, query string) (Profile, error) {
 	var profile Profile
-	err := c.pool.QueryRow(context.Background(), query, userID).Scan(&profile.BalanceUSD, &profile.BillingExempt)
+	err := c.pool.QueryRow(context.Background(), query, userID).Scan(&profile.BalanceUSD, &profile.BillingExempt, &profile.Unlimited)
 	if err != nil {
 		return Profile{}, fmt.Errorf("get profile: %w", err)
 	}

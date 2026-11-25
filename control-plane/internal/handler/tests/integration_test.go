@@ -274,6 +274,49 @@ func TestSessionCreateWithoutCredit(t *testing.T) {
 	}
 }
 
+// Requests over the account's rate get 429 rate_limited with Retry-After;
+// an unlimited account is never limited.
+func TestAPIRateLimitPerAccount(t *testing.T) {
+	policy := testExecutionPolicy()
+	policy.RateLimit, policy.RateBurst = 1, 2
+	serve := func(record platform.KeyRecord) http.Handler {
+		resolver := &fakePlatformService{record: record}
+		svc := newFakeSessionService()
+		mux := http.NewServeMux()
+		mux.HandleFunc("/session", handler.SessionHandler(svc, resolver))
+		return middleware.Logging(middleware.Auth(resolver, policy, testBillingConfig())(mux))
+	}
+	get := func(server http.Handler) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/session", nil)
+		req.Header.Set("Authorization", "Bearer ro_live_test-key")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		return rec
+	}
+
+	limited := serve(platform.KeyRecord{ID: "key-1", UserID: "tenant-1", IsActive: true, BalanceUSD: 10})
+	for i := 0; i < 2; i++ {
+		if rec := get(limited); rec.Code != http.StatusOK {
+			t.Fatalf("request %d within the burst: %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	rec := get(limited)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("over the rate: %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	var body handler.APIError
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil || body.Code != "rate_limited" {
+		t.Fatalf("body = %+v (%v), want code rate_limited", body, err)
+	}
+
+	unlimited := serve(platform.KeyRecord{ID: "key-2", UserID: "tenant-2", IsActive: true, BalanceUSD: 10, Unlimited: true})
+	for i := 0; i < 10; i++ {
+		if rec := get(unlimited); rec.Code != http.StatusOK {
+			t.Fatalf("unlimited request %d: %d", i+1, rec.Code)
+		}
+	}
+}
+
 // When the running count can't be read, nothing is created.
 func TestSessionCreateFailsWhenTheRunningCountFails(t *testing.T) {
 	sessions := &fakeSessionService{sessions: map[string]*plane.SessionInfo{}}

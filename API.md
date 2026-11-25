@@ -98,6 +98,12 @@ restart`. The reason is also recorded as a `sandbox.lost` audit event
 (`metadata.reason`). `GET /session` lists lost sandboxes with `"state":
 "lost"`.
 
+Every account has an API rate limit: a burst of requests at once, then a
+steady rate per second (the values are set in the execution policy). A request
+over it answers `429 rate_limited` with a `Retry-After` header in seconds; wait
+that long before retrying. The limit is per account, so extra API keys don't
+raise it.
+
 At a $0 balance an account can still list, view, pause and delete its
 sandboxes. It can't create or resume any (`402 insufficient_balance`), and its
 running sandboxes are paused within about 30 seconds, keeping their files and

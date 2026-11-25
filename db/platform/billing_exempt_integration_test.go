@@ -117,12 +117,26 @@ func TestBillingExemptAccounts(t *testing.T) {
 	}
 	report(t, 0)
 
+	// Migration 0033: account_limits without billing_exempt. Unlimited is read.
 	if _, err = pool.Exec(ctx, `
 		CREATE TABLE account_limits(user_id uuid PRIMARY KEY, unlimited_running boolean NOT NULL DEFAULT false,
-			max_running_sandboxes integer, billing_exempt boolean NOT NULL DEFAULT false, note text NOT NULL DEFAULT '')`); err != nil {
+			max_running_sandboxes integer, note text NOT NULL DEFAULT '')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `INSERT INTO account_limits(user_id, billing_exempt) VALUES ($1, true)`, owner); err != nil {
+	if _, err = pool.Exec(ctx, `INSERT INTO account_limits(user_id, unlimited_running) VALUES ($1, true)`, owner); err != nil {
+		t.Fatal(err)
+	}
+	if record, err := client.ResolveKey("owner-hash"); err != nil || !record.Unlimited || record.BillingExempt {
+		t.Fatalf("after 0033: %+v, %v; want unlimited, not exempt", record, err)
+	}
+	if profile, err := client.GetProfile(owner); err != nil || !profile.Unlimited || profile.BillingExempt {
+		t.Fatalf("after 0033: %+v, %v; want unlimited, not exempt", profile, err)
+	}
+	// Migration 0034 adds billing_exempt.
+	if _, err = pool.Exec(ctx, `ALTER TABLE account_limits ADD COLUMN billing_exempt boolean NOT NULL DEFAULT false`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE account_limits SET billing_exempt = true WHERE user_id = $1`, owner); err != nil {
 		t.Fatal(err)
 	}
 	if key, profile := exemptFlags(t); !key || !profile {
