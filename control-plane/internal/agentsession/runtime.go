@@ -17,6 +17,7 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/controlplane"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/gitworkspace"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/modelaccess"
+	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/wake"
 	"github.com/renderops-ai/renderops-sandbox/shared/agent"
 	"github.com/renderops-ai/renderops-sandbox/shared/orchestrator"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
@@ -227,6 +228,8 @@ func (rt *SandboxRuntime) Ensure(ctx context.Context, s *Session, emit EmitFunc)
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, wake.ErrWorkerStarting):
+			return nil, asUserError("A sandbox server is starting. Start the session again in about 3 minutes.", err)
 		case errors.Is(err, orchestrator.ErrNoCapacity):
 			return nil, asUserError("No sandbox capacity is available right now. Start the session again in a few minutes.", err)
 		case errors.Is(err, orchestrator.ErrSandboxLimit):

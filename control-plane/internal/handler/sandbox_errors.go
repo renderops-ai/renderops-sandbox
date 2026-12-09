@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 
+	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/wake"
 	"github.com/renderops-ai/renderops-sandbox/shared/orchestrator"
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 )
@@ -28,6 +30,8 @@ func writeSandboxCallError(w http.ResponseWriter, requestID, sessionID string, e
 		writeTerminalError(w, http.StatusPaymentRequired, "insufficient_balance", "your balance is $0; add credits to resume this sandbox", requestID)
 	case errors.Is(err, orchestrator.ErrSandboxLimit):
 		writeSandboxLimit(w, requestID, 0)
+	case errors.Is(err, wake.ErrWorkerStarting):
+		writeWorkerStarting(w, requestID)
 	case errors.Is(err, orchestrator.ErrNoCapacity), errors.Is(err, plane.ErrNoCapacity):
 		writeTerminalError(w, http.StatusServiceUnavailable, "no_capacity", "no capacity for this sandbox right now; retry shortly", requestID)
 	case errors.Is(err, orchestrator.ErrPlacementBusy):
@@ -37,6 +41,15 @@ func writeSandboxCallError(w http.ResponseWriter, requestID, sessionID string, e
 	default:
 		writeTerminalError(w, http.StatusInternalServerError, "sandbox_operation_failed", "the sandbox could not complete the request", requestID)
 	}
+}
+
+// writeWorkerStarting answers a create or resume that found no capacity while
+// a stopped worker is being started (internal/wake): 503 worker_starting with
+// Retry-After, since the same request works once the worker is up.
+func writeWorkerStarting(w http.ResponseWriter, requestID string) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(wake.RetryAfter.Seconds())))
+	writeTerminalError(w, http.StatusServiceUnavailable, "worker_starting",
+		"a sandbox server is starting; retry in about 3 minutes", requestID)
 }
 
 // writeSandboxLimit answers a create or resume refused because the owner

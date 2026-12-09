@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/wake"
 	"github.com/renderops-ai/renderops-sandbox/shared/exitreason"
 
 	"encoding/json"
@@ -143,6 +144,11 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			}
 			if errors.Is(err, plane.ErrInsufficientBalance) {
 				writeTerminalError(w, http.StatusPaymentRequired, "insufficient_balance", "your balance is $0; add credits to start sandboxes", requestID)
+				return
+			}
+			if errors.Is(err, wake.ErrWorkerStarting) {
+				slog.Info("sandbox create waits for a starting worker", "component", "session", "request_id", requestID, "user_id", auth.TenantID)
+				writeWorkerStarting(w, requestID)
 				return
 			}
 			if err != nil {

@@ -783,6 +783,8 @@ jobs:
           SSH_KEY: ${{ secrets[format('AWS_WORKER_{0}_SSH_KEY', matrix.worker)] }}
           SSH_HOST: ${{ secrets[format('AWS_WORKER_{0}_HOST', matrix.worker)] }}
           SSH_USER: ${{ secrets[format('AWS_WORKER_{0}_USER', matrix.worker)] }}
+          # Minutes with no sandbox before the worker stops itself; unset = never.
+          WORKER_IDLE_STOP_MINUTES: ${{ vars.WORKER_IDLE_STOP_MINUTES }}
           WORKER_CPU_OVERCOMMIT_RATIO: ${{ vars.WORKER_CPU_OVERCOMMIT_RATIO || '4' }}
           WORKER_MEMORY_OVERCOMMIT_RATIO: ${{ vars.ORCHESTRATOR_MEMORY_OVERCOMMIT_RATIO || '1' }}
           WORKER_MAX_TERMINALS_PER_SANDBOX: ${{ vars.WORKER_MAX_TERMINALS_PER_SANDBOX || '8' }}

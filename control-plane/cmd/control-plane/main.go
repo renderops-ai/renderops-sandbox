@@ -15,6 +15,7 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/preview"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/secrets"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/uploads"
+	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/wake"
 	"github.com/renderops-ai/renderops-sandbox/db/platform"
 	"github.com/renderops-ai/renderops-sandbox/shared/agent"
 	"github.com/renderops-ai/renderops-sandbox/shared/logstream"
@@ -117,7 +118,20 @@ func main() {
 			slog.Warn("close worker connections failed", "err", err)
 		}
 	}()
-	svc := controlplane.NewService(platformClient, orchestratorClient, func(endpoint string) controlplane.Worker {
+	// Workers stop themselves when idle; with WAKE_WORKER_INSTANCE_IDS set, a
+	// create or resume that finds no capacity starts the stopped ones.
+	var lifecycle controlplane.Orchestrator = orchestratorClient
+	if cfg.Wake.Enabled() {
+		waker, err := wake.Connect(context.Background(), cfg.Wake.Region, cfg.Wake.WorkerInstanceIDs)
+		if err != nil {
+			slog.Error("starting stopped workers on demand is configured but unusable", "component", "wake", "err", err)
+			os.Exit(1)
+		}
+		lifecycle = wake.WakingOrchestrator(orchestratorClient, waker)
+		slog.Info("stopped workers start on demand", "component", "wake",
+			"instances", cfg.Wake.WorkerInstanceIDs, "region", cfg.Wake.Region)
+	}
+	svc := controlplane.NewService(platformClient, lifecycle, func(endpoint string) controlplane.Worker {
 		return workers.Worker(endpoint)
 	})
 	terminalWorkers := agent.NewTerminalPool(workers)

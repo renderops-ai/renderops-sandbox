@@ -45,6 +45,10 @@ services:
       UPLOADS_S3_BUCKET: ${UPLOADS_S3_BUCKET:-spawn-dev-uploads-us-east-1}
       UPLOADS_S3_REGION: ${UPLOADS_S3_REGION:-us-east-1}
       UPLOADS_MAX_BYTES: ${UPLOADS_MAX_BYTES:-}
+      # Stopped workers start on demand (internal/wake): the EC2 instance IDs,
+      # started with this machine's instance role.
+      WAKE_WORKER_INSTANCE_IDS: ${WAKE_WORKER_INSTANCE_IDS:-}
+      WAKE_WORKER_REGION: ${WAKE_WORKER_REGION:-us-east-1}
     volumes:
       - *rds-ca
     # Private IP only: workers send usage reports and model-relay calls here.

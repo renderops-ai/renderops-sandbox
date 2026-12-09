@@ -125,6 +125,10 @@ SSH="ssh -i $KEYFILE -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 ${
 echo "==> uploading worker binary + service unit"
 $SCP "$BINARY" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-worker.new"
 $SCP "$UNIT"   "${SSH_USER}@${SSH_HOST}:/tmp/renderops-worker.service.new"
+# Idle stop: the worker stops itself after WORKER_IDLE_STOP_MINUTES with no sandbox.
+$SCP "$(dirname "$0")/idle-stop.sh" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-idle-stop.new"
+$SCP "$(dirname "$0")/renderops-idle-stop.service" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-idle-stop.service.new"
+$SCP "$(dirname "$0")/renderops-idle-stop.timer" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-idle-stop.timer.new"
 if [ -n "$ROOTFS_ARCHIVE" ]; then
 	echo "==> uploading rootfs version ${ROOTFS_VERSION}"
 	$SCP "$ROOTFS_ARCHIVE" "${SSH_USER}@${SSH_HOST}:/tmp/renderops-rootfs.tar.gz.new"
@@ -150,7 +154,7 @@ fi
 
 echo "==> installing (idempotent) and restarting"
 # shellcheck disable=SC2087
-$SSH "sudo WORKER_CPU_OVERCOMMIT_RATIO='${WORKER_CPU_OVERCOMMIT_RATIO:-}' WORKER_MEMORY_OVERCOMMIT_RATIO='${WORKER_MEMORY_OVERCOMMIT_RATIO:-}' WORKER_MAX_TERMINALS_PER_SANDBOX='${WORKER_MAX_TERMINALS_PER_SANDBOX:-}' CONTROL_PLANE_INTERNAL_URL='${CONTROL_PLANE_INTERNAL_URL:-}' BLOB_STORAGE_ACCOUNT='${BLOB_STORAGE_ACCOUNT:-}' BLOB_CONTAINER_NAME='${BLOB_CONTAINER_NAME:-}' BLOB_SECRET_KEY='${BLOB_SECRET_KEY:-}' S3_REGION='${S3_REGION:-}' S3_ASSETS_BUCKET='${S3_ASSETS_BUCKET:-}' S3_CHECKPOINT_BUCKET='${S3_CHECKPOINT_BUCKET:-}' ROOTFS_VERSION='${DEPLOY_ROOTFS_VERSION}' KERNEL_RELEASE='${DEPLOY_KERNEL_RELEASE}' KERNEL_SHA256='${KERNEL_SHA256:-}' INITRAMFS_VERSION='${DEPLOY_INITRAMFS_VERSION}' INITRAMFS_SHA256='${INITRAMFS_SHA256:-}' WORKER_IMAGES='${WORKER_IMAGES:-}' JAILER_SHA256='${JAILER_SHA256:-}' FIRECRACKER_SHA256='${FIRECRACKER_SHA256:-}' FIRECRACKER_RELEASE='${FIRECRACKER_RELEASE:-}' bash -s" <<'REMOTE'
+$SSH "sudo WORKER_CPU_OVERCOMMIT_RATIO='${WORKER_CPU_OVERCOMMIT_RATIO:-}' WORKER_MEMORY_OVERCOMMIT_RATIO='${WORKER_MEMORY_OVERCOMMIT_RATIO:-}' WORKER_MAX_TERMINALS_PER_SANDBOX='${WORKER_MAX_TERMINALS_PER_SANDBOX:-}' CONTROL_PLANE_INTERNAL_URL='${CONTROL_PLANE_INTERNAL_URL:-}' BLOB_STORAGE_ACCOUNT='${BLOB_STORAGE_ACCOUNT:-}' BLOB_CONTAINER_NAME='${BLOB_CONTAINER_NAME:-}' BLOB_SECRET_KEY='${BLOB_SECRET_KEY:-}' S3_REGION='${S3_REGION:-}' S3_ASSETS_BUCKET='${S3_ASSETS_BUCKET:-}' S3_CHECKPOINT_BUCKET='${S3_CHECKPOINT_BUCKET:-}' WORKER_IDLE_STOP_MINUTES='${WORKER_IDLE_STOP_MINUTES:-}' ROOTFS_VERSION='${DEPLOY_ROOTFS_VERSION}' KERNEL_RELEASE='${DEPLOY_KERNEL_RELEASE}' KERNEL_SHA256='${KERNEL_SHA256:-}' INITRAMFS_VERSION='${DEPLOY_INITRAMFS_VERSION}' INITRAMFS_SHA256='${INITRAMFS_SHA256:-}' WORKER_IMAGES='${WORKER_IMAGES:-}' JAILER_SHA256='${JAILER_SHA256:-}' FIRECRACKER_SHA256='${FIRECRACKER_SHA256:-}' FIRECRACKER_RELEASE='${FIRECRACKER_RELEASE:-}' bash -s" <<'REMOTE'
 set -euo pipefail
 # Preconditions from the one-time host setup — fail clearly if missing.
 if [ ! -f /etc/renderops/worker.env ]; then
@@ -215,6 +219,8 @@ set_or_remove_env_value S3_REGION "${S3_REGION:-}"
 set_or_remove_env_value S3_ASSETS_BUCKET "${S3_ASSETS_BUCKET:-}"
 set_or_remove_env_value S3_CHECKPOINT_BUCKET "${S3_CHECKPOINT_BUCKET:-}"
 set_env_value SANDBOX_CHECKPOINTS_ENABLED true
+# Unset turns the idle stop off.
+set_or_remove_env_value WORKER_IDLE_STOP_MINUTES "${WORKER_IDLE_STOP_MINUTES:-}"
 set_or_remove_env_value SANDBOX_CHECKPOINT_CONTAINER_NAME "${BLOB_CONTAINER_NAME:-}"
 set_env_value SANDBOX_CHECKPOINT_PREFIX sandbox-checkpoints
 # Extra images follow ops/worker/images.lock exactly, including removal.
@@ -226,6 +232,9 @@ fi
 
 install -D -m 0755 /tmp/renderops-worker.new /opt/renderops/renderops-worker
 install -D -m 0644 /tmp/renderops-worker.service.new /etc/systemd/system/renderops-worker.service
+install -D -m 0755 /tmp/renderops-idle-stop.new /usr/local/bin/renderops-idle-stop
+install -D -m 0644 /tmp/renderops-idle-stop.service.new /etc/systemd/system/renderops-idle-stop.service
+install -D -m 0644 /tmp/renderops-idle-stop.timer.new /etc/systemd/system/renderops-idle-stop.timer
 if [ -n "${ROOTFS_VERSION:-}" ]; then
   chmod 0755 /tmp/activate-rootfs.sh.new
   ROOT_DIRECTORY=/opt/renderops/worker /tmp/activate-rootfs.sh.new \
@@ -250,12 +259,14 @@ if [ -n "${JAILER_SHA256:-}" ]; then
     "$FIRECRACKER_RELEASE" "$FIRECRACKER_SHA256" "$JAILER_SHA256"
 fi
 rm -f /tmp/renderops-worker.new /tmp/renderops-worker.service.new \
+  /tmp/renderops-idle-stop.new /tmp/renderops-idle-stop.service.new /tmp/renderops-idle-stop.timer.new \
   /tmp/activate-rootfs.sh.new /tmp/renderops-rootfs.tar.gz.new /tmp/renderops-rootfs.sha256.new \
   /tmp/activate-kernel.sh.new /tmp/renderops-vmlinux.new /tmp/renderops-jailer.new \
   /tmp/renderops-firecracker.new /tmp/activate-firecracker.sh.new \
   /tmp/activate-initramfs.sh.new /tmp/renderops-initramfs.cpio.gz.new
 systemctl daemon-reload
 systemctl enable renderops-worker >/dev/null 2>&1 || true
+systemctl enable --now renderops-idle-stop.timer >/dev/null 2>&1 || true
 systemctl restart renderops-worker
 REMOTE
 

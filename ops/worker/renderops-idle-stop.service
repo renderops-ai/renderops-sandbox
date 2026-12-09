@@ -1,0 +1,7 @@
+[Unit]
+Description=Stop this worker when no sandbox has run for a while
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/renderops/worker.env
+ExecStart=/usr/local/bin/renderops-idle-stop

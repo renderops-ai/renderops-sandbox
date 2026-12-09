@@ -29,6 +29,7 @@ type Config struct {
 
 	AgentRunner AgentRunner
 	Uploads     Uploads
+	Wake        Wake
 }
 
 // Uploads configures CLI folder uploads (internal/uploads): a bucket that
@@ -53,6 +54,41 @@ type Uploads struct {
 // Enabled reports whether uploads are configured.
 func (u Uploads) Enabled() bool {
 	return u.Container != "" || u.S3Bucket != ""
+}
+
+// Wake configures starting stopped workers on demand (internal/wake): when a
+// create or resume finds no capacity, the EC2 instances listed in
+// WAKE_WORKER_INSTANCE_IDS (comma-separated) that are stopped are started,
+// with this machine's instance role, in WAKE_WORKER_REGION (default
+// us-east-1). Off when the list is empty.
+type Wake struct {
+	WorkerInstanceIDs []string
+	Region            string
+}
+
+// Enabled reports whether stopped workers are started on demand.
+func (w Wake) Enabled() bool { return len(w.WorkerInstanceIDs) > 0 }
+
+var instanceIDPattern = regexp.MustCompile(`^i-[0-9a-f]{8,17}$`)
+
+// loadWake reads the WAKE_* settings; a malformed instance ID fails closed.
+func loadWake() (Wake, error) {
+	var ids []string
+	for _, id := range strings.Split(os.Getenv("WAKE_WORKER_INSTANCE_IDS"), ",") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if !instanceIDPattern.MatchString(id) {
+			return Wake{}, fmt.Errorf("WAKE_WORKER_INSTANCE_IDS: %q is not an EC2 instance ID", id)
+		}
+		ids = append(ids, id)
+	}
+	region := strings.TrimSpace(os.Getenv("WAKE_WORKER_REGION"))
+	if region == "" {
+		region = "us-east-1"
+	}
+	return Wake{WorkerInstanceIDs: ids, Region: region}, nil
 }
 
 // AgentRunner configures the agent-session runner (internal/agentsession),
@@ -114,6 +150,11 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	cfg.Uploads = uploads
+	wake, err := loadWake()
+	if err != nil {
+		return nil, err
+	}
+	cfg.Wake = wake
 	return cfg, nil
 }
 

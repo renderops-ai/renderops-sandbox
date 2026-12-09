@@ -119,6 +119,7 @@ id):
 | 402 | `insufficient_balance` | The sandbox is paused and the account's balance is $0, so it can't be resumed | after adding credits |
 | 409 | `sandbox_not_active` | The sandbox is in a state that does not allow the call | after it changes state |
 | 429 | `sandbox_limit_reached` | Resuming the paused sandbox (explicitly, or to run a command) would pass the account's running-sandbox limit | after pausing or deleting another sandbox |
+| 503 | `worker_starting` | No worker was running, so one is starting (resuming the paused sandbox) | yes, after `Retry-After` (about 3 minutes) |
 | 503 | `no_capacity` | No worker can fit the sandbox right now | yes, with backoff |
 | 503 | `scheduler_busy` | Placement is contended | yes, with backoff |
 | 503 | `sandbox_unavailable` | The sandbox's worker or the scheduler could not be reached, or the call timed out | yes, with backoff |
@@ -252,6 +253,7 @@ Important failures:
 | `403` | `sessions_not_allowed` | Current execution policy disables sessions |
 | `402` | `insufficient_balance` | The account's balance is $0: add credits to start sandboxes |
 | `429` | `sandbox_limit_reached` | The account already runs `max_sessions` sandboxes; pause or delete one first (retrying alone doesn't help) |
+| `503` | `worker_starting` | No worker was running, so a stopped one is starting; retry after the `Retry-After` header (about 3 minutes) |
 | `503` | `no_capacity` | No healthy worker can admit the sandbox |
 | `503` | `scheduler_busy` | Durable placement remained contended after retries |
 | `500` | `provision_failed` | Worker boot or lifecycle coordination failed |
