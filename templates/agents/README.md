@@ -1,7 +1,8 @@
 # Agent workspace template (draft)
 
 This is a separate, opt-in rootfs recipe for Claude Code, Codex, OpenCode and
-OpenClaw, plus a launcher for Cursor's CLI, on the Debian 13 rootfs with Node 24.
+OpenClaw, plus a launcher for Cursor's CLI, on the Debian 13 rootfs with Node 24
+(image `agents`), or on the Ubuntu 24.04 rootfs (image `ubuntu-agents`).
 The base Alpine, Debian and Ubuntu images and their deployment are unchanged. This
 definition is not a published artifact, a database row, or a ready-to-select
 production image yet.
@@ -25,8 +26,9 @@ docker build --platform linux/amd64 --file Dockerfile.rootfs \
 
 This produces `assets/agents/rootfs-agents.ext4`, a 4 GiB logical ext4 image
 (the build prints how much of it is used). It is built on the Debian 13 rootfs
-(the default `APT_BASE`; the build fails on any other) because Cursor's CLI
-ships glibc binaries, with Node 24.22.2 unpacked over the base's Node 22
+(the default `APT_BASE`), or on Ubuntu 24.04 with
+`--build-arg APT_BASE=ubuntu:24.04` for `ubuntu-agents`; the build fails on any
+other base because Cursor's CLI ships glibc binaries, with Node 24.22.2 unpacked over the base's Node 22
 because OpenClaw needs 24.22.1 or later. The build checks the Node version,
 every agent's version command and that `ps` answers Codex's question (below).
 Prefer 4 GiB or more VM RAM for Claude workloads; building all size variants

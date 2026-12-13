@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build-time only. No login, user configuration, API keys or startup installs.
 # The one exception is Cursor's CLI, which installs itself the first time a
-# user runs it (see below). Runs on the Debian rootfs (Dockerfile.rootfs).
+# user runs it (see below). Runs on the Debian or Ubuntu rootfs (Dockerfile.rootfs).
 set -eu
 : "${CODEX_VERSION:?exact Codex version required}"
 : "${CLAUDE_VERSION:?exact Claude version required}"
@@ -72,7 +72,7 @@ EOF
 chmod 0755 /usr/local/bin/cursor-agent
 ln -sf cursor-agent /usr/local/bin/agent
 
-# Debian's procps provides the ps Codex needs: it starts a background
+# procps (Debian's and Ubuntu's) provides the ps Codex needs: it starts a background
 # app-server and checks on it with `ps -p PID -o stat= -o lstart=` (BusyBox's
 # ps has neither option). Fail the build if ps can't answer that question.
 ps -p 1 -o stat= -o lstart= >/dev/null

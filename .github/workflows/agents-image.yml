@@ -2,9 +2,10 @@ name: Sandbox image
 
 # Builds one extra sandbox rootfs and uploads it to the S3 assets bucket as
 # rootfs-release/<image>/<version>/rootfs.ext4 (gzip) + SHA256SUMS. Images:
-#   agents  Alpine + Claude Code, Codex, OpenCode (agents-rootfs-export)
-#   debian  Debian 13 base (apt-rootfs-export)
-#   ubuntu  Ubuntu 24.04 base (apt-rootfs-export)
+#   agents         Debian 13 + Claude Code, Codex, OpenCode, OpenClaw (agents-rootfs-export)
+#   ubuntu-agents  the same agents on Ubuntu 24.04 (agents-rootfs-export)
+#   debian         Debian 13 base (apt-rootfs-export)
+#   ubuntu         Ubuntu 24.04 base (apt-rootfs-export)
 # Workers serve an image once "<image> <version> <sha256>" is pinned in
 # ops/worker/images.lock and the workers are redeployed.
 
@@ -14,7 +15,7 @@ on:
       image:
         description: "Image to build and upload"
         type: choice
-        options: [agents, debian, ubuntu]
+        options: [agents, ubuntu-agents, debian, ubuntu]
         default: agents
 
 # id-token: GitHub's OIDC login to AWS (role AWS_IMAGES_ROLE_ARN, which may
@@ -50,6 +51,7 @@ jobs:
         run: |
           case "$IMAGE" in
             agents) target=agents-rootfs-export; file=rootfs-agents.ext4; args=() ;;
+            ubuntu-agents) target=agents-rootfs-export; file=rootfs-agents.ext4; args=(--build-arg APT_BASE=ubuntu:24.04) ;;
             debian) target=apt-rootfs-export; file=rootfs.ext4; args=(--build-arg APT_BASE=debian:13-slim) ;;
             ubuntu) target=apt-rootfs-export; file=rootfs.ext4; args=(--build-arg APT_BASE=ubuntu:24.04) ;;
             *) echo "unknown image $IMAGE" >&2; exit 1 ;;
