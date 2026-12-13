@@ -31,14 +31,15 @@ func PoolKey(image, sizeKey string) string {
 }
 
 // sizesByImage lists the size names each known image may run at. The base
-// images (Alpine, Debian, Ubuntu) keep the original menu; the agents image
-// (Claude Code, Codex and the other agents) needs at least 4 GB, so it runs at
-// the agent sizes (vmsize.AgentSizes).
+// images (Alpine, Debian, Ubuntu) keep the original menu; the agents images
+// (Claude Code, Codex and the other agents, on Debian 13 and on Ubuntu 24.04)
+// need at least 4 GB, so they run at the agent sizes (vmsize.AgentSizes).
 var sizesByImage = map[string][]string{
-	Default:  {"nano", "small", "medium"},
-	"debian": {"nano", "small", "medium"},
-	"ubuntu": {"nano", "small", "medium"},
-	"agents": {"2cpu-4gb", "2cpu-8gb", "4cpu-16gb", "8cpu-32gb"},
+	Default:         {"nano", "small", "medium"},
+	"debian":        {"nano", "small", "medium"},
+	"ubuntu":        {"nano", "small", "medium"},
+	"agents":        {"2cpu-4gb", "2cpu-8gb", "4cpu-16gb", "8cpu-32gb"},
+	"ubuntu-agents": {"2cpu-4gb", "2cpu-8gb", "4cpu-16gb", "8cpu-32gb"},
 }
 
 // Sizes returns the size names image may run at, or nil when the image has no
@@ -97,6 +98,7 @@ var catalog = []OS{{
 	Name: "Ubuntu 24.04",
 	Templates: []Template{
 		{ID: "base", Name: "Base", Description: "Python 3.12, Node 22, git", Image: "ubuntu"},
+		{ID: "agents", Name: "Agents", Description: "Base with Node 24, plus Claude Code, Codex, OpenCode, OpenClaw and Cursor CLI", Image: "ubuntu-agents"},
 	},
 }}
 

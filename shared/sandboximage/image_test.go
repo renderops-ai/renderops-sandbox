@@ -54,6 +54,9 @@ func TestSizeAllowed(t *testing.T) {
 		{Default, "2cpu-8gb", false},
 		{"debian", "small", true},
 		{"ubuntu", "2cpu-8gb", false},
+		{"ubuntu-agents", "2cpu-8gb", true},
+		{"ubuntu-agents", "8cpu-32gb", true},
+		{"ubuntu-agents", "nano", false},
 		{"custom-image", "large", true}, // unknown images are left to worker routing
 	}
 	for _, c := range cases {
@@ -79,9 +82,10 @@ func TestResolve(t *testing.T) {
 		{"alpine", "agents", "alpine", "", true}, // image conflicts with template
 		{"debian", "", "", "debian", false},      // template defaults to base
 		{"ubuntu", "base", "", "ubuntu", false},
-		{"ubuntu", "agents", "", "", true},  // no agents template on ubuntu
-		{"fedora", "base", "", "", true},    // unknown os
-		{"alpine", "aws-cli", "", "", true}, // unknown template
+		{"ubuntu", "agents", "", "ubuntu-agents", false},
+		{"ubuntu", "agents", "agents", "", true}, // Debian's agents image isn't Ubuntu's
+		{"fedora", "base", "", "", true},         // unknown os
+		{"alpine", "aws-cli", "", "", true},      // unknown template
 	}
 	for _, c := range cases {
 		got, err := Resolve(c.os, c.template, c.image)
@@ -91,6 +95,9 @@ func TestResolve(t *testing.T) {
 	}
 	if os, template := Describe("agents"); os != "debian" || template != "agents" {
 		t.Errorf("Describe(agents) = %q, %q", os, template)
+	}
+	if os, template := Describe("ubuntu-agents"); os != "ubuntu" || template != "agents" {
+		t.Errorf("Describe(ubuntu-agents) = %q, %q", os, template)
 	}
 }
 
