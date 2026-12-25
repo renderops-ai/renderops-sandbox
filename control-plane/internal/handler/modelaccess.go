@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/middleware"
@@ -22,6 +24,9 @@ type ModelAccessWorker interface {
 
 type CreateModelAccessRequest struct {
 	Provider string `json:"provider"`
+	// Model, when set, picks one of the models saved with the provider's key
+	// on the Secrets page; empty grants the key's default model.
+	Model string `json:"model,omitempty"`
 	// EnvFile, when set, has the control plane write the grant's env (plus
 	// HOME=/root) to this guest file itself, and the token is left out of
 	// the response. An absolute, clean path below /var/lib/spawn/.
@@ -76,6 +81,11 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 			writeTerminalError(w, http.StatusBadRequest, "invalid_provider", "provider must be anthropic, openai or deepseek", requestID)
 			return
 		}
+		if request.Model != "" && !modelrelay.ValidModelName(request.Model) {
+			writeTerminalError(w, http.StatusBadRequest, "invalid_model",
+				"model must be a model or deployment name (letters, digits and . _ : / @ -, at most 128)", requestID)
+			return
+		}
 		if request.EnvFile != "" {
 			if err := modelaccess.ValidateEnvFilePath(request.EnvFile); err != nil {
 				writeTerminalError(w, http.StatusBadRequest, "invalid_env_file", err.Error(), requestID)
@@ -93,11 +103,16 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 			return
 		}
 		sandboxID := r.PathValue("sandboxID")
-		grant, err := granter.Grant(r.Context(), auth.TenantID, sandboxID, request.Provider, token)
+		grant, err := granter.GrantModel(r.Context(), auth.TenantID, sandboxID, request.Provider, request.Model, token)
 		if err != nil {
 			status, code, message := modelAccessError(err)
 			if errors.Is(err, modelaccess.ErrCredentialsMissing) {
 				message = "save your " + modelapi.Name(request.Provider) + " credentials on the Secrets page first"
+			}
+			var notSaved *modelaccess.ModelNotAllowedError
+			if errors.As(err, &notSaved) {
+				message = fmt.Sprintf("%s isn't saved with your %s key on the Secrets page (saved: %s)",
+					notSaved.Model, modelapi.Name(request.Provider), strings.Join(notSaved.Saved, ", "))
 			}
 			slog.Warn("model access grant refused", "request_id", requestID, "sandbox_id", sandboxID, "code", code, "err", err)
 			writeTerminalError(w, status, code, message, requestID)
@@ -161,6 +176,8 @@ func modelAccessError(err error) (int, string, string) {
 		return http.StatusConflict, "sandbox_not_active", "sandbox must be active to grant model access"
 	case errors.Is(err, modelaccess.ErrCredentialsMissing):
 		return http.StatusConflict, "credentials_missing", "save your Anthropic credentials on the Secrets page first"
+	case errors.Is(err, modelaccess.ErrModelNotAllowed):
+		return http.StatusBadRequest, "model_not_allowed", "the model isn't saved with the key on the Secrets page"
 	case errors.Is(err, modelaccess.ErrNotPlaced):
 		return http.StatusConflict, "sandbox_not_placed", "sandbox worker placement is unavailable"
 	case errors.Is(err, modelaccess.ErrPlacement):
@@ -169,6 +186,66 @@ func modelAccessError(err error) (int, string, string) {
 		return http.StatusBadGateway, "model_access_failed", "worker failed to open the model proxy"
 	default:
 		return http.StatusInternalServerError, "model_access_failed", "failed to grant model access"
+	}
+}
+
+// ModelAccessProvider is one saved provider key and the models it allows.
+type ModelAccessProvider struct {
+	Provider string `json:"provider"`
+	// Source is the kind of key: azure_foundry or anthropic_api for
+	// anthropic, otherwise the provider.
+	Source       string   `json:"source"`
+	DefaultModel string   `json:"default_model"`
+	Models       []string `json:"models"`
+}
+
+// ListModelAccessResponse lists the caller's saved provider keys.
+type ListModelAccessResponse struct {
+	Status    string                `json:"status"`
+	RequestID string                `json:"request_id"`
+	Providers []ModelAccessProvider `json:"providers"`
+}
+
+// ListModelAccessHandler serves GET /v1/model-access: the provider keys the
+// caller saved on the Secrets page and the models each allows (the default
+// first), so a client can offer a choice before it grants one. Never a key or
+// a base URL. A key that can't be used is left out; a store that can't be read
+// answers 503, so a client keeps what it had.
+func ListModelAccessHandler(store modelrelay.Store, secretsKey []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		requestID := middleware.RequestIDFromContext(r.Context())
+		auth, ok := middleware.AuthFromContext(r.Context())
+		if !ok {
+			writeTerminalError(w, http.StatusUnauthorized, "unauthorized", "authentication is required", requestID)
+			return
+		}
+		if len(secretsKey) == 0 {
+			writeTerminalError(w, http.StatusServiceUnavailable, "model_access_unavailable", "model access is not configured on this server", requestID)
+			return
+		}
+		providers := []ModelAccessProvider{}
+		for _, provider := range []string{modelapi.Anthropic, modelapi.OpenAI, modelapi.DeepSeek} {
+			creds, err := modelrelay.Load(r.Context(), store, secretsKey, auth.TenantID, provider)
+			switch {
+			case errors.Is(err, modelrelay.ErrSecretStore):
+				slog.Error("model access listing failed", "request_id", requestID, "provider", provider, "err", err)
+				writeTerminalError(w, http.StatusServiceUnavailable, "model_access_unavailable", "saved keys couldn't be read; try again", requestID)
+				return
+			case errors.Is(err, modelrelay.ErrNoCredentials):
+				continue
+			case err != nil:
+				slog.Warn("saved provider credentials unusable", "request_id", requestID, "provider", provider, "err", err)
+				continue
+			}
+			providers = append(providers, ModelAccessProvider{
+				Provider: provider, Source: creds.Source, DefaultModel: creds.Model, Models: creds.Models,
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := json.NewEncoder(w).Encode(ListModelAccessResponse{Status: "success", RequestID: requestID, Providers: providers}); err != nil {
+			slog.Warn("model access listing write failed", "request_id", requestID, "err", err)
+		}
 	}
 }
 

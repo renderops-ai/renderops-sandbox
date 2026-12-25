@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,10 +45,28 @@ const (
 	maxConcurrentPerSbx   = 4
 	requestTimeout        = 30 * time.Minute
 	responseHeaderTimeout = 10 * time.Minute
+
+	// maxSavedModels bounds the models one key may allow, the default included.
+	maxSavedModels = 16
 )
+
+// Where an Anthropic key came from (Credentials.Source); other providers' keys
+// are their provider's name.
+const (
+	SourceAzureFoundry = "azure_foundry"
+	SourceAnthropicAPI = "anthropic_api"
+)
+
+// modelName is what an extra saved model may look like: deployment and model
+// names, nothing a header or a log line could be bent with.
+var modelName = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,128}$`)
 
 // ErrNoCredentials means the sandbox owner has not saved credentials for the provider.
 var ErrNoCredentials = errors.New("no saved credentials for this provider")
+
+// ErrSecretStore means the saved secret couldn't be read (the database), as
+// opposed to there being none or it being unusable.
+var ErrSecretStore = errors.New("saved secrets are unavailable")
 
 // Store reads what the relay needs from the platform database.
 type Store interface {
@@ -54,12 +74,46 @@ type Store interface {
 	ProviderSecret(ctx context.Context, userID, kind string) (string, bool, error)
 }
 
-// Credentials are a provider endpoint, its key and the one model allowed.
+// Credentials are a provider endpoint, its key and the models allowed with it.
 type Credentials struct {
 	Provider string // modelapi.Anthropic, OpenAI or DeepSeek
-	BaseURL  string
-	APIKey   string
-	Model    string
+	// Source is the kind of key: SourceAzureFoundry or SourceAnthropicAPI for
+	// Anthropic, otherwise the provider.
+	Source  string
+	BaseURL string
+	APIKey  string
+	// Model is the default model: the one saved as <P>_MODEL, or the
+	// provider's default.
+	Model string
+	// Models are every model allowed: Model first, then those saved as
+	// <P>_MODELS.
+	Models []string
+}
+
+// ValidModelName reports whether name looks like a model or deployment name.
+func ValidModelName(name string) bool { return modelName.MatchString(name) }
+
+// Allows reports whether model is one of the saved models.
+func (c Credentials) Allows(model string) bool {
+	return slices.Contains(c.Models, model)
+}
+
+// savedModels is the allowed list: the default, then the extra models saved
+// comma-separated, de-duplicated, at most maxSavedModels in all. An extra that
+// isn't a model name is left out (the dashboard checks them when they're
+// saved); the default is kept as saved, as it always was.
+func savedModels(model, extra string) []string {
+	models := []string{model}
+	for _, m := range strings.Split(extra, ",") {
+		m = strings.TrimSpace(m)
+		if len(models) == maxSavedModels {
+			break
+		}
+		if modelName.MatchString(m) && !slices.Contains(models, m) {
+			models = append(models, m)
+		}
+	}
+	return models
 }
 
 // upstream is the provider URL for apiPath, the path the sandbox called. A
@@ -83,13 +137,16 @@ func (c Credentials) authorize(header http.Header) {
 }
 
 // AnthropicCredentials reads a saved Anthropic secret: either Azure AI Foundry
-// (ANTHROPIC_FOUNDRY_*) or the Anthropic API (ANTHROPIC_API_KEY).
+// (ANTHROPIC_FOUNDRY_*) or the Anthropic API (ANTHROPIC_API_KEY), with its
+// default model (ANTHROPIC_MODEL) and any more (ANTHROPIC_MODELS).
 func AnthropicCredentials(values map[string]string) (Credentials, error) {
 	creds := Credentials{Provider: modelapi.Anthropic, Model: values["ANTHROPIC_MODEL"]}
 	switch {
 	case values["ANTHROPIC_FOUNDRY_API_KEY"] != "":
+		creds.Source = SourceAzureFoundry
 		creds.BaseURL, creds.APIKey = values["ANTHROPIC_FOUNDRY_BASE_URL"], values["ANTHROPIC_FOUNDRY_API_KEY"]
 	case values["ANTHROPIC_API_KEY"] != "":
+		creds.Source = SourceAnthropicAPI
 		creds.BaseURL, creds.APIKey = values["ANTHROPIC_BASE_URL"], values["ANTHROPIC_API_KEY"]
 		if creds.BaseURL == "" {
 			creds.BaseURL = defaultAnthropicURL
@@ -100,35 +157,37 @@ func AnthropicCredentials(values map[string]string) (Credentials, error) {
 	if creds.Model == "" {
 		creds.Model = DefaultAnthropicModel
 	}
+	creds.Models = savedModels(creds.Model, values["ANTHROPIC_MODELS"])
 	return creds, checkBaseURL(creds.BaseURL)
 }
 
 // OpenAICredentials reads a saved OpenAI secret: OPENAI_API_KEY, and
-// optionally OPENAI_BASE_URL (with /v1) and OPENAI_MODEL.
+// optionally OPENAI_BASE_URL (with /v1), OPENAI_MODEL and OPENAI_MODELS.
 func OpenAICredentials(values map[string]string) (Credentials, error) {
 	return keyedCredentials(modelapi.OpenAI, values["OPENAI_API_KEY"], values["OPENAI_BASE_URL"], values["OPENAI_MODEL"],
-		defaultOpenAIURL, DefaultOpenAIModel)
+		values["OPENAI_MODELS"], defaultOpenAIURL, DefaultOpenAIModel)
 }
 
 // DeepSeekCredentials reads a saved DeepSeek secret: DEEPSEEK_API_KEY, and
 // optionally DEEPSEEK_BASE_URL (without /v1; its Anthropic API is under
-// /anthropic) and DEEPSEEK_MODEL.
+// /anthropic), DEEPSEEK_MODEL and DEEPSEEK_MODELS.
 func DeepSeekCredentials(values map[string]string) (Credentials, error) {
 	return keyedCredentials(modelapi.DeepSeek, values["DEEPSEEK_API_KEY"], values["DEEPSEEK_BASE_URL"], values["DEEPSEEK_MODEL"],
-		defaultDeepSeekURL, DefaultDeepSeekModel)
+		values["DEEPSEEK_MODELS"], defaultDeepSeekURL, DefaultDeepSeekModel)
 }
 
-func keyedCredentials(provider, key, baseURL, model, defaultURL, defaultModel string) (Credentials, error) {
+func keyedCredentials(provider, key, baseURL, model, extra, defaultURL, defaultModel string) (Credentials, error) {
 	if key == "" {
 		return Credentials{}, ErrNoCredentials
 	}
-	creds := Credentials{Provider: provider, BaseURL: baseURL, APIKey: key, Model: model}
+	creds := Credentials{Provider: provider, Source: provider, BaseURL: baseURL, APIKey: key, Model: model}
 	if creds.BaseURL == "" {
 		creds.BaseURL = defaultURL
 	}
 	if creds.Model == "" {
 		creds.Model = defaultModel
 	}
+	creds.Models = savedModels(creds.Model, extra)
 	return creds, checkBaseURL(creds.BaseURL)
 }
 
@@ -155,7 +214,7 @@ func Load(ctx context.Context, store Store, key []byte, userID, provider string)
 	}
 	ciphertext, found, err := store.ProviderSecret(ctx, userID, provider)
 	if err != nil {
-		return Credentials{}, fmt.Errorf("load secret: %w", err)
+		return Credentials{}, fmt.Errorf("%w: load secret: %w", ErrSecretStore, err)
 	}
 	if !found {
 		return Credentials{}, ErrNoCredentials
@@ -245,9 +304,10 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		modelapi.WriteError(w, style, http.StatusBadRequest, "invalid_request_error", "request body must be JSON")
 		return
 	}
-	if request.Model != creds.Model {
+	if !creds.Allows(request.Model) {
 		modelapi.WriteError(w, style, http.StatusBadRequest, "invalid_request_error",
-			fmt.Sprintf("model %q is not allowed in this session; use %q", request.Model, creds.Model))
+			fmt.Sprintf("model %q is not saved with this key on the Secrets page; use one of: %s",
+				request.Model, strings.Join(creds.Models, ", ")))
 		return
 	}
 	target, err := creds.upstream(apiPath)
@@ -293,7 +353,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	proxy.ServeHTTP(recorder, req.WithContext(ctx))
 	took := r.now().Sub(started)
 	slog.Info("model relay request", "sandbox_id", sandboxID, "user_id", sandbox.UserID, "provider", provider,
-		"model", creds.Model, "path", apiPath, "status", recorder.status, "duration_ms", took.Milliseconds())
+		"model", request.Model, "path", apiPath, "status", recorder.status, "duration_ms", took.Milliseconds())
 	if r.count != nil {
 		r.count(sandbox.UserID, recorder.status, took)
 	}

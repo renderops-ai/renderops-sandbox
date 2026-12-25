@@ -220,6 +220,7 @@ func main() {
 	publicMux.HandleFunc("POST /v1/sandboxes/{sandboxID}/ide/sessions", handler.CreateIDESessionHandler(svc, orchestratorClient, ideWorkers, ideSigner, cfg.PreviewDomain))
 	publicMux.HandleFunc("POST /v1/sandboxes/{sandboxID}/model-access", handler.CreateModelAccessHandler(svc, orchestratorClient, modelWorkers, platformClient, secretsKey, svc))
 	publicMux.HandleFunc("DELETE /v1/sandboxes/{sandboxID}/model-access", handler.DeleteModelAccessHandler(svc, orchestratorClient, modelWorkers))
+	publicMux.HandleFunc("GET /v1/model-access", handler.ListModelAccessHandler(platformClient, secretsKey))
 	// Files API for the dashboard's Code tab: guest scripts through the
 	// worker's exec, never resuming a paused sandbox.
 	publicMux.HandleFunc("GET /v1/sandboxes/{sandboxID}/files/tree", handler.FileTreeHandler(svc, svc))

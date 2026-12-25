@@ -946,18 +946,50 @@ enter the sandbox. The sandbox owner saves their provider credentials on the
 dashboard's Secrets page (stored encrypted). Granting access opens a model proxy
 on the sandbox's own gateway (`http://172.16.0.1:7081`), reachable only from
 inside that sandbox. The guest presents a random proxy token; the worker forwards
-to the control plane, which adds the saved key and allows only the saved model.
-Pause and destroy revoke the grant.
+to the control plane, which adds the saved key and allows only the models saved
+with it. Pause and destroy revoke the grant.
+
+### `GET /v1/model-access`
+
+The keys the caller saved on the Secrets page and the models each allows, so a
+client can offer a choice before it grants one. Each key has a default model
+(saved as `<P>_MODEL`, or the provider's default below) and may allow more
+(`<P>_MODELS`, comma-separated); `models` lists them all, the default first.
+`source` is the kind of key: `azure_foundry` or `anthropic_api` for
+`anthropic`, otherwise the provider. Never a key or a base URL; a key that
+can't be used is left out.
+
+`200 OK` (`Cache-Control: no-store`):
+
+```json
+{
+  "status": "success",
+  "providers": [
+    {
+      "provider": "anthropic",
+      "source": "azure_foundry",
+      "default_model": "claude-opus-5-5-fast",
+      "models": ["claude-opus-5-5-fast", "claude-sonnet-5-5"]
+    }
+  ]
+}
+```
+
+Errors: `503 model_access_unavailable` (no `SECRETS_ENCRYPTION_KEY`, or the
+saved keys couldn't be read: try again).
 
 ### `POST /v1/sandboxes/{sandboxID}/model-access`
 
 The sandbox must be active and owned by the caller. `provider` is the
-Secrets-page key to use: `anthropic` (default), `openai` or `deepseek`. The
-model is the one saved with that key (defaults: `claude-opus-5-5`,
-`gpt-6.1-sol`, `deepseek-flash`); the relay refuses any other.
+Secrets-page key to use: `anthropic` (default), `openai` or `deepseek`.
+`model`, optional, picks one of the models saved with that key (see `GET
+/v1/model-access`); without it the grant is for the key's default model
+(provider defaults: `claude-opus-5-5`, `gpt-6.1-sol`, `deepseek-flash`). The
+env pins the granted model, and the relay refuses any model not saved with the
+key.
 
 ```json
-{"provider": "anthropic"}
+{"provider": "anthropic", "model": "claude-sonnet-5-5"}
 ```
 
 `201 Created`:
@@ -1004,11 +1036,13 @@ sandbox; no provider key is ever in it. Point a harness's own config at these
 proxy refuses: other paths, and the guest's own auth, account or billing
 headers are never passed on.
 
-Grants last 4 hours; grant again to extend (each grant has a new token and
-replaces the sandbox's previous one). Errors: `409 credentials_missing`
-(nothing saved on the Secrets page for that provider), `409
-sandbox_not_active`, `400 invalid_provider`, `503 model_access_unavailable`
-(server has no `SECRETS_ENCRYPTION_KEY`).
+Grants last 4 hours; grant again to extend, or to change the model (each
+grant has a new token and replaces the sandbox's previous one). Errors: `409
+credentials_missing` (nothing saved on the Secrets page for that provider),
+`409 sandbox_not_active`, `400 invalid_provider`, `400 invalid_model` (not a
+model name), `400 model_not_allowed` (not saved with the key; the message names
+the saved ones, and the sandbox's current grant stays), `503
+model_access_unavailable` (server has no `SECRETS_ENCRYPTION_KEY`).
 
 Note that a command sent through `POST /session/{sandboxID}/exec` is kept in
 the sandbox's run history, so don't put the token in one. To hand the env to

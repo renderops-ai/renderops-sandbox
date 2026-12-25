@@ -23,6 +23,7 @@ func TestModelAccessErrorKeepsTheAPIContract(t *testing.T) {
 		{modelaccess.ErrSandboxNotFound, http.StatusNotFound, "sandbox_not_found"},
 		{modelaccess.ErrSandboxNotActive, http.StatusConflict, "sandbox_not_active"},
 		{modelaccess.ErrCredentialsMissing, http.StatusConflict, "credentials_missing"},
+		{&modelaccess.ModelNotAllowedError{Model: "x", Saved: []string{"y"}}, http.StatusBadRequest, "model_not_allowed"},
 		{fmt.Errorf("%w: %w", modelaccess.ErrNotPlaced, orchestrator.ErrSandboxNotFound), http.StatusConflict, "sandbox_not_placed"},
 		{fmt.Errorf("%w: %w", modelaccess.ErrPlacement, errors.New("down")), http.StatusServiceUnavailable, "placement_unavailable"},
 		{fmt.Errorf("%w: %w", modelaccess.ErrWorker, errors.New("boom")), http.StatusBadGateway, "model_access_failed"},

@@ -6,7 +6,8 @@
 // Grant is shared by the public POST /v1/sandboxes/{id}/model-access handler,
 // which mints a fresh token per call, and the agent-session runner, which
 // grants the same token again after a resume (pausing a sandbox revokes its
-// grants) and before the TTL runs out.
+// grants) and before the TTL runs out. GrantModel picks one of the models
+// saved with the key; Grant uses the default.
 package modelaccess
 
 import (
@@ -38,7 +39,23 @@ var (
 	ErrNotPlaced          = errors.New("sandbox is not placed on a worker")
 	ErrPlacement          = errors.New("sandbox worker placement is unavailable")
 	ErrWorker             = errors.New("worker failed to open the model proxy")
+	ErrModelNotAllowed    = errors.New("the model is not saved with the key on the Secrets page")
 )
+
+// ModelNotAllowedError is a grant asking for a model that isn't saved with
+// the provider's key. It is ErrModelNotAllowed (errors.Is).
+type ModelNotAllowedError struct {
+	Model string
+	// Saved are the models the key allows, the default first.
+	Saved []string
+}
+
+func (e *ModelNotAllowedError) Error() string {
+	return fmt.Sprintf("model %q is not saved with the key (saved: %s)", e.Model, strings.Join(e.Saved, ", "))
+}
+
+// Is makes errors.Is(err, ErrModelNotAllowed) true.
+func (e *ModelNotAllowedError) Is(target error) bool { return target == ErrModelNotAllowed }
 
 // Sandboxes reads sandbox ownership and state.
 type Sandboxes interface {
@@ -80,9 +97,17 @@ type Grant struct {
 }
 
 // Grant opens model access for sandboxID, which userID must own and which
-// must be active, using token as the proxy token. Granting the same token
-// again replaces the previous grant (and extends its expiry).
+// must be active, using token as the proxy token, for the key's default
+// model. Granting the same token again replaces the previous grant (and
+// extends its expiry).
 func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token string) (Grant, error) {
+	return g.GrantModel(ctx, userID, sandboxID, provider, "", token)
+}
+
+// GrantModel is Grant for model, one of the models saved with the key ("" is
+// its default). A model that isn't saved is refused before the worker is
+// asked, so the sandbox's current grant stays.
+func (g *Granter) GrantModel(ctx context.Context, userID, sandboxID, provider, model, token string) (Grant, error) {
 	if len(g.SecretsKey) == 0 {
 		return Grant{}, ErrUnavailable
 	}
@@ -107,6 +132,13 @@ func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token 
 		}
 		return Grant{}, ErrCredentialsMissing
 	}
+	granted := creds.Model
+	if model != "" {
+		if !creds.Allows(model) {
+			return Grant{}, &ModelNotAllowedError{Model: model, Saved: creds.Models}
+		}
+		granted = model
+	}
 	placement, err := g.Placements.Placement(ctx, sandboxID)
 	if err != nil {
 		if errors.Is(err, orchestrator.ErrSandboxNotFound) {
@@ -122,8 +154,8 @@ func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token 
 	expiresAt := now().Add(TTL).UTC().Truncate(time.Second)
 	workerCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	granted, err := g.Workers.GrantModelAccess(workerCtx, placement.Endpoint, sandboxID, plane.ModelAccessRequest{
-		Provider: provider, Model: creds.Model, Token: token, ExpiresAt: expiresAt,
+	opened, err := g.Workers.GrantModelAccess(workerCtx, placement.Endpoint, sandboxID, plane.ModelAccessRequest{
+		Provider: provider, Model: granted, Token: token, ExpiresAt: expiresAt,
 	})
 	if err != nil {
 		slog.Error("worker model access grant failed", "component", "modelaccess", "sandbox_id", sandboxID,
@@ -132,11 +164,11 @@ func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token 
 	}
 	return Grant{
 		Provider:  provider,
-		Model:     creds.Model,
-		BaseURL:   granted.BaseURL,
+		Model:     granted,
+		BaseURL:   opened.BaseURL,
 		Token:     token,
 		ExpiresAt: expiresAt,
-		Env:       AgentEnv(provider, granted.BaseURL, token, creds.Model),
+		Env:       AgentEnv(provider, opened.BaseURL, token, granted),
 	}, nil
 }
 
