@@ -344,7 +344,7 @@ func (g *sandboxGuest) grantModelAccess(ctx context.Context) error {
 	if err != nil {
 		switch {
 		case errors.Is(err, modelaccess.ErrCredentialsMissing):
-			return asUserError("Save your Anthropic credentials on the Secrets page, then start the session again.", err)
+			return asUserError("Save a Claude key on the Secrets page (Anthropic or Azure AI Foundry), then start the session again.", err)
 		case errors.Is(err, modelaccess.ErrUnavailable):
 			return asUserError("Model access is not configured on this server.", err)
 		}

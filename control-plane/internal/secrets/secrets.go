@@ -26,6 +26,10 @@ const version = "v1:"
 const (
 	KindAnthropic = "anthropic"
 	KindOpenAI    = "openai"
+	KindDeepSeek  = "deepseek"
+	// KindAzureFoundry is an Azure AI Foundry resource: one key for every
+	// model deployed in it, whatever its family.
+	KindAzureFoundry = "azure_foundry"
 )
 
 // ParseKey decodes SECRETS_ENCRYPTION_KEY.

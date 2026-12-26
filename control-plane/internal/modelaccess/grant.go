@@ -39,19 +39,19 @@ var (
 	ErrNotPlaced          = errors.New("sandbox is not placed on a worker")
 	ErrPlacement          = errors.New("sandbox worker placement is unavailable")
 	ErrWorker             = errors.New("worker failed to open the model proxy")
-	ErrModelNotAllowed    = errors.New("the model is not saved with the key on the Secrets page")
+	ErrModelNotAllowed    = errors.New("the model is not saved with the keys on the Secrets page")
 )
 
-// ModelNotAllowedError is a grant asking for a model that isn't saved with
-// the provider's key. It is ErrModelNotAllowed (errors.Is).
+// ModelNotAllowedError is a grant asking for a model that none of the keys
+// serving the provider's API saved. It is ErrModelNotAllowed (errors.Is).
 type ModelNotAllowedError struct {
 	Model string
-	// Saved are the models the key allows, the default first.
+	// Saved are the models those keys allow, the default first.
 	Saved []string
 }
 
 func (e *ModelNotAllowedError) Error() string {
-	return fmt.Sprintf("model %q is not saved with the key (saved: %s)", e.Model, strings.Join(e.Saved, ", "))
+	return fmt.Sprintf("model %q is not saved with any key (saved: %s)", e.Model, strings.Join(e.Saved, ", "))
 }
 
 // Is makes errors.Is(err, ErrModelNotAllowed) true.
@@ -124,18 +124,22 @@ func (g *Granter) GrantModel(ctx context.Context, userID, sandboxID, provider, m
 	if sandbox.State != plane.StateActive {
 		return Grant{}, ErrSandboxNotActive
 	}
-	creds, err := modelrelay.Load(ctx, g.Store, g.SecretsKey, userID, provider)
+	// The keys that serve the provider's API, in routing order: the
+	// provider's own, then Azure AI Foundry. The first one's default is the
+	// provider's default; a named model needs a key that saved it.
+	candidates, err := modelrelay.Candidates(ctx, g.Store, g.SecretsKey, userID, provider)
 	if err != nil {
-		if !errors.Is(err, modelrelay.ErrNoCredentials) {
-			slog.Error("saved provider credentials unusable", "component", "modelaccess", "user_id", userID,
-				"provider", provider, "err", err)
-		}
+		slog.Error("saved provider credentials unavailable", "component", "modelaccess", "user_id", userID,
+			"provider", provider, "err", err)
 		return Grant{}, ErrCredentialsMissing
 	}
-	granted := creds.Model
+	if len(candidates) == 0 {
+		return Grant{}, ErrCredentialsMissing
+	}
+	granted := candidates[0].Model
 	if model != "" {
-		if !creds.Allows(model) {
-			return Grant{}, &ModelNotAllowedError{Model: model, Saved: creds.Models}
+		if _, ok := modelrelay.Serving(candidates, model); !ok {
+			return Grant{}, &ModelNotAllowedError{Model: model, Saved: modelrelay.SavedModels(candidates)}
 		}
 		granted = model
 	}

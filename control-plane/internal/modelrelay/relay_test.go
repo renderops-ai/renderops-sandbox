@@ -44,6 +44,9 @@ type fakeStore struct {
 	found   bool
 	kind    string // the kind of the one saved secret
 	secret  string
+	// byKind holds more saved secrets, by kind; err fails every read.
+	byKind map[string]string
+	err    error
 }
 
 func (f fakeStore) GetSandbox(_ context.Context, id string) (platform.SandboxRef, bool, error) {
@@ -51,6 +54,12 @@ func (f fakeStore) GetSandbox(_ context.Context, id string) (platform.SandboxRef
 }
 
 func (f fakeStore) ProviderSecret(_ context.Context, userID, kind string) (string, bool, error) {
+	if f.err != nil {
+		return "", false, f.err
+	}
+	if s, ok := f.byKind[kind]; ok && userID == ownerID {
+		return s, true, nil
+	}
 	return f.secret, f.secret != "" && userID == ownerID && kind == f.kind, nil
 }
 

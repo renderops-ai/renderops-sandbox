@@ -50,11 +50,46 @@ const (
 	maxSavedModels = 16
 )
 
-// Where an Anthropic key came from (Credentials.Source); other providers' keys
-// are their provider's name.
+// Where a key came from (Credentials.Source): Azure AI Foundry (its own kind,
+// or saved as the Anthropic key before it had one) or the Anthropic API;
+// other providers' keys are their provider's name.
 const (
 	SourceAzureFoundry = "azure_foundry"
 	SourceAnthropicAPI = "anthropic_api"
+)
+
+// An Azure AI Foundry secret (kind azure_foundry): one resource and its key,
+// and its deployments by the API each speaks, as the dashboard found them when
+// it was saved (comma-separated, the family's default first).
+const (
+	foundryResource = "FOUNDRY_RESOURCE"
+	foundryKey      = "FOUNDRY_API_KEY"
+	// foundryAnthropicURL overrides where Claude is reached: a Foundry key
+	// saved before it had its own kind keeps the base URL that worked.
+	foundryAnthropicURL = "FOUNDRY_ANTHROPIC_URL"
+	// foundryClaude are Claude deployments, reached with Anthropic's
+	// Messages API.
+	foundryClaude = "FOUNDRY_CLAUDE"
+	// foundryResponses are every other family's deployments that speak
+	// OpenAI's Responses API (GPT, DeepSeek, Grok, Llama...).
+	foundryResponses = "FOUNDRY_RESPONSES"
+)
+
+// foundryResourceName is an Azure resource's custom subdomain.
+var foundryResourceName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
+
+// foundryHosts are the domains an Azure AI Foundry resource answers on.
+var foundryHosts = []string{".services.ai.azure.com", ".openai.azure.com", ".cognitiveservices.azure.com"}
+
+// authStyle is how a provider takes its key.
+type authStyle int
+
+const (
+	// authByProvider: x-api-key for Anthropic's Messages API (also Foundry's
+	// Claude), a bearer token for the others.
+	authByProvider authStyle = iota
+	// authAPIKey: the api-key header, Azure AI Foundry's OpenAI-style API.
+	authAPIKey
 )
 
 // modelName is what an extra saved model may look like: deployment and model
@@ -76,12 +111,17 @@ type Store interface {
 
 // Credentials are a provider endpoint, its key and the models allowed with it.
 type Credentials struct {
-	Provider string // modelapi.Anthropic, OpenAI or DeepSeek
+	// Provider is the family the endpoint serves, the API the sandbox calls:
+	// modelapi.Anthropic, OpenAI or DeepSeek.
+	Provider string
+	// Kind is the saved secret's kind (the Secrets-page slot).
+	Kind string
 	// Source is the kind of key: SourceAzureFoundry or SourceAnthropicAPI for
 	// Anthropic, otherwise the provider.
 	Source  string
 	BaseURL string
 	APIKey  string
+	auth    authStyle
 	// Model is the default model: the one saved as <P>_MODEL, or the
 	// provider's default.
 	Model string
@@ -126,21 +166,26 @@ func (c Credentials) upstream(apiPath string) (*url.URL, error) {
 }
 
 // authorize adds the provider key the way the provider takes it: x-api-key
-// for Anthropic (and Azure AI Foundry), a bearer token for OpenAI and
-// DeepSeek (both of DeepSeek's APIs take it).
+// for Anthropic (and Azure AI Foundry's Claude), a bearer token for OpenAI and
+// DeepSeek (both of DeepSeek's APIs take it), and api-key for Azure AI
+// Foundry's OpenAI-style API.
 func (c Credentials) authorize(header http.Header) {
-	if c.Provider == modelapi.Anthropic {
+	switch {
+	case c.auth == authAPIKey:
+		header.Set("Api-Key", c.APIKey)
+	case c.Provider == modelapi.Anthropic:
 		header.Set("X-Api-Key", c.APIKey)
-		return
+	default:
+		header.Set("Authorization", "Bearer "+c.APIKey)
 	}
-	header.Set("Authorization", "Bearer "+c.APIKey)
 }
 
 // AnthropicCredentials reads a saved Anthropic secret: either Azure AI Foundry
-// (ANTHROPIC_FOUNDRY_*) or the Anthropic API (ANTHROPIC_API_KEY), with its
-// default model (ANTHROPIC_MODEL) and any more (ANTHROPIC_MODELS).
+// (ANTHROPIC_FOUNDRY_*, saved before Foundry had a kind of its own) or the
+// Anthropic API (ANTHROPIC_API_KEY), with its default model (ANTHROPIC_MODEL)
+// and any more (ANTHROPIC_MODELS).
 func AnthropicCredentials(values map[string]string) (Credentials, error) {
-	creds := Credentials{Provider: modelapi.Anthropic, Model: values["ANTHROPIC_MODEL"]}
+	creds := Credentials{Provider: modelapi.Anthropic, Kind: secrets.KindAnthropic, Model: values["ANTHROPIC_MODEL"]}
 	switch {
 	case values["ANTHROPIC_FOUNDRY_API_KEY"] != "":
 		creds.Source = SourceAzureFoundry
@@ -180,7 +225,7 @@ func keyedCredentials(provider, key, baseURL, model, extra, defaultURL, defaultM
 	if key == "" {
 		return Credentials{}, ErrNoCredentials
 	}
-	creds := Credentials{Provider: provider, Source: provider, BaseURL: baseURL, APIKey: key, Model: model}
+	creds := Credentials{Provider: provider, Kind: provider, Source: provider, BaseURL: baseURL, APIKey: key, Model: model}
 	if creds.BaseURL == "" {
 		creds.BaseURL = defaultURL
 	}
@@ -199,36 +244,162 @@ func checkBaseURL(raw string) error {
 	return nil
 }
 
-// credentialParsers read each provider's saved secret, by kind.
-var credentialParsers = map[string]func(map[string]string) (Credentials, error){
-	modelapi.Anthropic: AnthropicCredentials,
-	modelapi.OpenAI:    OpenAICredentials,
-	modelapi.DeepSeek:  DeepSeekCredentials,
-}
-
-// Load returns the credentials userID saved for provider (a Secrets-page kind).
-func Load(ctx context.Context, store Store, key []byte, userID, provider string) (Credentials, error) {
-	parse, ok := credentialParsers[provider]
-	if !ok {
-		return Credentials{}, fmt.Errorf("unknown provider %q", provider)
-	}
-	ciphertext, found, err := store.ProviderSecret(ctx, userID, provider)
-	if err != nil {
-		return Credentials{}, fmt.Errorf("%w: load secret: %w", ErrSecretStore, err)
-	}
-	if !found {
+// FoundryCredentials reads a saved Azure AI Foundry secret for family: its
+// Claude deployments for Anthropic's Messages API (at
+// https://<resource>.services.ai.azure.com/anthropic, or the saved override),
+// or its other deployments for OpenAI's Responses API (at
+// https://<resource>.openai.azure.com/openai/v1, key in api-key).
+// ErrNoCredentials: no key, or none of family's deployments.
+func FoundryCredentials(values map[string]string, family string) (Credentials, error) {
+	key := values[foundryKey]
+	if key == "" {
 		return Credentials{}, ErrNoCredentials
 	}
-	values, err := secrets.Decrypt(key, userID, provider, ciphertext)
+	resource := strings.ToLower(strings.TrimSpace(values[foundryResource]))
+	if !foundryResourceName.MatchString(resource) {
+		return Credentials{}, errors.New("saved Azure AI Foundry resource name is invalid")
+	}
+	creds := Credentials{Provider: family, Kind: secrets.KindAzureFoundry, Source: SourceAzureFoundry, APIKey: key}
+	var deployments string
+	switch family {
+	case modelapi.Anthropic:
+		deployments = values[foundryClaude]
+		creds.BaseURL = "https://" + resource + ".services.ai.azure.com/anthropic"
+		if override := strings.TrimRight(strings.TrimSpace(values[foundryAnthropicURL]), "/"); override != "" {
+			if err := checkFoundryURL(override); err != nil {
+				return Credentials{}, err
+			}
+			creds.BaseURL = override
+		}
+	case modelapi.OpenAI:
+		deployments = values[foundryResponses]
+		creds.BaseURL = "https://" + resource + ".openai.azure.com/openai/v1"
+		creds.auth = authAPIKey
+	default:
+		return Credentials{}, ErrNoCredentials
+	}
+	models := modelList(deployments)
+	if len(models) == 0 {
+		return Credentials{}, ErrNoCredentials
+	}
+	creds.Model, creds.Models = models[0], models
+	return creds, nil
+}
+
+// modelList is a saved comma-separated list of model names, each once, at
+// most maxSavedModels; anything that isn't a model name is left out.
+func modelList(csv string) []string {
+	var models []string
+	for _, m := range strings.Split(csv, ",") {
+		m = strings.TrimSpace(m)
+		if len(models) == maxSavedModels {
+			break
+		}
+		if modelName.MatchString(m) && !slices.Contains(models, m) {
+			models = append(models, m)
+		}
+	}
+	return models
+}
+
+// checkFoundryURL accepts only an https URL on an Azure AI Foundry domain, so
+// a Foundry key is never sent anywhere else.
+func checkFoundryURL(raw string) error {
+	if err := checkBaseURL(raw); err != nil {
+		return err
+	}
+	u, _ := url.Parse(raw) // checkBaseURL parsed it
+	host := strings.ToLower(u.Hostname())
+	for _, domain := range foundryHosts {
+		if strings.HasSuffix(host, domain) && len(host) > len(domain) {
+			return nil
+		}
+	}
+	return errors.New("saved Azure AI Foundry URL must be on an Azure AI Foundry domain")
+}
+
+// kindParsers read each kind of saved secret for a family.
+var kindParsers = map[string]func(values map[string]string, family string) (Credentials, error){
+	secrets.KindAnthropic:    func(v map[string]string, _ string) (Credentials, error) { return AnthropicCredentials(v) },
+	secrets.KindOpenAI:       func(v map[string]string, _ string) (Credentials, error) { return OpenAICredentials(v) },
+	secrets.KindDeepSeek:     func(v map[string]string, _ string) (Credentials, error) { return DeepSeekCredentials(v) },
+	secrets.KindAzureFoundry: FoundryCredentials,
+}
+
+// familyKinds are the kinds of saved secret that can serve each family (the
+// API a sandbox calls), in routing order: the provider's own key first, then
+// Azure AI Foundry. A name saved with both goes to the provider's own key,
+// which is also the family's default, as it was before Foundry had a kind.
+var familyKinds = map[string][]string{
+	modelapi.Anthropic: {secrets.KindAnthropic, secrets.KindAzureFoundry},
+	modelapi.OpenAI:    {secrets.KindOpenAI, secrets.KindAzureFoundry},
+	modelapi.DeepSeek:  {secrets.KindDeepSeek},
+}
+
+// Candidates returns userID's saved credentials that serve family, in routing
+// order (none: nothing usable is saved). A saved secret that can't be used is
+// logged and skipped, so it doesn't take the others down; a store that can't
+// be read is ErrSecretStore.
+func Candidates(ctx context.Context, store Store, key []byte, userID, family string) ([]Credentials, error) {
+	kinds, ok := familyKinds[family]
+	if !ok {
+		return nil, fmt.Errorf("unknown provider %q", family)
+	}
+	var out []Credentials
+	for _, kind := range kinds {
+		ciphertext, found, err := store.ProviderSecret(ctx, userID, kind)
+		if err != nil {
+			return nil, fmt.Errorf("%w: load %s secret: %w", ErrSecretStore, kind, err)
+		}
+		if !found {
+			continue
+		}
+		creds, err := parseSecret(key, userID, kind, family, ciphertext)
+		if errors.Is(err, ErrNoCredentials) {
+			continue
+		}
+		if err != nil {
+			slog.Warn("saved credentials unusable, skipped", "component", "modelrelay", "user_id", userID,
+				"kind", kind, "provider", family, "err", err)
+			continue
+		}
+		out = append(out, creds)
+	}
+	return out, nil
+}
+
+// parseSecret decrypts a kind secret (the kind is part of its encryption) and
+// reads it for family.
+func parseSecret(key []byte, userID, kind, family, ciphertext string) (Credentials, error) {
+	values, err := secrets.Decrypt(key, userID, kind, ciphertext)
 	if err != nil {
 		return Credentials{}, err
 	}
-	return parse(values)
+	return kindParsers[kind](values, family)
 }
 
-// LoadAnthropic returns the Anthropic credentials userID saved.
-func LoadAnthropic(ctx context.Context, store Store, key []byte, userID string) (Credentials, error) {
-	return Load(ctx, store, key, userID, secrets.KindAnthropic)
+// Serving is the first of candidates that saved model, and false if none did.
+func Serving(candidates []Credentials, model string) (Credentials, bool) {
+	for _, c := range candidates {
+		if c.Allows(model) {
+			return c, true
+		}
+	}
+	return Credentials{}, false
+}
+
+// SavedModels lists every model the candidates allow, each once, in routing
+// order: the family's default first.
+func SavedModels(candidates []Credentials) []string {
+	var models []string
+	for _, c := range candidates {
+		for _, m := range c.Models {
+			if !slices.Contains(models, m) {
+				models = append(models, m)
+			}
+		}
+	}
+	return models
 }
 
 type Relay struct {
@@ -280,16 +451,6 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		modelapi.WriteError(w, style, http.StatusForbidden, "permission_error", "the sandbox is not active")
 		return
 	}
-	creds, err := Load(req.Context(), r.store, r.key, sandbox.UserID, provider)
-	if err != nil {
-		if !errors.Is(err, ErrNoCredentials) {
-			slog.Error("model relay credentials unusable", "sandbox_id", sandboxID, "user_id", sandbox.UserID,
-				"provider", provider, "err", err)
-		}
-		modelapi.WriteError(w, style, http.StatusForbidden, "permission_error",
-			fmt.Sprintf("no usable %s credentials are saved on the Secrets page", modelapi.Name(provider)))
-		return
-	}
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxRequestBody))
 	if err != nil {
@@ -304,10 +465,23 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		modelapi.WriteError(w, style, http.StatusBadRequest, "invalid_request_error", "request body must be JSON")
 		return
 	}
-	if !creds.Allows(request.Model) {
+	// The key that saved the model answers (more than one kind of key can
+	// serve a family: the provider's own and Azure AI Foundry).
+	candidates, err := Candidates(req.Context(), r.store, r.key, sandbox.UserID, provider)
+	if err != nil || len(candidates) == 0 {
+		if err != nil {
+			slog.Error("model relay credentials unavailable", "sandbox_id", sandboxID, "user_id", sandbox.UserID,
+				"provider", provider, "err", err)
+		}
+		modelapi.WriteError(w, style, http.StatusForbidden, "permission_error",
+			fmt.Sprintf("no usable %s credentials are saved on the Secrets page", modelapi.Name(provider)))
+		return
+	}
+	creds, ok := Serving(candidates, request.Model)
+	if !ok {
 		modelapi.WriteError(w, style, http.StatusBadRequest, "invalid_request_error",
-			fmt.Sprintf("model %q is not saved with this key on the Secrets page; use one of: %s",
-				request.Model, strings.Join(creds.Models, ", ")))
+			fmt.Sprintf("model %q is not saved with your keys on the Secrets page; use one of: %s",
+				request.Model, strings.Join(SavedModels(candidates), ", ")))
 		return
 	}
 	target, err := creds.upstream(apiPath)
@@ -353,7 +527,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	proxy.ServeHTTP(recorder, req.WithContext(ctx))
 	took := r.now().Sub(started)
 	slog.Info("model relay request", "sandbox_id", sandboxID, "user_id", sandbox.UserID, "provider", provider,
-		"model", request.Model, "path", apiPath, "status", recorder.status, "duration_ms", took.Milliseconds())
+		"key_kind", creds.Kind, "model", request.Model, "path", apiPath, "status", recorder.status,
+		"duration_ms", took.Milliseconds())
 	if r.count != nil {
 		r.count(sandbox.UserID, recorder.status, took)
 	}

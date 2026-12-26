@@ -952,12 +952,21 @@ with it. Pause and destroy revoke the grant.
 ### `GET /v1/model-access`
 
 The keys the caller saved on the Secrets page and the models each allows, so a
-client can offer a choice before it grants one. Each key has a default model
-(saved as `<P>_MODEL`, or the provider's default below) and may allow more
-(`<P>_MODELS`, comma-separated); `models` lists them all, the default first.
-`source` is the kind of key: `azure_foundry` or `anthropic_api` for
-`anthropic`, otherwise the provider. Never a key or a base URL; a key that
-can't be used is left out.
+client can offer a choice before it grants one. `provider` is the API the
+models are reached with (what a grant's `provider` names): one entry per key
+serving it, in routing order. A provider's own key comes first, then an Azure
+AI Foundry resource, which serves two: its Claude deployments under
+`anthropic`, its other deployments (GPT, DeepSeek, Grok, Llama...; those that
+speak OpenAI's Responses API) under `openai`. Each model is listed once, under
+the key that answers for it: a name saved with both goes to the provider's
+own key, and the first entry's default is the provider's default.
+
+A provider's own key has a default model (saved as `<P>_MODEL`, or the
+provider's default below) and may allow more (`<P>_MODELS`, comma-separated);
+`models` lists them all, the default first. `source` is the kind of key:
+`anthropic_api` or `azure_foundry` (also a Foundry key saved as the Anthropic
+key before Foundry had a kind of its own), otherwise the provider. Never a key
+or a base URL; a key that can't be used is left out.
 
 `200 OK` (`Cache-Control: no-store`):
 
@@ -970,6 +979,12 @@ can't be used is left out.
       "source": "azure_foundry",
       "default_model": "claude-opus-5-5-fast",
       "models": ["claude-opus-5-5-fast", "claude-sonnet-5-5"]
+    },
+    {
+      "provider": "openai",
+      "source": "azure_foundry",
+      "default_model": "gpt-5-2",
+      "models": ["gpt-5-2", "DeepSeek-R1"]
     }
   ]
 }
@@ -980,13 +995,13 @@ saved keys couldn't be read: try again).
 
 ### `POST /v1/sandboxes/{sandboxID}/model-access`
 
-The sandbox must be active and owned by the caller. `provider` is the
-Secrets-page key to use: `anthropic` (default), `openai` or `deepseek`.
-`model`, optional, picks one of the models saved with that key (see `GET
-/v1/model-access`); without it the grant is for the key's default model
-(provider defaults: `claude-opus-5-5`, `gpt-6.1-sol`, `deepseek-flash`). The
-env pins the granted model, and the relay refuses any model not saved with the
-key.
+The sandbox must be active and owned by the caller. `provider` is the API the
+agent calls: `anthropic` (default), `openai` or `deepseek`. `model`, optional,
+picks one of the models saved for it (see `GET /v1/model-access`); without it
+the grant is for the provider's default model (the first key's default;
+provider defaults: `claude-opus-5-5`, `gpt-6.1-sol`, `deepseek-flash`). The env
+pins the granted model; each call goes to the key that saved its model, and the
+relay refuses any model none of them saved.
 
 ```json
 {"provider": "anthropic", "model": "claude-sonnet-5-5"}
@@ -1038,10 +1053,10 @@ headers are never passed on.
 
 Grants last 4 hours; grant again to extend, or to change the model (each
 grant has a new token and replaces the sandbox's previous one). Errors: `409
-credentials_missing` (nothing saved on the Secrets page for that provider),
+credentials_missing` (no key saved on the Secrets page serves that provider),
 `409 sandbox_not_active`, `400 invalid_provider`, `400 invalid_model` (not a
-model name), `400 model_not_allowed` (not saved with the key; the message names
-the saved ones, and the sandbox's current grant stays), `503
+model name), `400 model_not_allowed` (not saved with the provider's keys; the
+message names the saved ones, and the sandbox's current grant stays), `503
 model_access_unavailable` (server has no `SECRETS_ENCRYPTION_KEY`).
 
 Note that a command sent through `POST /session/{sandboxID}/exec` is kept in

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,7 +112,7 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 			}
 			var notSaved *modelaccess.ModelNotAllowedError
 			if errors.As(err, &notSaved) {
-				message = fmt.Sprintf("%s isn't saved with your %s key on the Secrets page (saved: %s)",
+				message = fmt.Sprintf("%s isn't saved with your %s keys on the Secrets page (saved: %s)",
 					notSaved.Model, modelapi.Name(request.Provider), strings.Join(notSaved.Saved, ", "))
 			}
 			slog.Warn("model access grant refused", "request_id", requestID, "sandbox_id", sandboxID, "code", code, "err", err)
@@ -175,7 +176,7 @@ func modelAccessError(err error) (int, string, string) {
 	case errors.Is(err, modelaccess.ErrSandboxNotActive):
 		return http.StatusConflict, "sandbox_not_active", "sandbox must be active to grant model access"
 	case errors.Is(err, modelaccess.ErrCredentialsMissing):
-		return http.StatusConflict, "credentials_missing", "save your Anthropic credentials on the Secrets page first"
+		return http.StatusConflict, "credentials_missing", "save a key for this provider on the Secrets page first (for Claude: Anthropic or Azure AI Foundry)"
 	case errors.Is(err, modelaccess.ErrModelNotAllowed):
 		return http.StatusBadRequest, "model_not_allowed", "the model isn't saved with the key on the Secrets page"
 	case errors.Is(err, modelaccess.ErrNotPlaced):
@@ -189,14 +190,41 @@ func modelAccessError(err error) (int, string, string) {
 	}
 }
 
-// ModelAccessProvider is one saved provider key and the models it allows.
+// ModelAccessProvider is one saved key serving a provider's API and the models
+// it allows. One key can serve two (an Azure AI Foundry resource: its Claude
+// deployments for anthropic, the others for openai), and two keys can serve
+// one; the entries come in routing order.
 type ModelAccessProvider struct {
 	Provider string `json:"provider"`
 	// Source is the kind of key: azure_foundry or anthropic_api for
-	// anthropic, otherwise the provider.
+	// anthropic, azure_foundry for an openai entry from Foundry, otherwise
+	// the provider.
 	Source       string   `json:"source"`
 	DefaultModel string   `json:"default_model"`
 	Models       []string `json:"models"`
+}
+
+// listedKeys are provider's entries: one per key that serves it, in routing
+// order, each model under the key that answers for it (a name an earlier key
+// also saved goes to that key, so it's left out here). A key left with no
+// models isn't listed.
+func listedKeys(provider string, candidates []modelrelay.Credentials) []ModelAccessProvider {
+	var out []ModelAccessProvider
+	var seen []string
+	for _, creds := range candidates {
+		var models []string
+		for _, m := range creds.Models {
+			if !slices.Contains(seen, m) {
+				models = append(models, m)
+				seen = append(seen, m)
+			}
+		}
+		if len(models) == 0 {
+			continue
+		}
+		out = append(out, ModelAccessProvider{Provider: provider, Source: creds.Source, DefaultModel: models[0], Models: models})
+	}
+	return out
 }
 
 // ListModelAccessResponse lists the caller's saved provider keys.
@@ -225,21 +253,13 @@ func ListModelAccessHandler(store modelrelay.Store, secretsKey []byte) http.Hand
 		}
 		providers := []ModelAccessProvider{}
 		for _, provider := range []string{modelapi.Anthropic, modelapi.OpenAI, modelapi.DeepSeek} {
-			creds, err := modelrelay.Load(r.Context(), store, secretsKey, auth.TenantID, provider)
-			switch {
-			case errors.Is(err, modelrelay.ErrSecretStore):
+			candidates, err := modelrelay.Candidates(r.Context(), store, secretsKey, auth.TenantID, provider)
+			if err != nil {
 				slog.Error("model access listing failed", "request_id", requestID, "provider", provider, "err", err)
 				writeTerminalError(w, http.StatusServiceUnavailable, "model_access_unavailable", "saved keys couldn't be read; try again", requestID)
 				return
-			case errors.Is(err, modelrelay.ErrNoCredentials):
-				continue
-			case err != nil:
-				slog.Warn("saved provider credentials unusable", "request_id", requestID, "provider", provider, "err", err)
-				continue
 			}
-			providers = append(providers, ModelAccessProvider{
-				Provider: provider, Source: creds.Source, DefaultModel: creds.Model, Models: creds.Models,
-			})
+			providers = append(providers, listedKeys(provider, candidates)...)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
