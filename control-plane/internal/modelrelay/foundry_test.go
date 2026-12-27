@@ -220,3 +220,54 @@ func TestRelayForwardsEachFamilyToFoundry(t *testing.T) {
 		t.Fatalf("refusal: %d %q", w.Code, w.Body.String())
 	}
 }
+
+// A user can save several keys of a kind: two Azure AI Foundry resources and
+// an Anthropic key all serve Claude, in routing order (the provider's own key
+// first, then the resources oldest first), and each model goes to the one that
+// saved it, or the first that did.
+func TestCandidatesWithSeveralConnections(t *testing.T) {
+	key := make([]byte, 32)
+	ctx := context.Background()
+	sealed := func(kind string, values map[string]string) string { return seal(t, key, ownerID, kind, values) }
+	store := fakeStore{rows: []platform.StoredSecret{
+		{ID: "foundry-a", Kind: secrets.KindAzureFoundry, Name: "calciumate", Ciphertext: sealed(secrets.KindAzureFoundry, map[string]string{
+			"FOUNDRY_RESOURCE": "res-a", "FOUNDRY_API_KEY": "ka", "FOUNDRY_CLAUDE": "claude-opus-5-5-fast, claude-dup", "FOUNDRY_RESPONSES": "gpt-4o"})},
+		{ID: "anthropic-1", Kind: secrets.KindAnthropic, Ciphertext: sealed(secrets.KindAnthropic, map[string]string{
+			"ANTHROPIC_API_KEY": "direct", "ANTHROPIC_MODEL": "claude-opus-5-5"})},
+		{ID: "foundry-b", Kind: secrets.KindAzureFoundry, Name: "eu", Ciphertext: sealed(secrets.KindAzureFoundry, map[string]string{
+			"FOUNDRY_RESOURCE": "res-b", "FOUNDRY_API_KEY": "kb", "FOUNDRY_CLAUDE": "claude-sonnet-5-5, claude-dup", "FOUNDRY_RESPONSES": "DeepSeek-R1"})},
+	}}
+
+	claude, err := Candidates(ctx, store, key, ownerID, modelapi.Anthropic)
+	if err != nil || len(claude) != 3 {
+		t.Fatalf("candidates = %+v, %v", claude, err)
+	}
+	var order []string
+	for _, c := range claude {
+		order = append(order, c.ID+"/"+c.Name)
+	}
+	if !slices.Equal(order, []string{"anthropic-1/", "foundry-a/calciumate", "foundry-b/eu"}) {
+		t.Fatalf("order = %q", order)
+	}
+	for model, want := range map[string]string{
+		"claude-opus-5-5":      "anthropic-1",
+		"claude-opus-5-5-fast": "foundry-a",
+		"claude-sonnet-5-5":    "foundry-b",
+		"claude-dup":           "foundry-a", // saved twice: the first answers
+	} {
+		if c, ok := Serving(claude, model); !ok || c.ID != want {
+			t.Errorf("%s served by %q", model, c.ID)
+		}
+	}
+	if c, _ := Serving(claude, "claude-sonnet-5-5"); c.BaseURL != "https://res-b.services.ai.azure.com/anthropic" || c.APIKey != "kb" {
+		t.Errorf("second resource's credentials = %+v", c)
+	}
+
+	gpt, err := Candidates(ctx, store, key, ownerID, modelapi.OpenAI)
+	if err != nil || len(gpt) != 2 {
+		t.Fatalf("openai candidates = %+v, %v", gpt, err)
+	}
+	if c, ok := Serving(gpt, "DeepSeek-R1"); !ok || c.BaseURL != "https://res-b.openai.azure.com/openai/v1" || c.Name != "eu" {
+		t.Errorf("DeepSeek-R1 served by %+v", c)
+	}
+}

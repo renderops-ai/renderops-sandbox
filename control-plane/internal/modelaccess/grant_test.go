@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,12 +79,15 @@ func (f fakeStore) GetSandbox(context.Context, string) (platform.SandboxRef, boo
 	return platform.SandboxRef{}, false, nil
 }
 
-func (f fakeStore) ProviderSecret(_ context.Context, userID, kind string) (string, bool, error) {
+func (f fakeStore) ProviderSecrets(_ context.Context, userID string, kinds []string) ([]platform.StoredSecret, error) {
 	saved := f.kind
 	if saved == "" {
 		saved = "anthropic"
 	}
-	return f.secret, f.secret != "" && userID == ownerID && kind == saved, nil
+	if f.secret == "" || userID != ownerID || !slices.Contains(kinds, saved) {
+		return nil, nil
+	}
+	return []platform.StoredSecret{{ID: "s1", Kind: saved, Ciphertext: f.secret}}, nil
 }
 
 func newGranter(t *testing.T, state plane.SessionState) (*Granter, *fakeWorkers) {

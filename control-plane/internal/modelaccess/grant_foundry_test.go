@@ -10,16 +10,21 @@ import (
 	"github.com/renderops-ai/renderops-sandbox/shared/plane"
 )
 
-// kindStore holds the owner's saved secrets, by kind.
+// kindStore holds the owner's saved secrets, one per kind.
 type kindStore map[string]string
 
 func (kindStore) GetSandbox(context.Context, string) (platform.SandboxRef, bool, error) {
 	return platform.SandboxRef{}, false, nil
 }
 
-func (k kindStore) ProviderSecret(_ context.Context, userID, kind string) (string, bool, error) {
-	s, ok := k[kind]
-	return s, ok && userID == ownerID, nil
+func (k kindStore) ProviderSecrets(_ context.Context, userID string, kinds []string) ([]platform.StoredSecret, error) {
+	var out []platform.StoredSecret
+	for _, kind := range kinds {
+		if s, ok := k[kind]; ok && userID == ownerID {
+			out = append(out, platform.StoredSecret{ID: "s-" + kind, Kind: kind, Ciphertext: s})
+		}
+	}
+	return out, nil
 }
 
 // An Azure AI Foundry resource serves two APIs: its Claude deployments

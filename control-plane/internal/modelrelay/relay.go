@@ -106,7 +106,8 @@ var ErrSecretStore = errors.New("saved secrets are unavailable")
 // Store reads what the relay needs from the platform database.
 type Store interface {
 	GetSandbox(ctx context.Context, id string) (platform.SandboxRef, bool, error)
-	ProviderSecret(ctx context.Context, userID, kind string) (string, bool, error)
+	// ProviderSecrets are the user's saved keys of those kinds, oldest first.
+	ProviderSecrets(ctx context.Context, userID string, kinds []string) ([]platform.StoredSecret, error)
 }
 
 // Credentials are a provider endpoint, its key and the models allowed with it.
@@ -114,8 +115,11 @@ type Credentials struct {
 	// Provider is the family the endpoint serves, the API the sandbox calls:
 	// modelapi.Anthropic, OpenAI or DeepSeek.
 	Provider string
-	// Kind is the saved secret's kind (the Secrets-page slot).
+	// Kind is the saved secret's kind; ID and Name are the saved key's (one
+	// of the user's Secrets-page connections, Name "" when unnamed).
 	Kind string
+	ID   string
+	Name string
 	// Source is the kind of key: SourceAzureFoundry or SourceAnthropicAPI for
 	// Anthropic, otherwise the provider.
 	Source  string
@@ -337,7 +341,11 @@ var familyKinds = map[string][]string{
 }
 
 // Candidates returns userID's saved credentials that serve family, in routing
-// order (none: nothing usable is saved). A saved secret that can't be used is
+// order (none: nothing usable is saved): every saved key of the family's
+// kinds, the provider's own keys before Azure AI Foundry resources and the
+// oldest first within a kind. A user can save several of a kind; a model name
+// is saved with one of them (the dashboard refuses duplicates), and if two
+// have it anyway the first answers. A saved secret that can't be used is
 // logged and skipped, so it doesn't take the others down; a store that can't
 // be read is ErrSecretStore.
 func Candidates(ctx context.Context, store Store, key []byte, userID, family string) ([]Credentials, error) {
@@ -345,24 +353,27 @@ func Candidates(ctx context.Context, store Store, key []byte, userID, family str
 	if !ok {
 		return nil, fmt.Errorf("unknown provider %q", family)
 	}
+	saved, err := store.ProviderSecrets(ctx, userID, kinds)
+	if err != nil {
+		return nil, fmt.Errorf("%w: load secrets: %w", ErrSecretStore, err)
+	}
+	// Routing order: by kind as familyKinds lists them, oldest first within
+	// a kind (the store's order, which the stable sort keeps).
+	slices.SortStableFunc(saved, func(a, b platform.StoredSecret) int {
+		return slices.Index(kinds, a.Kind) - slices.Index(kinds, b.Kind)
+	})
 	var out []Credentials
-	for _, kind := range kinds {
-		ciphertext, found, err := store.ProviderSecret(ctx, userID, kind)
-		if err != nil {
-			return nil, fmt.Errorf("%w: load %s secret: %w", ErrSecretStore, kind, err)
-		}
-		if !found {
-			continue
-		}
-		creds, err := parseSecret(key, userID, kind, family, ciphertext)
+	for _, s := range saved {
+		creds, err := parseSecret(key, userID, s.Kind, family, s.Ciphertext)
 		if errors.Is(err, ErrNoCredentials) {
 			continue
 		}
 		if err != nil {
 			slog.Warn("saved credentials unusable, skipped", "component", "modelrelay", "user_id", userID,
-				"kind", kind, "provider", family, "err", err)
+				"kind", s.Kind, "secret_id", s.ID, "provider", family, "err", err)
 			continue
 		}
+		creds.ID, creds.Name = s.ID, s.Name
 		out = append(out, creds)
 	}
 	return out, nil
@@ -527,7 +538,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	proxy.ServeHTTP(recorder, req.WithContext(ctx))
 	took := r.now().Sub(started)
 	slog.Info("model relay request", "sandbox_id", sandboxID, "user_id", sandbox.UserID, "provider", provider,
-		"key_kind", creds.Kind, "model", request.Model, "path", apiPath, "status", recorder.status,
+		"key_kind", creds.Kind, "key_id", creds.ID, "model", request.Model, "path", apiPath, "status", recorder.status,
 		"duration_ms", took.Milliseconds())
 	if r.count != nil {
 		r.count(sandbox.UserID, recorder.status, took)

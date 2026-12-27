@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -57,8 +58,11 @@ func (s modelSecretStore) GetSandbox(context.Context, string) (platform.SandboxR
 	return platform.SandboxRef{}, false, nil
 }
 
-func (s modelSecretStore) ProviderSecret(_ context.Context, userID, kind string) (string, bool, error) {
-	return s.secret, userID == "tenant-1" && kind == "anthropic", nil
+func (s modelSecretStore) ProviderSecrets(_ context.Context, userID string, kinds []string) ([]platform.StoredSecret, error) {
+	if userID != "tenant-1" || !slices.Contains(kinds, "anthropic") {
+		return nil, nil
+	}
+	return []platform.StoredSecret{{ID: "s1", Kind: "anthropic", Ciphertext: s.secret}}, nil
 }
 
 type fakeModelWorker struct {

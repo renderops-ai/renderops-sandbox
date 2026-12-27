@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,8 +45,10 @@ type fakeStore struct {
 	found   bool
 	kind    string // the kind of the one saved secret
 	secret  string
-	// byKind holds more saved secrets, by kind; err fails every read.
+	// byKind holds more saved secrets, one per kind; rows more still, in
+	// order (several of a kind); err fails every read.
 	byKind map[string]string
+	rows   []platform.StoredSecret
 	err    error
 }
 
@@ -53,14 +56,28 @@ func (f fakeStore) GetSandbox(_ context.Context, id string) (platform.SandboxRef
 	return f.sandbox, f.found && id == f.sandbox.ID, nil
 }
 
-func (f fakeStore) ProviderSecret(_ context.Context, userID, kind string) (string, bool, error) {
+func (f fakeStore) ProviderSecrets(_ context.Context, userID string, kinds []string) ([]platform.StoredSecret, error) {
 	if f.err != nil {
-		return "", false, f.err
+		return nil, f.err
 	}
-	if s, ok := f.byKind[kind]; ok && userID == ownerID {
-		return s, true, nil
+	if userID != ownerID {
+		return nil, nil
 	}
-	return f.secret, f.secret != "" && userID == ownerID && kind == f.kind, nil
+	var out []platform.StoredSecret
+	if f.secret != "" && slices.Contains(kinds, f.kind) {
+		out = append(out, platform.StoredSecret{ID: "s-" + f.kind, Kind: f.kind, Ciphertext: f.secret})
+	}
+	for _, kind := range kinds {
+		if s, ok := f.byKind[kind]; ok {
+			out = append(out, platform.StoredSecret{ID: "s-" + kind, Kind: kind, Ciphertext: s})
+		}
+	}
+	for _, r := range f.rows {
+		if slices.Contains(kinds, r.Kind) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 type setup struct {

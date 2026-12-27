@@ -199,7 +199,10 @@ type ModelAccessProvider struct {
 	// Source is the kind of key: azure_foundry or anthropic_api for
 	// anthropic, azure_foundry for an openai entry from Foundry, otherwise
 	// the provider.
-	Source       string   `json:"source"`
+	Source string `json:"source"`
+	// Name is the user's name for the key on the Secrets page (a user can
+	// save several of a kind), omitted when unnamed.
+	Name         string   `json:"name,omitempty"`
 	DefaultModel string   `json:"default_model"`
 	Models       []string `json:"models"`
 }
@@ -222,7 +225,8 @@ func listedKeys(provider string, candidates []modelrelay.Credentials) []ModelAcc
 		if len(models) == 0 {
 			continue
 		}
-		out = append(out, ModelAccessProvider{Provider: provider, Source: creds.Source, DefaultModel: models[0], Models: models})
+		out = append(out, ModelAccessProvider{Provider: provider, Source: creds.Source, Name: creds.Name,
+			DefaultModel: models[0], Models: models})
 	}
 	return out
 }

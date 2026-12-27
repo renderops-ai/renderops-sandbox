@@ -961,12 +961,16 @@ speak OpenAI's Responses API) under `openai`. Each model is listed once, under
 the key that answers for it: a name saved with both goes to the provider's
 own key, and the first entry's default is the provider's default.
 
-A provider's own key has a default model (saved as `<P>_MODEL`, or the
-provider's default below) and may allow more (`<P>_MODELS`, comma-separated);
-`models` lists them all, the default first. `source` is the kind of key:
-`anthropic_api` or `azure_foundry` (also a Foundry key saved as the Anthropic
-key before Foundry had a kind of its own), otherwise the provider. Never a key
-or a base URL; a key that can't be used is left out.
+A user can save several keys of a kind (several Foundry resources, say):
+each is its own entry, the provider's own keys before Foundry resources and
+the oldest first within a kind, and `name` is the user's name for it (omitted
+when unnamed). A provider's own key has a default model (saved as
+`<P>_MODEL`, or the provider's default below) and may allow more
+(`<P>_MODELS`, comma-separated); `models` lists them all, the default first.
+`source` is the kind of key: `anthropic_api` or `azure_foundry` (also a
+Foundry key saved as the Anthropic key before Foundry had a kind of its own),
+otherwise the provider. Never a key or a base URL; a key that can't be used is
+left out.
 
 `200 OK` (`Cache-Control: no-store`):
 
@@ -977,6 +981,7 @@ or a base URL; a key that can't be used is left out.
     {
       "provider": "anthropic",
       "source": "azure_foundry",
+      "name": "calciumate",
       "default_model": "claude-opus-5-5-fast",
       "models": ["claude-opus-5-5-fast", "claude-sonnet-5-5"]
     },

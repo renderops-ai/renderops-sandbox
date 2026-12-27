@@ -2,26 +2,47 @@ package platform
 
 import (
 	"context"
-	"errors"
 	"fmt"
-
-	"github.com/jackc/pgx/v5"
 )
 
-// ProviderSecret returns the encrypted credentials userID saved for a model
-// provider on the Secrets page (decrypt with internal/secrets). found is false
-// when there are none.
-func (c *Client) ProviderSecret(ctx context.Context, userID, kind string) (ciphertext string, found bool, err error) {
+// StoredSecret is one model key a user saved on the Secrets page (a
+// connection: one provider key, or one Azure AI Foundry resource), still
+// encrypted. A user can save several of a kind.
+type StoredSecret struct {
+	ID   string
+	Kind string
+	// Name is the user's name for it, "" when unnamed.
+	Name string
+	// Ciphertext decrypts with internal/secrets and Kind.
+	Ciphertext string
+}
+
+// ProviderSecrets returns the model keys userID saved of the given kinds,
+// oldest first; none for a malformed user id or no kinds.
+func (c *Client) ProviderSecrets(ctx context.Context, userID string, kinds []string) ([]StoredSecret, error) {
 	key, ok := uuidKey(userID)
-	if !ok {
-		return "", false, nil
+	if !ok || len(kinds) == 0 {
+		return nil, nil
 	}
-	err = c.pool.QueryRow(ctx, `SELECT ciphertext FROM secrets WHERE user_id=$1::uuid AND kind=$2`, key, kind).Scan(&ciphertext)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
-	}
+	rows, err := c.pool.Query(ctx, `
+		SELECT id::text, kind, coalesce(name, ''), ciphertext
+		FROM secrets
+		WHERE user_id = $1::uuid AND kind = ANY($2)
+		ORDER BY created_at, id`, key, kinds)
 	if err != nil {
-		return "", false, fmt.Errorf("load provider secret: %w", err)
+		return nil, fmt.Errorf("load provider secrets: %w", err)
 	}
-	return ciphertext, true, nil
+	defer rows.Close()
+	var out []StoredSecret
+	for rows.Next() {
+		var s StoredSecret
+		if err := rows.Scan(&s.ID, &s.Kind, &s.Name, &s.Ciphertext); err != nil {
+			return nil, fmt.Errorf("read provider secret: %w", err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read provider secrets: %w", err)
+	}
+	return out, nil
 }
