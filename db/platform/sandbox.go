@@ -54,8 +54,12 @@ const insertSandboxQuery = `
 		)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13)`
 
+// ListSandboxes lists the owner's sandboxes, newest first: every one but the
+// destroyed, and a lost one only for a day after it was lost (MarkPlacementLost
+// stamps updated_at), so lost sandboxes leave the list like destroyed ones.
+// GET /session/{id} keeps answering 410 with the reason after that.
 func (c *Client) ListSandboxes(ctx context.Context, userID string) ([]SandboxListItem, error) {
-	rows, err := c.pool.Query(ctx, `SELECT id::text,name,state,billing_model,COALESCE(image,'alpine'),vcpus,memory_mb,disk_gb,idle_timeout_ms,COALESCE(metadata,'{}'::jsonb),created_at FROM sandboxes WHERE user_id=$1 AND state<>'destroyed' ORDER BY created_at DESC`, userID)
+	rows, err := c.pool.Query(ctx, `SELECT id::text,name,state,billing_model,COALESCE(image,'alpine'),vcpus,memory_mb,disk_gb,idle_timeout_ms,COALESCE(metadata,'{}'::jsonb),created_at FROM sandboxes WHERE user_id=$1 AND state<>'destroyed' AND (state<>'lost' OR updated_at>=now()-interval '1 day') ORDER BY created_at DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list sandboxes: %w", err)
 	}

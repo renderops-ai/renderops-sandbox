@@ -95,8 +95,9 @@ Reasons include `VM crashed (out of memory)`, `VM crashed (Firecracker signal:
 killed)`, `VM stopped unexpectedly (guest shut down or rebooted)`, `worker shut
 down before the sandbox could be paused` and `not found on worker after
 restart`. The reason is also recorded as a `sandbox.lost` audit event
-(`metadata.reason`). `GET /session` lists lost sandboxes with `"state":
-"lost"`.
+(`metadata.reason`). `GET /session` lists a lost sandbox with `"state":
+"lost"` for a day after it was lost, then no longer, like a destroyed one;
+`GET /session/{sandboxID}` still answers `410 sandbox_lost` with the reason.
 
 Every account has an API rate limit: a burst of requests at once, then a
 steady rate per second (the values are set in the execution policy). A request

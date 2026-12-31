@@ -63,6 +63,7 @@ func moveTestClient(t *testing.T) (*Client, *pgxpool.Pool) {
 			runtime_class text NOT NULL DEFAULT '', checkpoint_store text NOT NULL DEFAULT '');
 		CREATE TABLE sandboxes(id uuid PRIMARY KEY, user_id uuid NOT NULL,
 			host_id text REFERENCES worker_hosts(id) ON DELETE RESTRICT, state text NOT NULL,
+			name text NOT NULL DEFAULT '', metadata jsonb,
 			billing_model text NOT NULL DEFAULT 'payg', image text NOT NULL DEFAULT 'alpine',
 			vcpus integer NOT NULL, memory_mb integer NOT NULL, disk_gb integer NOT NULL,
 			internet boolean NOT NULL DEFAULT true, idle_timeout_ms integer NOT NULL DEFAULT 120000,
