@@ -41,7 +41,7 @@ func seal(t *testing.T, key []byte, userID, kind string, values map[string]strin
 }
 
 type fakeStore struct {
-	sandbox platform.SandboxRef
+	sandbox platform.ModelSandboxRef
 	found   bool
 	kind    string // the kind of the one saved secret
 	secret  string
@@ -52,7 +52,7 @@ type fakeStore struct {
 	err    error
 }
 
-func (f fakeStore) GetSandbox(_ context.Context, id string) (platform.SandboxRef, bool, error) {
+func (f fakeStore) ModelSandbox(_ context.Context, id string) (platform.ModelSandboxRef, bool, error) {
 	return f.sandbox, f.found && id == f.sandbox.ID, nil
 }
 
@@ -106,7 +106,7 @@ func newSetupFor(t *testing.T, state, kind string, values map[string]string) *se
 	}))
 	t.Cleanup(s.upstream.Close)
 	key := make([]byte, 32)
-	store := fakeStore{sandbox: platform.SandboxRef{ID: sandboxID, State: state, UserID: ownerID}, found: true, kind: kind}
+	store := fakeStore{sandbox: platform.ModelSandboxRef{ID: sandboxID, State: state, UserID: ownerID}, found: true, kind: kind}
 	if values != nil {
 		for k, v := range values {
 			values[k] = strings.ReplaceAll(v, "UPSTREAM", s.upstream.URL)
@@ -301,7 +301,7 @@ func TestRelayStreamsThroughAWrappedWriter(t *testing.T) {
 	}))
 	defer upstream.Close()
 	key := make([]byte, 32)
-	store := fakeStore{sandbox: platform.SandboxRef{ID: sandboxID, State: "active", UserID: ownerID}, found: true, kind: "anthropic",
+	store := fakeStore{sandbox: platform.ModelSandboxRef{ID: sandboxID, State: "active", UserID: ownerID}, found: true, kind: "anthropic",
 		secret: seal(t, key, ownerID, "anthropic", map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": upstream.URL})}
 	relay := New(store, key, workerToken)
 	relay.transport = upstream.Client().Transport

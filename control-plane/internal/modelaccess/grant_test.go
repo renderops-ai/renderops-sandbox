@@ -72,11 +72,18 @@ func (f *fakeWorkers) GrantModelAccess(_ context.Context, endpoint, id string, r
 	return plane.ModelAccessResponse{BaseURL: "http://172.16.0.1:7081", ExpiresAt: req.ExpiresAt}, f.err
 }
 
-// fakeStore holds the owner's one saved secret, of kind (anthropic when empty).
-type fakeStore struct{ secret, kind string }
+// fakeStore holds the owner's one saved secret, of kind (anthropic when empty),
+// and records each pin a grant writes (when pins is set).
+type fakeStore struct {
+	secret, kind string
+	pins         *[]string
+}
 
-func (f fakeStore) GetSandbox(context.Context, string) (platform.SandboxRef, bool, error) {
-	return platform.SandboxRef{}, false, nil
+func (f fakeStore) SetSandboxModelKey(_ context.Context, id, keyID string) error {
+	if f.pins != nil {
+		*f.pins = append(*f.pins, id+"="+keyID)
+	}
+	return nil
 }
 
 func (f fakeStore) ProviderSecrets(_ context.Context, userID string, kinds []string) ([]platform.StoredSecret, error) {

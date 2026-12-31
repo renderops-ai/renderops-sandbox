@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/middleware"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/modelaccess"
 	"github.com/renderops-ai/renderops-sandbox/control-plane/internal/modelrelay"
@@ -28,6 +30,11 @@ type CreateModelAccessRequest struct {
 	// Model, when set, picks one of the models saved with the provider's key
 	// on the Secrets page; empty grants the key's default model.
 	Model string `json:"model,omitempty"`
+	// KeyID, when set, names the saved key to use (an id from GET
+	// /v1/model-access): only that key answers this sandbox's model calls,
+	// even when another key saved the same model. Empty: the first key that
+	// saved the model answers.
+	KeyID string `json:"key_id,omitempty"`
 	// EnvFile, when set, has the control plane write the grant's env (plus
 	// HOME=/root) to this guest file itself, and the token is left out of
 	// the response. An absolute, clean path below /var/lib/spawn/.
@@ -50,6 +57,12 @@ type CreateModelAccessResponse struct {
 	Env            map[string]string `json:"env,omitempty"`
 	EnvFile        string            `json:"env_file,omitempty"`
 	EnvFileWritten bool              `json:"env_file_written,omitempty"`
+	// KeyID, KeyName and KeySource are the saved key that answers for the
+	// model (the one named, else the first that saved it); KeyName is
+	// omitted when the key is unnamed.
+	KeyID     string `json:"key_id"`
+	KeyName   string `json:"key_name,omitempty"`
+	KeySource string `json:"key_source"`
 }
 
 // CreateModelAccessHandler serves POST /v1/sandboxes/{sandboxID}/model-access:
@@ -58,7 +71,7 @@ type CreateModelAccessResponse struct {
 // (modelaccess.Granter) for a fresh proxy token. With env_file it then writes
 // the env into the guest through execer (one quiet exec, never recorded as a
 // run or a usage log) and keeps the token out of the response.
-func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacementResolver, workers ModelAccessWorker, store modelrelay.Store, secretsKey []byte, execer FileExecer) http.HandlerFunc {
+func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacementResolver, workers ModelAccessWorker, store modelaccess.KeyStore, secretsKey []byte, execer FileExecer) http.HandlerFunc {
 	granter := &modelaccess.Granter{Sandboxes: sandboxes, Placements: placements, Workers: workers, Store: store, SecretsKey: secretsKey}
 	return func(w http.ResponseWriter, r *http.Request) {
 		requestID := middleware.RequestIDFromContext(r.Context())
@@ -87,6 +100,10 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 				"model must be a model or deployment name (letters, digits and . _ : / @ -, at most 128)", requestID)
 			return
 		}
+		if request.KeyID != "" && !validKeyID(request.KeyID) {
+			writeTerminalError(w, http.StatusBadRequest, "invalid_key", "key_id must be a key id from GET /v1/model-access", requestID)
+			return
+		}
 		if request.EnvFile != "" {
 			if err := modelaccess.ValidateEnvFilePath(request.EnvFile); err != nil {
 				writeTerminalError(w, http.StatusBadRequest, "invalid_env_file", err.Error(), requestID)
@@ -104,7 +121,7 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 			return
 		}
 		sandboxID := r.PathValue("sandboxID")
-		grant, err := granter.GrantModel(r.Context(), auth.TenantID, sandboxID, request.Provider, request.Model, token)
+		grant, err := granter.GrantModel(r.Context(), auth.TenantID, sandboxID, request.Provider, request.Model, request.KeyID, token)
 		if err != nil {
 			status, code, message := modelAccessError(err)
 			if errors.Is(err, modelaccess.ErrCredentialsMissing) {
@@ -112,8 +129,12 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 			}
 			var notSaved *modelaccess.ModelNotAllowedError
 			if errors.As(err, &notSaved) {
-				message = fmt.Sprintf("%s isn't saved with your %s keys on the Secrets page (saved: %s)",
-					notSaved.Model, modelapi.Name(request.Provider), strings.Join(notSaved.Saved, ", "))
+				where := "your " + modelapi.Name(request.Provider) + " keys on the Secrets page"
+				if request.KeyID != "" {
+					where = "that key"
+				}
+				message = fmt.Sprintf("%s isn't saved with %s (saved: %s)",
+					notSaved.Model, where, strings.Join(notSaved.Saved, ", "))
 			}
 			slog.Warn("model access grant refused", "request_id", requestID, "sandbox_id", sandboxID, "code", code, "err", err)
 			writeTerminalError(w, status, code, message, requestID)
@@ -129,6 +150,9 @@ func CreateModelAccessHandler(sandboxes plane.Service, placements TerminalPlacem
 			Token:     grant.Token,
 			ExpiresAt: grant.ExpiresAt,
 			Env:       grant.Env,
+			KeyID:     grant.KeyID,
+			KeyName:   grant.KeyName,
+			KeySource: grant.KeySource,
 		}
 		if request.EnvFile != "" {
 			exec := func(ctx context.Context, command string, timeoutS int) (plane.ExecResult, error) {
@@ -179,6 +203,8 @@ func modelAccessError(err error) (int, string, string) {
 		return http.StatusConflict, "credentials_missing", "save a key for this provider on the Secrets page first (for Claude: Anthropic or Azure AI Foundry)"
 	case errors.Is(err, modelaccess.ErrModelNotAllowed):
 		return http.StatusBadRequest, "model_not_allowed", "the model isn't saved with the key on the Secrets page"
+	case errors.Is(err, modelaccess.ErrKeyNotFound):
+		return http.StatusNotFound, "key_not_found", "that key isn't one of your saved keys for this provider (removed, or it can't be used)"
 	case errors.Is(err, modelaccess.ErrNotPlaced):
 		return http.StatusConflict, "sandbox_not_placed", "sandbox worker placement is unavailable"
 	case errors.Is(err, modelaccess.ErrPlacement):
@@ -200,6 +226,8 @@ type ModelAccessProvider struct {
 	// anthropic, azure_foundry for an openai entry from Foundry, otherwise
 	// the provider.
 	Source string `json:"source"`
+	// ID is the saved key's id: a grant's key_id names it.
+	ID string `json:"id"`
 	// Name is the user's name for the key on the Secrets page (a user can
 	// save several of a kind), omitted when unnamed.
 	Name         string   `json:"name,omitempty"`
@@ -208,27 +236,27 @@ type ModelAccessProvider struct {
 }
 
 // listedKeys are provider's entries: one per key that serves it, in routing
-// order, each model under the key that answers for it (a name an earlier key
-// also saved goes to that key, so it's left out here). A key left with no
-// models isn't listed.
+// order, each with every model it saved, its default first. The same name can
+// be under two keys: a grant naming the key (key_id) uses that one, a grant
+// naming none the first listed with the model. A key with no models isn't
+// listed.
 func listedKeys(provider string, candidates []modelrelay.Credentials) []ModelAccessProvider {
 	var out []ModelAccessProvider
-	var seen []string
 	for _, creds := range candidates {
-		var models []string
-		for _, m := range creds.Models {
-			if !slices.Contains(seen, m) {
-				models = append(models, m)
-				seen = append(seen, m)
-			}
-		}
-		if len(models) == 0 {
+		if len(creds.Models) == 0 {
 			continue
 		}
-		out = append(out, ModelAccessProvider{Provider: provider, Source: creds.Source, Name: creds.Name,
-			DefaultModel: models[0], Models: models})
+		out = append(out, ModelAccessProvider{Provider: provider, Source: creds.Source, ID: creds.ID, Name: creds.Name,
+			DefaultModel: creds.Models[0], Models: slices.Clone(creds.Models)})
 	}
 	return out
+}
+
+// validKeyID reports whether id looks like a saved key's id: a canonical
+// lowercase uuid, the only form GET /v1/model-access lists.
+func validKeyID(id string) bool {
+	parsed, err := uuid.Parse(id)
+	return err == nil && parsed.String() == id
 }
 
 // ListModelAccessResponse lists the caller's saved provider keys.
@@ -243,7 +271,7 @@ type ListModelAccessResponse struct {
 // first), so a client can offer a choice before it grants one. Never a key or
 // a base URL. A key that can't be used is left out; a store that can't be read
 // answers 503, so a client keeps what it had.
-func ListModelAccessHandler(store modelrelay.Store, secretsKey []byte) http.HandlerFunc {
+func ListModelAccessHandler(store modelrelay.SecretStore, secretsKey []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		requestID := middleware.RequestIDFromContext(r.Context())
 		auth, ok := middleware.AuthFromContext(r.Context())

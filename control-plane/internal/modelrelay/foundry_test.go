@@ -82,7 +82,7 @@ func TestFoundryCredentials(t *testing.T) {
 // candidateStore saves values for each kind (sealed like the platform does).
 func candidateStore(t *testing.T, key []byte, byKind map[string]map[string]string) fakeStore {
 	t.Helper()
-	store := fakeStore{sandbox: platform.SandboxRef{ID: sandboxID, State: "active", UserID: ownerID}, found: true, byKind: map[string]string{}}
+	store := fakeStore{sandbox: platform.ModelSandboxRef{ID: sandboxID, State: "active", UserID: ownerID}, found: true, byKind: map[string]string{}}
 	for kind, values := range byKind {
 		store.byKind[kind] = seal(t, key, ownerID, kind, values)
 	}

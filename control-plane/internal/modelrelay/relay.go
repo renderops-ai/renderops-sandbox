@@ -103,11 +103,18 @@ var ErrNoCredentials = errors.New("no saved credentials for this provider")
 // opposed to there being none or it being unusable.
 var ErrSecretStore = errors.New("saved secrets are unavailable")
 
-// Store reads what the relay needs from the platform database.
-type Store interface {
-	GetSandbox(ctx context.Context, id string) (platform.SandboxRef, bool, error)
+// SecretStore reads a user's saved provider keys (Candidates).
+type SecretStore interface {
 	// ProviderSecrets are the user's saved keys of those kinds, oldest first.
 	ProviderSecrets(ctx context.Context, userID string, kinds []string) ([]platform.StoredSecret, error)
+}
+
+// Store reads what the relay needs from the platform database.
+type Store interface {
+	SecretStore
+	// ModelSandbox is the calling sandbox: its owner, state and the saved
+	// key its model grant is pinned to.
+	ModelSandbox(ctx context.Context, id string) (platform.ModelSandboxRef, bool, error)
 }
 
 // Credentials are a provider endpoint, its key and the models allowed with it.
@@ -343,12 +350,13 @@ var familyKinds = map[string][]string{
 // Candidates returns userID's saved credentials that serve family, in routing
 // order (none: nothing usable is saved): every saved key of the family's
 // kinds, the provider's own keys before Azure AI Foundry resources and the
-// oldest first within a kind. A user can save several of a kind; a model name
-// is saved with one of them (the dashboard refuses duplicates), and if two
-// have it anyway the first answers. A saved secret that can't be used is
+// oldest first within a kind. A user can save several of a kind, and the same
+// model name on more than one: a grant that names a key (KeyByID) uses only
+// that key, one that names none goes to the first that saved the model
+// (Serving). A saved secret that can't be used is
 // logged and skipped, so it doesn't take the others down; a store that can't
 // be read is ErrSecretStore.
-func Candidates(ctx context.Context, store Store, key []byte, userID, family string) ([]Credentials, error) {
+func Candidates(ctx context.Context, store SecretStore, key []byte, userID, family string) ([]Credentials, error) {
 	kinds, ok := familyKinds[family]
 	if !ok {
 		return nil, fmt.Errorf("unknown provider %q", family)
@@ -387,6 +395,17 @@ func parseSecret(key []byte, userID, kind, family, ciphertext string) (Credentia
 		return Credentials{}, err
 	}
 	return kindParsers[kind](values, family)
+}
+
+// KeyByID is the candidate saved as the key id (a secrets.id), and false if
+// none is: the key was deleted, can't be used, or doesn't serve this family.
+func KeyByID(candidates []Credentials, id string) (Credentials, bool) {
+	for _, c := range candidates {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return Credentials{}, false
 }
 
 // Serving is the first of candidates that saved model, and false if none did.
@@ -452,7 +471,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	sandboxID := req.Header.Get(plane.SandboxIDHeader)
-	sandbox, found, err := r.store.GetSandbox(req.Context(), sandboxID)
+	sandbox, found, err := r.store.ModelSandbox(req.Context(), sandboxID)
 	if err != nil {
 		slog.Error("model relay sandbox lookup failed", "sandbox_id", sandboxID, "err", err)
 		modelapi.WriteError(w, style, http.StatusServiceUnavailable, "api_error", "sandbox lookup failed")
@@ -488,11 +507,28 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			fmt.Sprintf("no usable %s credentials are saved on the Secrets page", modelapi.Name(provider)))
 		return
 	}
+	// A grant that named a key uses that key only: never another key's
+	// account, even one that saved the same model.
+	if sandbox.ModelKeyID != "" {
+		pinned, ok := KeyByID(candidates, sandbox.ModelKeyID)
+		if !ok {
+			slog.Warn("model relay pinned key unavailable", "sandbox_id", sandboxID, "user_id", sandbox.UserID,
+				"provider", provider, "key_id", sandbox.ModelKeyID)
+			modelapi.WriteError(w, style, http.StatusForbidden, "permission_error",
+				"the key chosen for this sandbox was removed or can't be used; pick another model")
+			return
+		}
+		candidates = []Credentials{pinned}
+	}
 	creds, ok := Serving(candidates, request.Model)
 	if !ok {
+		where := "your keys on the Secrets page"
+		if sandbox.ModelKeyID != "" {
+			where = "the key chosen for this sandbox"
+		}
 		modelapi.WriteError(w, style, http.StatusBadRequest, "invalid_request_error",
-			fmt.Sprintf("model %q is not saved with your keys on the Secrets page; use one of: %s",
-				request.Model, strings.Join(SavedModels(candidates), ", ")))
+			fmt.Sprintf("model %q is not saved with %s; use one of: %s",
+				request.Model, where, strings.Join(SavedModels(candidates), ", ")))
 		return
 	}
 	target, err := creds.upstream(apiPath)

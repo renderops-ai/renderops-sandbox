@@ -19,7 +19,7 @@ func TestGrantModelPicksASavedModel(t *testing.T) {
 	})}
 	ctx := context.Background()
 
-	grant, err := g.GrantModel(ctx, ownerID, sandboxID, "anthropic", "claude-sonnet-5-5", testToken)
+	grant, err := g.GrantModel(ctx, ownerID, sandboxID, "anthropic", "claude-sonnet-5-5", "", testToken)
 	if err != nil {
 		t.Fatalf("GrantModel: %v", err)
 	}
@@ -34,12 +34,12 @@ func TestGrantModelPicksASavedModel(t *testing.T) {
 	}
 
 	// "" is the key's default, as Grant has always given.
-	grant, err = g.GrantModel(ctx, ownerID, sandboxID, "anthropic", "", testToken)
+	grant, err = g.GrantModel(ctx, ownerID, sandboxID, "anthropic", "", "", testToken)
 	if err != nil || grant.Model != "claude-opus-5-5" || workers.requests[1].Model != "claude-opus-5-5" {
 		t.Fatalf("default grant = %+v, %v", grant, err)
 	}
 
-	_, err = g.GrantModel(ctx, ownerID, sandboxID, "anthropic", "claude-haiku-5-5", testToken)
+	_, err = g.GrantModel(ctx, ownerID, sandboxID, "anthropic", "claude-haiku-5-5", "", testToken)
 	var notSaved *ModelNotAllowedError
 	if !errors.Is(err, ErrModelNotAllowed) || !errors.As(err, &notSaved) ||
 		notSaved.Model != "claude-haiku-5-5" || !reflect.DeepEqual(notSaved.Saved, []string{"claude-opus-5-5", "claude-sonnet-5-5"}) {

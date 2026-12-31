@@ -7,7 +7,7 @@
 // which mints a fresh token per call, and the agent-session runner, which
 // grants the same token again after a resume (pausing a sandbox revokes its
 // grants) and before the TTL runs out. GrantModel picks one of the models
-// saved with the key; Grant uses the default.
+// saved with the keys, and may name the key; Grant uses the default.
 package modelaccess
 
 import (
@@ -40,6 +40,7 @@ var (
 	ErrPlacement          = errors.New("sandbox worker placement is unavailable")
 	ErrWorker             = errors.New("worker failed to open the model proxy")
 	ErrModelNotAllowed    = errors.New("the model is not saved with the keys on the Secrets page")
+	ErrKeyNotFound        = errors.New("the key is not one of the saved keys serving the provider")
 )
 
 // ModelNotAllowedError is a grant asking for a model that none of the keys
@@ -67,6 +68,15 @@ type Placements interface {
 	Placement(ctx context.Context, sandboxID string) (orchestrator.Placement, error)
 }
 
+// KeyStore reads the user's saved keys and records which one a sandbox's
+// grant is pinned to (the relay reads it on every call).
+type KeyStore interface {
+	modelrelay.SecretStore
+	// SetSandboxModelKey pins sandboxID's grant to the saved key keyID; ""
+	// unpins it (each call goes to the first key that saved its model).
+	SetSandboxModelKey(ctx context.Context, sandboxID, keyID string) error
+}
+
 // Workers opens a sandbox's model proxy on its worker.
 type Workers interface {
 	GrantModelAccess(ctx context.Context, endpoint, sandboxID string, req plane.ModelAccessRequest) (plane.ModelAccessResponse, error)
@@ -78,7 +88,7 @@ type Granter struct {
 	Sandboxes  Sandboxes
 	Placements Placements
 	Workers    Workers
-	Store      modelrelay.Store
+	Store      KeyStore
 	// SecretsKey decrypts saved provider credentials. Empty disables Grant.
 	SecretsKey []byte
 	// Now defaults to time.Now.
@@ -94,6 +104,12 @@ type Grant struct {
 	ExpiresAt time.Time
 	// Env points the sandbox's agents at the proxy (see AgentEnv).
 	Env map[string]string
+	// KeyID, KeyName and KeySource are the saved key that answers for the
+	// model: the one the grant named, else the first that saved the model.
+	// KeyName is "" when unnamed; KeySource is its kind of key.
+	KeyID     string
+	KeyName   string
+	KeySource string
 }
 
 // Grant opens model access for sandboxID, which userID must own and which
@@ -101,13 +117,16 @@ type Grant struct {
 // model. Granting the same token again replaces the previous grant (and
 // extends its expiry).
 func (g *Granter) Grant(ctx context.Context, userID, sandboxID, provider, token string) (Grant, error) {
-	return g.GrantModel(ctx, userID, sandboxID, provider, "", token)
+	return g.GrantModel(ctx, userID, sandboxID, provider, "", "", token)
 }
 
-// GrantModel is Grant for model, one of the models saved with the key ("" is
-// its default). A model that isn't saved is refused before the worker is
-// asked, so the sandbox's current grant stays.
-func (g *Granter) GrantModel(ctx context.Context, userID, sandboxID, provider, model, token string) (Grant, error) {
+// GrantModel is Grant for model, one of the models saved with the keys (""
+// is the default), on the saved key keyID when set (a secrets.id; "" lets the
+// first key that saved the model answer). A key or model that isn't saved is
+// refused before anything changes, so the sandbox's current grant stays. The
+// grant's key is recorded on the sandbox before the worker opens it, so the
+// relay never serves the new grant on the old choice.
+func (g *Granter) GrantModel(ctx context.Context, userID, sandboxID, provider, model, keyID, token string) (Grant, error) {
 	if len(g.SecretsKey) == 0 {
 		return Grant{}, ErrUnavailable
 	}
@@ -136,12 +155,23 @@ func (g *Granter) GrantModel(ctx context.Context, userID, sandboxID, provider, m
 	if len(candidates) == 0 {
 		return Grant{}, ErrCredentialsMissing
 	}
-	granted := candidates[0].Model
-	if model != "" {
-		if _, ok := modelrelay.Serving(candidates, model); !ok {
-			return Grant{}, &ModelNotAllowedError{Model: model, Saved: modelrelay.SavedModels(candidates)}
+	// A named key is the only one that may answer; its default is the
+	// grant's default.
+	pool := candidates
+	if keyID != "" {
+		key, ok := modelrelay.KeyByID(candidates, keyID)
+		if !ok {
+			return Grant{}, ErrKeyNotFound
 		}
-		granted = model
+		pool = []modelrelay.Credentials{key}
+	}
+	answers, granted := pool[0], pool[0].Model
+	if model != "" {
+		serving, ok := modelrelay.Serving(pool, model)
+		if !ok {
+			return Grant{}, &ModelNotAllowedError{Model: model, Saved: modelrelay.SavedModels(pool)}
+		}
+		answers, granted = serving, model
 	}
 	placement, err := g.Placements.Placement(ctx, sandboxID)
 	if err != nil {
@@ -156,6 +186,11 @@ func (g *Granter) GrantModel(ctx context.Context, userID, sandboxID, provider, m
 		now = g.Now
 	}
 	expiresAt := now().Add(TTL).UTC().Truncate(time.Second)
+	if err := g.Store.SetSandboxModelKey(ctx, sandboxID, keyID); err != nil {
+		slog.Error("model access key pin failed", "component", "modelaccess", "sandbox_id", sandboxID,
+			"key_id", keyID, "err", err)
+		return Grant{}, fmt.Errorf("record the grant's key: %w", err)
+	}
 	workerCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	opened, err := g.Workers.GrantModelAccess(workerCtx, placement.Endpoint, sandboxID, plane.ModelAccessRequest{
@@ -173,6 +208,9 @@ func (g *Granter) GrantModel(ctx context.Context, userID, sandboxID, provider, m
 		Token:     token,
 		ExpiresAt: expiresAt,
 		Env:       AgentEnv(provider, opened.BaseURL, token, granted),
+		KeyID:     answers.ID,
+		KeyName:   answers.Name,
+		KeySource: answers.Source,
 	}, nil
 }
 

@@ -958,9 +958,11 @@ models are reached with (what a grant's `provider` names): one entry per key
 serving it, in routing order. A provider's own key comes first, then an Azure
 AI Foundry resource, which serves two: its Claude deployments under
 `anthropic`, its other deployments (GPT, DeepSeek, Grok, Llama...; those that
-speak OpenAI's Responses API) under `openai`. Each model is listed once, under
-the key that answers for it: a name saved with both goes to the provider's
-own key, and the first entry's default is the provider's default.
+speak OpenAI's Responses API) under `openai`. Each entry lists every model
+its key saved, so the same name can be under two keys. `id` names the key: a
+grant with that `key_id` uses only that key; a grant without one goes to the
+first key listed with the model, and the first entry's default is the
+provider's default.
 
 A user can save several keys of a kind (several Foundry resources, say):
 each is its own entry, the provider's own keys before Foundry resources and
@@ -981,14 +983,24 @@ left out.
   "providers": [
     {
       "provider": "anthropic",
+      "source": "anthropic_api",
+      "id": "0b8f1c52-6d3e-4a71-9c2b-5e7d4f1a8c36",
+      "default_model": "claude-opus-5-5",
+      "models": ["claude-opus-5-5", "claude-sonnet-5-5"]
+    },
+    {
+      "provider": "anthropic",
       "source": "azure_foundry",
+      "id": "5f0c2a8e-1b7d-4c3e-9a6f-2d4b8e1c7a90",
       "name": "calciumate",
       "default_model": "claude-opus-5-5-fast",
-      "models": ["claude-opus-5-5-fast", "claude-sonnet-5-5"]
+      "models": ["claude-opus-5-5-fast", "claude-opus-5-5"]
     },
     {
       "provider": "openai",
       "source": "azure_foundry",
+      "id": "5f0c2a8e-1b7d-4c3e-9a6f-2d4b8e1c7a90",
+      "name": "calciumate",
       "default_model": "gpt-5-2",
       "models": ["gpt-5-2", "DeepSeek-R1"]
     }
@@ -1006,11 +1018,19 @@ agent calls: `anthropic` (default), `openai` or `deepseek`. `model`, optional,
 picks one of the models saved for it (see `GET /v1/model-access`); without it
 the grant is for the provider's default model (the first key's default;
 provider defaults: `claude-opus-5-5`, `gpt-6.1-sol`, `deepseek-flash`). The env
-pins the granted model; each call goes to the key that saved its model, and the
-relay refuses any model none of them saved.
+pins the granted model; each call goes to the first key that saved its model,
+and the relay refuses any model none of them saved.
+
+`key_id`, optional, names the key to use (an `id` from `GET
+/v1/model-access`; it must serve the provider): the model must be one that key
+saved (without `model`, the key's default), and only that key answers this
+sandbox's calls, even when another key saved the same model. If the key is
+removed later, the relay refuses the calls (`403`) rather than use another
+key; grant again to pick one. A grant without `key_id` drops any key an
+earlier grant named.
 
 ```json
-{"provider": "anthropic", "model": "claude-sonnet-5-5"}
+{"provider": "anthropic", "model": "claude-opus-5-5", "key_id": "5f0c2a8e-1b7d-4c3e-9a6f-2d4b8e1c7a90"}
 ```
 
 `201 Created`:
@@ -1020,6 +1040,9 @@ relay refuses any model none of them saved.
   "status": "success",
   "provider": "anthropic",
   "model": "claude-opus-5-5",
+  "key_id": "5f0c2a8e-1b7d-4c3e-9a6f-2d4b8e1c7a90",
+  "key_name": "calciumate",
+  "key_source": "azure_foundry",
   "base_url": "http://172.16.0.1:7081",
   "token": "<proxy token>",
   "expires_at": "2026-10-16T16:00:00Z",
@@ -1039,6 +1062,10 @@ relay refuses any model none of them saved.
   }
 }
 ```
+
+`key_id`, `key_name` (omitted when the key is unnamed) and `key_source` are
+the key that answers for the model: the one named, else the first that saved
+it.
 
 Pass `env` to the agent process. Every grant sets `SPAWN_MODEL_PROVIDER`,
 `SPAWN_MODEL`, `SPAWN_MODEL_TOKEN` and `SPAWN_MODEL_BASE_URL` (the proxy's
@@ -1061,9 +1088,12 @@ Grants last 4 hours; grant again to extend, or to change the model (each
 grant has a new token and replaces the sandbox's previous one). Errors: `409
 credentials_missing` (no key saved on the Secrets page serves that provider),
 `409 sandbox_not_active`, `400 invalid_provider`, `400 invalid_model` (not a
-model name), `400 model_not_allowed` (not saved with the provider's keys; the
-message names the saved ones, and the sandbox's current grant stays), `503
-model_access_unavailable` (server has no `SECRETS_ENCRYPTION_KEY`).
+model name), `400 invalid_key` (`key_id` isn't a key id), `404 key_not_found`
+(`key_id` isn't one of the caller's usable keys for the provider), `400
+model_not_allowed` (not saved with the provider's keys, or with the named
+key; the message names the saved ones, and the sandbox's current grant
+stays), `503 model_access_unavailable` (server has no
+`SECRETS_ENCRYPTION_KEY`).
 
 Note that a command sent through `POST /session/{sandboxID}/exec` is kept in
 the sandbox's run history, so don't put the token in one. To hand the env to
