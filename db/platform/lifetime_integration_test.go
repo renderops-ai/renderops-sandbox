@@ -120,4 +120,33 @@ func TestPausedExpiresAtIsTheDeletion(t *testing.T) {
 	}
 }
 
+// GetSandbox reads a paused sandbox's pause time (the API's expires_at counts
+// the deletion from it); an active sandbox has none.
+func TestGetSandboxReadsThePauseTime(t *testing.T) {
+	client, pool := moveTestClient(t)
+	ctx := context.Background()
+	addMoveWorker(t, pool, "worker-a", moveClass, moveStore, true, false)
+	paused := addPausedSandbox(t, pool, "worker-a")
+	var want time.Time
+	if err := pool.QueryRow(ctx, `SELECT paused_at FROM sandboxes WHERE id=$1`, paused).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	ref, ok, err := client.GetSandbox(ctx, paused)
+	if err != nil || !ok {
+		t.Fatalf("get paused sandbox: ok=%v err=%v", ok, err)
+	}
+	if ref.PausedAt == nil || !ref.PausedAt.Equal(want) {
+		t.Fatalf("paused at = %v, want %v", ref.PausedAt, want)
+	}
+
+	active := addOwnedSandbox(t, pool, "7a2c0f4e-1b7d-4c3e-9a6f-2d4b8e1c7a90", "worker-a", "active")
+	ref, ok, err = client.GetSandbox(ctx, active)
+	if err != nil || !ok {
+		t.Fatalf("get active sandbox: ok=%v err=%v", ok, err)
+	}
+	if ref.PausedAt != nil {
+		t.Fatalf("active sandbox paused at %v, want none", *ref.PausedAt)
+	}
+}
+
 func ptr[T any](v T) *T { return &v }

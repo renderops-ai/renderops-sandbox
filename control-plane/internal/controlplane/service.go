@@ -491,6 +491,12 @@ func (s *Service) GetSession(ctx context.Context, id string) (*plane.SessionInfo
 	if err != nil || !ok {
 		return nil, false
 	}
+	return sessionFromRow(ref)
+}
+
+// sessionFromRow is the plane view of a sandbox row; ok=false for rows that
+// are neither active nor paused.
+func sessionFromRow(ref platform.SandboxRef) (*plane.SessionInfo, bool) {
 	var state plane.SessionState
 	switch ref.State {
 	case "active":
@@ -502,7 +508,7 @@ func (s *Service) GetSession(ctx context.Context, id string) (*plane.SessionInfo
 		// dashboard, but cannot accept execution or lifecycle commands.
 		return nil, false
 	}
-	return &plane.SessionInfo{
+	info := &plane.SessionInfo{
 		ID:           ref.ID,
 		UserID:       ref.UserID,
 		Image:        ref.Image,
@@ -515,5 +521,9 @@ func (s *Service) GetSession(ctx context.Context, id string) (*plane.SessionInfo
 		CreatedAt:    ref.Created,
 		LastUsed:     ref.LastUsed,
 		State:        state,
-	}, true
+	}
+	if ref.PausedAt != nil {
+		info.PausedAt = *ref.PausedAt
+	}
+	return info, true
 }

@@ -490,6 +490,9 @@ type SandboxRef struct {
 	IdleTimeoutMs int       `json:"idle_timeout_ms"`
 	Created       time.Time `json:"created_at"`
 	LastUsed      time.Time `json:"last_used_at"`
+	// PausedAt is when a paused sandbox paused (nil otherwise). Only
+	// GetSandbox reads it.
+	PausedAt *time.Time `json:"paused_at,omitempty"`
 }
 
 // GetSandbox fetches one sandbox row by id. ok=false when no row matches; a
@@ -500,8 +503,8 @@ func (c *Client) GetSandbox(ctx context.Context, id string) (SandboxRef, bool, e
 		return SandboxRef{}, false, nil
 	}
 	var ref SandboxRef
-	err := c.pool.QueryRow(ctx, `SELECT id::text,state,user_id::text,COALESCE(billing_model,'payg'),COALESCE(image,'alpine'),COALESCE(vcpus,0),COALESCE(memory_mb,0),COALESCE(disk_gb,0),COALESCE(internet,true),idle_timeout_ms,created_at,COALESCE(last_used_at,created_at) FROM sandboxes WHERE id=$1::uuid`, key).
-		Scan(&ref.ID, &ref.State, &ref.UserID, &ref.BillingModel, &ref.Image, &ref.VCPUs, &ref.MemoryMB, &ref.DiskGB, &ref.Internet, &ref.IdleTimeoutMs, &ref.Created, &ref.LastUsed)
+	err := c.pool.QueryRow(ctx, `SELECT id::text,state,user_id::text,COALESCE(billing_model,'payg'),COALESCE(image,'alpine'),COALESCE(vcpus,0),COALESCE(memory_mb,0),COALESCE(disk_gb,0),COALESCE(internet,true),idle_timeout_ms,created_at,COALESCE(last_used_at,created_at),paused_at FROM sandboxes WHERE id=$1::uuid`, key).
+		Scan(&ref.ID, &ref.State, &ref.UserID, &ref.BillingModel, &ref.Image, &ref.VCPUs, &ref.MemoryMB, &ref.DiskGB, &ref.Internet, &ref.IdleTimeoutMs, &ref.Created, &ref.LastUsed, &ref.PausedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SandboxRef{}, false, nil

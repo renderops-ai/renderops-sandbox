@@ -589,7 +589,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 					BillingModel: sess.BillingModel,
 					CreatedAt:    sess.CreatedAt.Format(time.RFC3339),
 					LastUsed:     sess.LastUsed.Format(time.RFC3339),
-					ExpiresAt:    sess.LastUsed.Add(sess.IdleTimeout).Format(time.RFC3339),
+					ExpiresAt:    sessionExpiresAt(sess).Format(time.RFC3339),
 				},
 				Limits: &SessionLimits{
 					MaxSessions:    sessTc.MaxSessions,
@@ -612,6 +612,21 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			http.NotFound(w, r)
 		}
 	}
+}
+
+// pausedRetention is how long a paused sandbox is kept after it paused: the
+// worker deletes it then (pauseTTL in worker/internal/session; the database
+// sets a paused row's expires_at the same way, db/platform pausedRetention).
+const pausedRetention = 7 * 24 * time.Hour
+
+// sessionExpiresAt is when the sandbox next changes on its own: an active one
+// pauses after its idle timeout; a paused one is deleted pausedRetention after
+// it paused.
+func sessionExpiresAt(sess *plane.SessionInfo) time.Time {
+	if sess.State == plane.StatePaused && !sess.PausedAt.IsZero() {
+		return sess.PausedAt.Add(pausedRetention)
+	}
+	return sess.LastUsed.Add(sess.IdleTimeout)
 }
 
 // ownsSession keeps every id-based operation tenant-scoped. Returning the same
