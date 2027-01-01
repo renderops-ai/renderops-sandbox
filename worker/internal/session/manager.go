@@ -480,6 +480,7 @@ func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingMo
 		return nil, fmt.Errorf("apply network policy: %w", err)
 	}
 
+	created := time.Now()
 	sess := &Session{
 		ID:           sandboxID,
 		UserID:       userID,
@@ -496,8 +497,9 @@ func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingMo
 		Internet:     internet,
 		IdleTimeout:  idleTimeout,
 		MaxLifetime:  maxLifetime,
-		CreatedAt:    time.Now(),
-		LastUsed:     time.Now(),
+		CreatedAt:    created,
+		RunningSince: created,
+		LastUsed:     created,
 		State:        StateActive,
 		Terminals:    make(map[string]struct{}),
 	}
@@ -924,6 +926,36 @@ func (m *Manager) Pause(ctx context.Context, sessionID string) error {
 // pause performs a manual pause when idleCheckAt is zero. For an automatic pause,
 // it rechecks idleness while holding the session lock so new work cannot race the reaper.
 func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.Time) error {
+	if idleCheckAt.IsZero() {
+		return m.pauseWhen(ctx, sessionID, nil)
+	}
+	return m.pauseWhen(ctx, sessionID, func(sess *Session) bool {
+		idleDeadline := sess.lastActivity().Add(sess.IdleTimeout)
+		return sess.State == StateActive && sess.IdleTimeout > 0 && !idleCheckAt.Before(idleDeadline)
+	})
+}
+
+// pauseAtLifetime pauses a sandbox that has run its max lifetime since it
+// last started (created or resumed), whatever its agent is doing: the limit
+// pauses it, it never destroys it, and a resume starts the count again. It
+// rechecks under the session lock, so a sandbox paused or resumed meanwhile
+// is left alone.
+func (m *Manager) pauseAtLifetime(ctx context.Context, sessionID string, now time.Time) error {
+	due := false
+	err := m.pauseWhen(ctx, sessionID, func(sess *Session) bool {
+		due = sess.pastLifetime(now)
+		return due
+	})
+	if err == nil && due {
+		slog.Info("sandbox paused at its max running time", "component", "reaper", "session_id", sessionID)
+	}
+	return err
+}
+
+// pauseWhen pauses the session if still (when set) holds for it under the
+// session lock; still sees the session as it is then, so a reaper decision
+// that new work or another pause overtook does nothing.
+func (m *Manager) pauseWhen(ctx context.Context, sessionID string, still func(*Session) bool) error {
 	sess, ok := m.store.Get(sessionID)
 	if !ok {
 		return m.missingErr(sessionID)
@@ -942,11 +974,8 @@ func (m *Manager) pause(ctx context.Context, sessionID string, idleCheckAt time.
 	if sess.State == StateLost {
 		return m.missingErr(sessionID)
 	}
-	if !idleCheckAt.IsZero() {
-		idleDeadline := sess.lastActivity().Add(sess.IdleTimeout)
-		if sess.State != StateActive || sess.IdleTimeout <= 0 || idleCheckAt.Before(idleDeadline) {
-			return nil
-		}
+	if still != nil && !still(sess) {
+		return nil
 	}
 	if sess.State == StatePaused {
 		return m.notifyState(sess, "paused")
@@ -1279,6 +1308,7 @@ func (m *Manager) resumeLocked(ctx context.Context, sess *Session) error {
 	m.meterSession(sess, StatePaused, time.Now())
 	sess.State = StateActive
 	sess.LastUsed = time.Now()
+	sess.RunningSince = sess.LastUsed // its max lifetime counts from the resume
 	m.startLogs(sess.ID, vm.VsockPath)
 
 	// The snap file is consumed by the restore. The mem file stays: it backs the VM's
@@ -1587,16 +1617,21 @@ const (
 	reapNone reapAction = iota
 	reapPause
 	reapDestroy
+	// reapLifetimePause pauses a sandbox that has run its max lifetime since
+	// it last started, even while its agent works (see pauseAtLifetime).
+	reapLifetimePause
 )
 
-// reapActionFor is called with sess.mu held.
+// reapActionFor is called with sess.mu held. An active sandbox pauses when it
+// has run its max lifetime since it last started, or when idle; a paused one
+// is deleted pauseTTL after it paused. Paused time never counts toward the max
+// lifetime, so a sandbox someone keeps coming back to is never deleted.
 func reapActionFor(sess *Session, now time.Time) reapAction {
-	if sess.MaxLifetime > 0 && !now.Before(sess.CreatedAt.Add(sess.MaxLifetime)) {
-		return reapDestroy
-	}
-
 	switch sess.State {
 	case StateActive:
+		if sess.pastLifetime(now) {
+			return reapLifetimePause
+		}
 		if sess.IdleTimeout > 0 && !now.Before(sess.lastActivity().Add(sess.IdleTimeout)) {
 			return reapPause
 		}
@@ -1619,6 +1654,10 @@ func (m *Manager) reapOnce(ctx context.Context, now time.Time) {
 		sess.mu.Unlock()
 
 		switch action {
+		case reapLifetimePause:
+			if err := m.pauseAtLifetime(ctx, sessionID, now); err != nil {
+				slog.Error("reaper pause at max running time failed", "session_id", sessionID, "err", err)
+			}
 		case reapPause:
 			if m.agentWorking(ctx, sessionID, now) {
 				continue
@@ -1641,11 +1680,24 @@ func (m *Manager) reapOnce(ctx context.Context, now time.Time) {
 	}
 }
 
-// Called with sess.mu held. Idle pause itself is not a terminal exit.
-func reapExitReason(sess *Session, now time.Time) string {
-	if sess.MaxLifetime > 0 && !now.Before(sess.CreatedAt.Add(sess.MaxLifetime)) {
-		return exitreason.MaxLifetime
+// runningSince is when the session last started running (created or
+// resumed); its max lifetime counts from here. Called with sess.mu held.
+func (s *Session) runningSince() time.Time {
+	if s.RunningSince.IsZero() {
+		return s.CreatedAt
 	}
+	return s.RunningSince
+}
+
+// pastLifetime reports whether an active session has run its max lifetime
+// since it last started. Called with sess.mu held.
+func (s *Session) pastLifetime(now time.Time) bool {
+	return s.State == StateActive && s.MaxLifetime > 0 && !now.Before(s.runningSince().Add(s.MaxLifetime))
+}
+
+// Called with sess.mu held. Pauses (idle or at the max lifetime) are not
+// terminal exits; the reaper deletes only paused sandboxes past retention.
+func reapExitReason(sess *Session, now time.Time) string {
 	if sess.State == StatePaused && !now.Before(sess.PausedAt.Add(pauseTTL)) {
 		return exitreason.PausedExpired
 	}
@@ -1654,8 +1706,8 @@ func reapExitReason(sess *Session, now time.Time) string {
 
 // reaper periodically PAUSES idle active sessions (freeing RAM/slot while
 // keeping state on disk) unless their agent is working (agentWorking),
-// destroys sessions past their max lifetime, and hard-deletes
-// paused sessions past the retention TTL.
+// pauses sessions that ran their max lifetime since they last started (agent
+// working or not), and hard-deletes paused sessions past the retention TTL.
 func (m *Manager) reaper() {
 	ticker := time.NewTicker(reaperInterval)
 	defer ticker.Stop()

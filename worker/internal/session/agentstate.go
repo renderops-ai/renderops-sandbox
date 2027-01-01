@@ -66,7 +66,7 @@ func agentKeepsAwake(state plane.AgentState, readErr error, grace time.Duration)
 // with a passive, quiet exec: it does not count as activity and stays out of
 // the sandbox's logs. A working agent defers the pause by agentBusyRecheck;
 // the reaper then reads the state again. This never extends the max
-// lifetime: reapActionFor destroys an expired sandbox before any pause.
+// lifetime: a sandbox past it pauses without asking (pauseAtLifetime).
 func (m *Manager) agentWorking(ctx context.Context, sessionID string, now time.Time) bool {
 	grace := m.AgentBusyGrace()
 	if grace <= 0 {

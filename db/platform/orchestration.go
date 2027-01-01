@@ -20,6 +20,11 @@ import (
 // selecting a single random worker. This follows the best-of-K pattern with K=3.
 const bestOfKSampleSize = 3
 
+// pausedRetention is how long a paused sandbox is kept after it paused: the
+// worker deletes it then (pauseTTL in worker/internal/session). A paused
+// sandbox's expires_at says when.
+const pausedRetention = "interval '7 days'"
+
 // FailStaleUnplacedSandboxes closes scheduling rows left behind when the
 // control plane failed before the orchestrator reserved a worker. Rows with a
 // host assignment are intentionally excluded because their worker must be
@@ -417,10 +422,13 @@ func (c *Client) PausePlacement(ctx context.Context, sandboxID, workerID string)
 	}
 
 	// paused_at keeps the original pause time when a failed resume falls back.
+	// expires_at becomes when the paused sandbox is deleted: pausedRetention
+	// after it paused (the worker's pauseTTL).
 	if _, err := tx.Exec(ctx, `
 		UPDATE sandboxes
 		SET state='paused',
 		    paused_at=CASE WHEN state='active' THEN now() ELSE paused_at END,
+		    expires_at=CASE WHEN state='active' THEN now() ELSE COALESCE(paused_at, now()) END + `+pausedRetention+`,
 		    updated_at=now()
 		WHERE id=$1::uuid`,
 		sandboxID,
@@ -545,7 +553,7 @@ func (c *Client) CancelResume(ctx context.Context, sandboxID, workerID string) e
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE sandboxes
-		SET state='paused', updated_at=now()
+		SET state='paused', expires_at=COALESCE(paused_at, now()) + `+pausedRetention+`, updated_at=now()
 		WHERE id=$1::uuid`,
 		sandboxID,
 	); err != nil {

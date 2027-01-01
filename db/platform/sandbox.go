@@ -16,18 +16,22 @@ import (
 )
 
 type Sandbox struct {
-	ID            string         `json:"id"`
-	UserID        string         `json:"user_id"`
-	APIKeyID      string         `json:"api_key_id,omitempty"`
-	Image         string         `json:"image"`
-	Name          string         `json:"name"`
-	State         string         `json:"state"`
-	BillingModel  string         `json:"billing_model"`
-	VCPUs         int            `json:"vcpus"`
-	MemoryMB      int            `json:"memory_mb"`
-	DiskGB        int            `json:"disk_gb"`
-	Internet      bool           `json:"internet"`
-	IdleTimeoutMs int            `json:"idle_timeout_ms"`
+	ID            string `json:"id"`
+	UserID        string `json:"user_id"`
+	APIKeyID      string `json:"api_key_id,omitempty"`
+	Image         string `json:"image"`
+	Name          string `json:"name"`
+	State         string `json:"state"`
+	BillingModel  string `json:"billing_model"`
+	VCPUs         int    `json:"vcpus"`
+	MemoryMB      int    `json:"memory_mb"`
+	DiskGB        int    `json:"disk_gb"`
+	Internet      bool   `json:"internet"`
+	IdleTimeoutMs int    `json:"idle_timeout_ms"`
+	// MaxLifetimeMs is the longest the sandbox runs before it pauses,
+	// counted from its start or last resume; 0 stores NULL (the policy's
+	// default applies, see Adoption).
+	MaxLifetimeMs int            `json:"max_lifetime_ms,omitempty"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
 
@@ -45,14 +49,14 @@ type SandboxListItem struct {
 	Created       string         `json:"created_at,omitempty"`
 }
 
-const upsertSandboxQuery = `INSERT INTO sandboxes (id,user_id,api_key_id,name,state,billing_model,image,vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13) ON CONFLICT (id) DO UPDATE SET user_id=EXCLUDED.user_id,api_key_id=EXCLUDED.api_key_id,name=EXCLUDED.name,state=EXCLUDED.state,billing_model=EXCLUDED.billing_model,image=EXCLUDED.image,vcpus=EXCLUDED.vcpus,memory_mb=EXCLUDED.memory_mb,disk_gb=EXCLUDED.disk_gb,internet=EXCLUDED.internet,idle_timeout_ms=EXCLUDED.idle_timeout_ms,expires_at=EXCLUDED.expires_at,metadata=EXCLUDED.metadata,updated_at=now()`
+const upsertSandboxQuery = `INSERT INTO sandboxes (id,user_id,api_key_id,name,state,billing_model,image,vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata,max_lifetime_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13,NULLIF($14::integer,0)) ON CONFLICT (id) DO UPDATE SET user_id=EXCLUDED.user_id,api_key_id=EXCLUDED.api_key_id,name=EXCLUDED.name,state=EXCLUDED.state,billing_model=EXCLUDED.billing_model,image=EXCLUDED.image,vcpus=EXCLUDED.vcpus,memory_mb=EXCLUDED.memory_mb,disk_gb=EXCLUDED.disk_gb,internet=EXCLUDED.internet,idle_timeout_ms=EXCLUDED.idle_timeout_ms,expires_at=EXCLUDED.expires_at,metadata=EXCLUDED.metadata,max_lifetime_ms=EXCLUDED.max_lifetime_ms,updated_at=now()`
 
 const insertSandboxQuery = `
 		INSERT INTO sandboxes (
 			id,user_id,api_key_id,name,state,billing_model,image,
-			vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata
+			vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata,max_lifetime_ms
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13)`
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13,NULLIF($14::integer,0))`
 
 // ListSandboxes lists the owner's sandboxes, newest first: every one but the
 // destroyed, and a lost one only for a day after it was lost (MarkPlacementLost
@@ -86,7 +90,7 @@ func (c *Client) UpsertSandbox(ctx context.Context, sb Sandbox) {
 	if sb.APIKeyID != "" {
 		apiKeyID = sb.APIKeyID
 	}
-	_, err := c.pool.Exec(ctx, upsertSandboxQuery, sb.ID, sb.UserID, apiKeyID, sb.Name, sb.State, sb.BillingModel, sb.Image, sb.VCPUs, sb.MemoryMB, sb.DiskGB, sb.Internet, sb.IdleTimeoutMs, metadata)
+	_, err := c.pool.Exec(ctx, upsertSandboxQuery, sb.ID, sb.UserID, apiKeyID, sb.Name, sb.State, sb.BillingModel, sb.Image, sb.VCPUs, sb.MemoryMB, sb.DiskGB, sb.Internet, sb.IdleTimeoutMs, metadata, sb.MaxLifetimeMs)
 	if err != nil {
 		slog.Warn("sandbox upsert failed", "err", err)
 	}
@@ -154,6 +158,7 @@ func (c *Client) InsertSandbox(ctx context.Context, sb Sandbox) error {
 		sb.Internet,
 		sb.IdleTimeoutMs,
 		metadata,
+		sb.MaxLifetimeMs,
 	)
 	if err != nil {
 		return fmt.Errorf("insert sandbox: %w", err)

@@ -19,7 +19,7 @@ import (
 // moveTestClient returns a client on a fresh schema of a disposable local
 // database holding the columns moves read and write, as the platform's
 // migrations define them (0032 adds runtime_class and checkpoint_store, 0036
-// the sandbox's model key), and
+// the sandbox's model key, 0037 its max lifetime), and
 // the policy's running-sandbox limit (100, above what these tests start) and
 // its per-account exceptions (platform migration 0033).
 func moveTestClient(t *testing.T) (*Client, *pgxpool.Pool) {
@@ -70,10 +70,11 @@ func moveTestClient(t *testing.T) (*Client, *pgxpool.Pool) {
 			internet boolean NOT NULL DEFAULT true, idle_timeout_ms integer NOT NULL DEFAULT 120000,
 			created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz,
 			paused_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(),
-			model_key_id uuid);
+			model_key_id uuid, max_lifetime_ms integer, api_key_id uuid);
 		CREATE TABLE audit_events(scope_type text, scope_id uuid, actor_type text, action text,
 			resource_type text, resource_id text, outcome text, metadata jsonb);
-		CREATE TABLE execution_policies(id text PRIMARY KEY, max_sessions integer NOT NULL);
+		CREATE TABLE execution_policies(id text PRIMARY KEY, max_sessions integer NOT NULL,
+			session_max_lifetime_ms integer NOT NULL DEFAULT 86400000);
 		INSERT INTO execution_policies(id, max_sessions) VALUES ('default', 100);
 		CREATE TABLE account_limits(user_id uuid PRIMARY KEY, unlimited_running boolean NOT NULL DEFAULT false,
 			max_running_sandboxes integer CHECK (max_running_sandboxes >= 0), note text NOT NULL DEFAULT '',
@@ -260,8 +261,8 @@ func TestReserveMoveRefusesWhatCannotMove(t *testing.T) {
 	}
 }
 
-// The adoption carries the sandbox's own settings, and its lifetime keeps
-// counting from its creation.
+// The adoption carries the sandbox's own settings; a row from before
+// sandboxes.max_lifetime_ms gets the policy's max lifetime (86400 s here).
 func TestAdoptionReadsTheSandbox(t *testing.T) {
 	client, pool := moveTestClient(t)
 	addMoveWorker(t, pool, "worker-a", moveClass, moveStore, true, false)

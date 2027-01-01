@@ -66,7 +66,8 @@ func TestCreateWithIDInsertsAndProvisionsTheChosenID(t *testing.T) {
 		t.Fatalf("createWithID: %v", err)
 	}
 	if len(rows.inserted) != 1 || rows.inserted[0].ID != testSandboxID || rows.inserted[0].State != "scheduling" ||
-		rows.inserted[0].Name != "agent-session" || rows.inserted[0].IdleTimeoutMs != 20*60*1000 {
+		rows.inserted[0].Name != "agent-session" || rows.inserted[0].IdleTimeoutMs != 20*60*1000 ||
+		rows.inserted[0].MaxLifetimeMs != 24*60*60*1000 {
 		t.Fatalf("inserted = %+v", rows.inserted)
 	}
 	if len(orch.requests) != 1 {

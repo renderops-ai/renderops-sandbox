@@ -185,7 +185,7 @@ Request fields:
 | `resources` | object | no | Exact canonical shape; takes precedence over `size` |
 | `network.internet` | boolean | no | Enables guest egress; defaults to `true` |
 | `idle_timeout_s` | integer | no | Auto-pause after this long without use (commands, or typing or output in a terminal); capped by policy/lifetime |
-| `max_lifetime_s` | integer | no | Maximum lifetime; capped by server policy |
+| `max_lifetime_s` | integer | no | The longest the sandbox runs without a pause, counted from its start or its last resume. At the limit it pauses (its files stay; resume to continue). Capped by server policy |
 
 Image availability is worker capability-aware. A sandbox is scheduled only to
 a healthy worker that advertises the requested image. The current published
@@ -438,6 +438,11 @@ removed. Unchanged writable chunks are reused across generations.
 If the VM is already dead (for example, killed for running out of memory), the
 pause marks the sandbox `lost` and answers `410 sandbox_lost` with the reason;
 it is not retried. Run, exec and resume of a lost sandbox answer the same.
+
+A paused sandbox is deleted 7 days after it paused; each resume starts that
+again, and paused time never counts toward `max_lifetime_s`. A sandbox's
+`expires_at` is when it next changes on its own: while active, when it pauses
+if left idle; while paused, when it is deleted.
 
 ### `POST /session/{sandboxID}/resume`
 

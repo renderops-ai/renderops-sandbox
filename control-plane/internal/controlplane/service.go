@@ -77,6 +77,7 @@ func (s *Service) Create(ctx context.Context, userID, billingModel, image string
 		DiskGB:        diskGB,
 		Internet:      internet,
 		IdleTimeoutMs: int(idleTimeout.Milliseconds()),
+		MaxLifetimeMs: int(maxLifetime.Milliseconds()),
 	}); err != nil {
 		return nil, fmt.Errorf("create sandbox scheduling row: %w", err)
 	}
@@ -200,6 +201,7 @@ func createWithID(ctx context.Context, rows sandboxRows, orch provisioner, spec 
 			DiskGB:        spec.DiskGB,
 			Internet:      spec.Internet,
 			IdleTimeoutMs: int(spec.IdleTimeout.Milliseconds()),
+			MaxLifetimeMs: int(spec.MaxLifetime.Milliseconds()),
 		})
 		if insertErr == nil {
 			return provisionWithID(ctx, orch, spec)

@@ -13,10 +13,11 @@ func TestExpiryReasons(t *testing.T) {
 		sess Session
 		want string
 	}{
-		{Session{State: StateActive, CreatedAt: now.Add(-time.Hour), MaxLifetime: time.Hour}, exitreason.MaxLifetime},
+		// The max lifetime pauses a sandbox; it is no exit.
+		{Session{State: StateActive, CreatedAt: now.Add(-time.Hour), MaxLifetime: time.Hour}, exitreason.Unknown},
 		{Session{State: StatePaused, PausedAt: now.Add(-pauseTTL)}, exitreason.PausedExpired},
 		{Session{State: StateActive, LastUsed: now.Add(-time.Hour), IdleTimeout: time.Minute}, exitreason.Unknown},
-		{Session{State: StatePaused, PausedAt: now.Add(-pauseTTL), CreatedAt: now.Add(-time.Hour), MaxLifetime: time.Hour}, exitreason.MaxLifetime},
+		{Session{State: StatePaused, PausedAt: now.Add(-pauseTTL), CreatedAt: now.Add(-time.Hour), MaxLifetime: time.Hour}, exitreason.PausedExpired},
 	}
 	for i := range cases {
 		tc := &cases[i]

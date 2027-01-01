@@ -41,14 +41,29 @@ func TestReapActionFor(t *testing.T) {
 			want:           reapPause,
 		},
 		{
-			name: "maximum lifetime overrides open terminal",
+			name: "maximum lifetime pauses despite an open terminal",
 			sess: Session{State: StateActive, CreatedAt: now.Add(-time.Hour), MaxLifetime: time.Hour, Terminals: map[string]struct{}{"terminal-1": {}}},
-			want: reapDestroy,
+			want: reapLifetimePause,
 		},
 		{
 			name: "working agent never extends the maximum lifetime",
 			sess: Session{State: StateActive, CreatedAt: now.Add(-time.Hour), MaxLifetime: time.Hour, LastUsed: now.Add(-10 * time.Minute), IdleTimeout: 5 * time.Minute, agentRecheckAt: now.Add(time.Minute)},
-			want: reapDestroy,
+			want: reapLifetimePause,
+		},
+		{
+			name: "a resume restarts the running clock",
+			sess: Session{State: StateActive, CreatedAt: now.Add(-30 * time.Hour), RunningSince: now.Add(-time.Hour), MaxLifetime: 24 * time.Hour, LastUsed: now, IdleTimeout: 20 * time.Minute},
+			want: reapNone,
+		},
+		{
+			name: "running its max lifetime since the last resume pauses",
+			sess: Session{State: StateActive, CreatedAt: now.Add(-30 * time.Hour), RunningSince: now.Add(-24 * time.Hour), MaxLifetime: 24 * time.Hour, LastUsed: now, IdleTimeout: 20 * time.Minute},
+			want: reapLifetimePause,
+		},
+		{
+			name: "paused time never counts toward the max lifetime",
+			sess: Session{State: StatePaused, CreatedAt: now.Add(-30 * time.Hour), MaxLifetime: 24 * time.Hour, PausedAt: now.Add(-6 * time.Hour)},
+			want: reapNone,
 		},
 		{
 			name: "paused session reaches retention ttl",

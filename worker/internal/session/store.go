@@ -35,8 +35,9 @@ type Session struct {
 	Env              map[string]string // env vars, re-injected into the fresh shell on resume
 	Internet         bool              // egress allowed (false = network-isolated)
 	IdleTimeout      time.Duration     // reaper pauses after this idle time (per-session)
-	MaxLifetime      time.Duration     // hard ceiling regardless of activity (0 = no limit)
+	MaxLifetime      time.Duration     // longest it runs before the reaper pauses it, counted from RunningSince (0 = no limit)
 	CreatedAt        time.Time
+	RunningSince     time.Time // last start (create or resume): MaxLifetime counts from here; not in the manifest (only paused sessions are recovered, and a resume sets it)
 	LastUsed         time.Time
 	RunCount         int
 	TotalExecutionMs float64

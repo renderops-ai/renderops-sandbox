@@ -192,16 +192,21 @@ func (c *Client) CancelMove(ctx context.Context, sandboxID, toWorkerID, fromWork
 func (c *Client) Adoption(ctx context.Context, sandboxID string) (plane.Adoption, error) {
 	var adoption plane.Adoption
 	var idleTimeoutMS int64
-	var expiresAt *time.Time
+	// The longest it runs before it pauses (counted from each start, so the
+	// move's resume starts it again): its own, else the policy's for rows
+	// from before sandboxes.max_lifetime_ms. Not expires_at: that is when
+	// it idle-pauses or, paused, is deleted.
+	var maxLifetimeMS *int64
 	err := c.pool.QueryRow(ctx, `
-		SELECT user_id::text, COALESCE(image,'alpine'), billing_model, vcpus, memory_mb, disk_gb,
-		       internet, idle_timeout_ms, created_at, expires_at
-		FROM sandboxes
-		WHERE id=$1::uuid`,
+		SELECT s.user_id::text, COALESCE(s.image,'alpine'), s.billing_model, s.vcpus, s.memory_mb, s.disk_gb,
+		       s.internet, s.idle_timeout_ms, s.created_at,
+		       COALESCE(s.max_lifetime_ms, (SELECT p.session_max_lifetime_ms FROM execution_policies p WHERE p.id='default'))::bigint
+		FROM sandboxes s
+		WHERE s.id=$1::uuid`,
 		sandboxID,
 	).Scan(&adoption.UserID, &adoption.Image, &adoption.BillingModel, &adoption.VCPUs,
 		&adoption.MemoryMB, &adoption.DiskGB, &adoption.Internet, &idleTimeoutMS,
-		&adoption.CreatedAt, &expiresAt)
+		&adoption.CreatedAt, &maxLifetimeMS)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return plane.Adoption{}, orchestrator.ErrSandboxNotFound
 	}
@@ -209,9 +214,9 @@ func (c *Client) Adoption(ctx context.Context, sandboxID string) (plane.Adoption
 		return plane.Adoption{}, fmt.Errorf("read sandbox for adoption: %w", err)
 	}
 	adoption.IdleTimeoutS = int(idleTimeoutMS / 1000)
-	if expiresAt != nil {
-		// At least a second, so a sandbox at its end still expires (0 is no limit).
-		adoption.MaxLifetimeS = max(1, int(expiresAt.Sub(adoption.CreatedAt).Seconds()))
+	if maxLifetimeMS != nil && *maxLifetimeMS > 0 {
+		// At least a second: 0 is no limit.
+		adoption.MaxLifetimeS = max(1, int(*maxLifetimeMS/1000))
 	}
 	return adoption, nil
 }
