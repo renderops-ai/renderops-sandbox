@@ -80,20 +80,21 @@ func (m *Manager) Adopt(ctx context.Context, sessionID string, adoption plane.Ad
 		createdAt = now
 	}
 	sess := &Session{
-		ID:           sessionID,
-		UserID:       adoption.UserID,
-		Image:        adoption.Image,
-		BillingModel: adoption.BillingModel,
-		VCPUs:        adoption.VCPUs,
-		MemoryMB:     adoption.MemoryMB,
-		DiskGB:       adoption.DiskGB,
-		Internet:     adoption.Internet,
-		IdleTimeout:  time.Duration(adoption.IdleTimeoutS) * time.Second,
-		MaxLifetime:  time.Duration(adoption.MaxLifetimeS) * time.Second,
-		CreatedAt:    createdAt,
-		LastUsed:     now,
-		State:        StatePaused,
-		PausedAt:     now,
+		ID:              sessionID,
+		UserID:          adoption.UserID,
+		Image:           adoption.Image,
+		BillingModel:    adoption.BillingModel,
+		VCPUs:           adoption.VCPUs,
+		MemoryMB:        adoption.MemoryMB,
+		DiskGB:          adoption.DiskGB,
+		Internet:        adoption.Internet,
+		IdleTimeout:     time.Duration(adoption.IdleTimeoutS) * time.Second,
+		MaxLifetime:     time.Duration(adoption.MaxLifetimeS) * time.Second,
+		PausedRetention: time.Duration(adoption.PausedRetentionS) * time.Second,
+		CreatedAt:       createdAt,
+		LastUsed:        now,
+		State:           StatePaused,
+		PausedAt:        now,
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()

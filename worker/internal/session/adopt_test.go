@@ -196,8 +196,8 @@ func TestFailedAdoptLeavesNothingBehind(t *testing.T) {
 
 func pausedSession(t *testing.T, m *Manager) *Session {
 	t.Helper()
-	sess := &Session{ID: adoptSandboxID, UserID: "user-1", State: StatePaused, PausedAt: time.Now().Add(-8 * 24 * time.Hour),
-		CreatedAt: time.Now().Add(-9 * 24 * time.Hour), WritableDiskPath: filepath.Join(m.vmManager.WritableDiskRoot(), "writable-"+adoptSandboxID+".ext4")}
+	sess := &Session{ID: adoptSandboxID, UserID: "user-1", State: StatePaused, PausedAt: time.Now().Add(-defaultPausedRetention - time.Hour),
+		CreatedAt: time.Now().Add(-defaultPausedRetention - 2*time.Hour), WritableDiskPath: filepath.Join(m.vmManager.WritableDiskRoot(), "writable-"+adoptSandboxID+".ext4")}
 	if err := os.WriteFile(sess.WritableDiskPath, []byte("disk"), 0o644); err != nil {
 		t.Fatal(err)
 	}

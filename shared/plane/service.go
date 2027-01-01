@@ -9,7 +9,9 @@ import (
 // expressed purely in plane types. The control plane implements it by
 // dispatching to host agents; host-side engines implement it with real VMs.
 type Service interface {
-	Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*SessionInfo, error)
+	// pausedRetention is how long the sandbox is kept once paused (0: the
+	// default, 30 days).
+	Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime, pausedRetention time.Duration) (*SessionInfo, error)
 	Execute(ctx context.Context, sessionID, code, language string, timeoutSec int) (ExecResult, error)
 	Exec(ctx context.Context, sessionID, command string, timeoutSec int) (ExecResult, error)
 	Pause(ctx context.Context, sessionID string) error

@@ -185,7 +185,8 @@ Request fields:
 | `resources` | object | no | Exact canonical shape; takes precedence over `size` |
 | `network.internet` | boolean | no | Enables guest egress; defaults to `true` |
 | `idle_timeout_s` | integer | no | Auto-pause after this long without use (commands, or typing or output in a terminal); capped by policy/lifetime |
-| `max_lifetime_s` | integer | no | The longest the sandbox runs without a pause, counted from its start or its last resume. At the limit it pauses (its files stay; resume to continue). Capped by server policy |
+| `max_lifetime_s` | integer | no | The longest the sandbox runs without a pause, counted from its start or its last resume. At the limit it pauses (its files stay; resume to continue), unless its agent is working (see Agent State): then it pauses once the agent stops. Capped by server policy |
+| `paused_retention_s` | integer | no | How long the sandbox is kept once paused, then deleted: 3600 (1 hour) to 7776000 (90 days). Omitted or 0: 30 days. Each resume starts it again. Outside that range: `400 invalid_request` |
 
 Image availability is worker capability-aware. A sandbox is scheduled only to
 a healthy worker that advertises the requested image. The current published
@@ -439,10 +440,17 @@ If the VM is already dead (for example, killed for running out of memory), the
 pause marks the sandbox `lost` and answers `410 sandbox_lost` with the reason;
 it is not retried. Run, exec and resume of a lost sandbox answer the same.
 
-A paused sandbox is deleted 7 days after it paused; each resume starts that
-again, and paused time never counts toward `max_lifetime_s`. A sandbox's
-`expires_at` is when it next changes on its own: while active, when it pauses
-if left idle; while paused, when it is deleted.
+A paused sandbox is deleted `paused_retention_s` (default 30 days) after it
+paused; each resume starts that again, and paused time never counts toward
+`max_lifetime_s`. A sandbox's `expires_at` is when it next changes on its own:
+while active, when it pauses if left idle; while paused, when it is deleted.
+
+Programs started detached (`setsid`, `nohup … &`, a `tmux` session) keep
+running across a pause and resume; a terminal's own shell, the `run`
+interpreters and open network connections do not. Model access granted to
+the sandbox (`POST /v1/sandboxes/{sandboxID}/model-access`) keeps working
+after a resume on the same worker, until the grant expires; it does not
+survive a move to another worker or a worker restart.
 
 ### `POST /session/{sandboxID}/resume`
 
@@ -1162,9 +1170,11 @@ open but quiet terminal does not, and a pause closes the sandbox's terminals
 is not paused while its agent is `working` and `updated_at` is within the worker's
 `AGENT_BUSY_GRACE` (default `15m`; the hooks rewrite it on every tool call).
 The worker reads the file again every minute and pauses once the agent stops
-working or its state goes stale. A missing or invalid file never keeps a
-sandbox awake, and nothing extends `max_lifetime_s`. Reading the file does not
-count as activity.
+working or its state goes stale. The same rule holds off the pause at
+`max_lifetime_s`: a sandbox past it keeps running while its agent works and
+pauses once the agent stops or its state goes stale. A missing or invalid
+file never keeps a sandbox awake. Reading the file does not count as
+activity.
 
 ### `GET /v1/sandboxes/{sandboxID}/agent-state`
 

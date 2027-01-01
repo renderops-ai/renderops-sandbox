@@ -73,8 +73,9 @@ func TestInsertSandboxRecordsTheMaxLifetime(t *testing.T) {
 	}
 }
 
-// Paused, expires_at is when the sandbox is deleted: 7 days after it paused,
-// also when a failed resume puts it back (from its original pause).
+// Paused, expires_at is when the sandbox is deleted: its paused retention
+// after it paused (30 days without one), also when a failed resume puts it
+// back (from its original pause).
 func TestPausedExpiresAtIsTheDeletion(t *testing.T) {
 	client, pool := moveTestClient(t)
 	ctx := context.Background()
@@ -87,19 +88,26 @@ func TestPausedExpiresAtIsTheDeletion(t *testing.T) {
 		}
 		return pausedAt, expiresAt
 	}
-	week := 7 * 24 * time.Hour
+	month := 30 * 24 * time.Hour
 
-	// A running sandbox pauses.
-	running := addOwnedSandbox(t, pool, "7a2c0f4e-1b7d-4c3e-9a6f-2d4b8e1c7a90", "worker-a", "active")
-	if err := client.PausePlacement(ctx, running, "worker-a"); err != nil {
-		t.Fatal(err)
-	}
-	pausedAt, expiresAt := expires(running)
-	if time.Since(pausedAt) > time.Minute || !expiresAt.Equal(pausedAt.Add(week)) {
-		t.Fatalf("paused at %v, expires %v: want expires 7 days after the pause", pausedAt, expiresAt)
+	// A running sandbox pauses: 30 days by default, else its own retention.
+	for keep, want := range map[int64]time.Duration{0: month, 3600000: time.Hour} {
+		running := addOwnedSandbox(t, pool, "7a2c0f4e-1b7d-4c3e-9a6f-2d4b8e1c7a90", "worker-a", "active")
+		if keep > 0 {
+			if _, err := pool.Exec(ctx, `UPDATE sandboxes SET paused_retention_ms=$2 WHERE id=$1`, running, keep); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := client.PausePlacement(ctx, running, "worker-a"); err != nil {
+			t.Fatal(err)
+		}
+		pausedAt, expiresAt := expires(running)
+		if time.Since(pausedAt) > time.Minute || !expiresAt.Equal(pausedAt.Add(want)) {
+			t.Fatalf("retention %d ms: paused at %v, expires %v; want expires %v after the pause", keep, pausedAt, expiresAt, want)
+		}
 	}
 
-	// A resume that failed goes back to paused: 7 days from the first pause,
+	// A resume that failed goes back to paused: from the first pause,
 	// whichever path reports it.
 	original := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
 	for _, back := range []func(string) error{
@@ -114,8 +122,47 @@ func TestPausedExpiresAtIsTheDeletion(t *testing.T) {
 			t.Fatal(err)
 		}
 		pausedAt, expiresAt := expires(id)
-		if !pausedAt.Equal(original) || !expiresAt.Equal(original.Add(week)) {
-			t.Fatalf("back to paused: paused at %v, expires %v; want %v and 7 days later", pausedAt, expiresAt, original)
+		if !pausedAt.Equal(original) || !expiresAt.Equal(original.Add(month)) {
+			t.Fatalf("back to paused: paused at %v, expires %v; want %v and 30 days later", pausedAt, expiresAt, original)
+		}
+	}
+}
+
+// A sandbox's row records the paused retention it was created with (0
+// stores NULL: the default), GetSandbox and Adoption read it back.
+func TestPausedRetentionIsRecordedAndRead(t *testing.T) {
+	client, pool := moveTestClient(t)
+	ctx := context.Background()
+	addMoveWorker(t, pool, "worker-a", moveClass, moveStore, true, false)
+	for _, c := range []struct {
+		id         string
+		ms         int
+		wantAdoptS int
+	}{
+		{"4c1e2b63-7e4f-4b82-8d3c-6f8e5a2b9d01", 3600000, 3600},
+		{"4c1e2b63-7e4f-4b82-8d3c-6f8e5a2b9d02", 0, 0},
+	} {
+		if err := client.InsertSandbox(ctx, Sandbox{ID: c.id, UserID: "7a2c0f4e-1b7d-4c3e-9a6f-2d4b8e1c7a90", Name: "sandbox",
+			State: "scheduling", BillingModel: "payg", Image: "agents", VCPUs: 2, MemoryMB: 4096, DiskGB: 10,
+			IdleTimeoutMs: 1200000, PausedRetentionMs: c.ms}); err != nil {
+			t.Fatal(err)
+		}
+		ref, ok, err := client.GetSandbox(ctx, c.id)
+		if err != nil || !ok {
+			t.Fatalf("get sandbox: ok=%v err=%v", ok, err)
+		}
+		if got := ref.PausedRetentionMs; (got == nil) != (c.ms == 0) || (got != nil && *got != int64(c.ms)) {
+			t.Fatalf("paused retention for %d = %v", c.ms, got)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE sandboxes SET state='paused', host_id='worker-a', paused_at=now() WHERE id=$1`, c.id); err != nil {
+			t.Fatal(err)
+		}
+		adoption, err := client.Adoption(ctx, c.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if adoption.PausedRetentionS != c.wantAdoptS {
+			t.Fatalf("adoption paused retention = %ds, want %ds", adoption.PausedRetentionS, c.wantAdoptS)
 		}
 	}
 }

@@ -31,8 +31,12 @@ const (
 	// A short scan interval keeps user-selected idle deadlines reasonably accurate without
 	// creating one timer goroutine per sandbox.
 	reaperInterval = 10 * time.Second
-	pauseTTL       = 7 * 24 * time.Hour
-	consoleLogTail = 16 * 1024
+	// defaultPausedRetention is how long a paused sandbox is kept after it
+	// paused when it was created without its own (Session.PausedRetention).
+	// The database sets a paused row's expires_at the same way
+	// (pausedRetention in db/platform).
+	defaultPausedRetention = 30 * 24 * time.Hour
+	consoleLogTail         = 16 * 1024
 )
 
 func logTail(value string) string {
@@ -85,7 +89,8 @@ type Manager struct {
 	logStop          func(string)
 	slotGrantMu      sync.RWMutex
 	slotRevokers     []func(string)
-	slotBindMu       sync.Mutex // see BindSlotGrant
+	slotKeepers      []func(string) func(int) error // see AddSlotGrantKeeper
+	slotBindMu       sync.Mutex                     // see BindSlotGrant
 	store            *Store
 	onState          StateHook
 	exitHookMu       sync.RWMutex
@@ -420,8 +425,8 @@ func (m *Manager) persistManifest() {
 
 // Create boots a VM and binds it to a new session. env vars are injected into
 // the persistent shell so commands like git can access GITHUB_TOKEN etc.
-func (m *Manager) Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*Session, error) {
-	return m.CreateWithID(ctx, uuid.NewString(), userID, billingModel, image, env, vcpus, memoryMB, diskGB, internet, idleTimeout, maxLifetime)
+func (m *Manager) Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime, pausedRetention time.Duration) (*Session, error) {
+	return m.CreateWithID(ctx, uuid.NewString(), userID, billingModel, image, env, vcpus, memoryMB, diskGB, internet, idleTimeout, maxLifetime, pausedRetention)
 }
 
 // CreateWithID creates a session under the control-plane-assigned UUID. Calls
@@ -436,7 +441,7 @@ func (m *Manager) Serves(image string, vcpus, memoryMB, diskGB int) bool {
 	return m.images.Pool(sandboximage.PoolKey(image, vmsize.Key(vcpus, memoryMB, diskGB))) != nil
 }
 
-func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*Session, error) {
+func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime, pausedRetention time.Duration) (*Session, error) {
 	if _, err := uuid.Parse(sandboxID); err != nil {
 		return nil, fmt.Errorf("invalid sandbox id %q: %w", sandboxID, err)
 	}
@@ -502,6 +507,8 @@ func (m *Manager) CreateWithID(ctx context.Context, sandboxID, userID, billingMo
 		LastUsed:     created,
 		State:        StateActive,
 		Terminals:    make(map[string]struct{}),
+		// Kept this long once paused (0: defaultPausedRetention).
+		PausedRetention: pausedRetention,
 	}
 	if err := m.store.Add(sess); err != nil {
 		pool.Release(pvm)
@@ -1002,14 +1009,16 @@ func (m *Manager) pauseWhen(ctx context.Context, sessionID string, still func(*S
 		sess.Terminals = nil
 	}
 	m.stopLogs(sessionID)
-	// The slot is released on pause; a grant must never outlive it. The runner
-	// re-grants after resume if it still needs the repository.
-	m.revokeSlotGrants(sessionID)
+	// The slot is released on pause; no grant may stay bound to it. Kept
+	// grants wait on the session for the resume (parkSlotGrants).
+	m.parkSlotGrants(sess)
 
 	t0 := time.Now()
 	snapDir := filepath.Join(m.pauseDir, sessionID)
 	defer func() {
 		if sess.State == StateActive && sess.VM != nil {
+			// The pause did not happen: the VM still runs on its slot.
+			m.rebindParkedGrants(sess)
 			m.startLogs(sess.ID, sess.VM.VsockPath)
 		}
 	}()
@@ -1324,6 +1333,8 @@ func (m *Manager) resumeLocked(ctx context.Context, sess *Session) error {
 		}
 		return err
 	}
+	// Only now that the resume stands: a failed one must not leave a grant bound.
+	m.rebindParkedGrants(sess)
 	// Per-phase timing (cumulative ms from t0) to locate slow resumes, esp. cold restore
 	// after a process restart. connect_ms - preconnect_ms is the vsock CONNECT wait.
 	slog.Info("session resumed", "session_id", sessionID, "vm_id", vm.ID,
@@ -1618,14 +1629,16 @@ const (
 	reapPause
 	reapDestroy
 	// reapLifetimePause pauses a sandbox that has run its max lifetime since
-	// it last started, even while its agent works (see pauseAtLifetime).
+	// it last started, once its agent is not working (see pauseAtLifetime).
 	reapLifetimePause
 )
 
 // reapActionFor is called with sess.mu held. An active sandbox pauses when it
-// has run its max lifetime since it last started, or when idle; a paused one
-// is deleted pauseTTL after it paused. Paused time never counts toward the max
-// lifetime, so a sandbox someone keeps coming back to is never deleted.
+// has run its max lifetime since it last started, or when idle (either way
+// not while its agent works: reapOnce asks agentWorking); a paused one is
+// deleted its paused retention after it paused. Paused time never counts
+// toward the max lifetime, so a sandbox someone keeps coming back to is never
+// deleted.
 func reapActionFor(sess *Session, now time.Time) reapAction {
 	switch sess.State {
 	case StateActive:
@@ -1636,7 +1649,7 @@ func reapActionFor(sess *Session, now time.Time) reapAction {
 			return reapPause
 		}
 	case StatePaused:
-		if !now.Before(sess.PausedAt.Add(pauseTTL)) {
+		if sess.pastRetention(now) {
 			return reapDestroy
 		}
 	}
@@ -1655,6 +1668,11 @@ func (m *Manager) reapOnce(ctx context.Context, now time.Time) {
 
 		switch action {
 		case reapLifetimePause:
+			// A working agent runs on past the limit; the sandbox pauses on a
+			// later sweep once it stops working or its state goes stale.
+			if m.agentWorking(ctx, sessionID, now) {
+				continue
+			}
 			if err := m.pauseAtLifetime(ctx, sessionID, now); err != nil {
 				slog.Error("reaper pause at max running time failed", "session_id", sessionID, "err", err)
 			}
@@ -1695,19 +1713,34 @@ func (s *Session) pastLifetime(now time.Time) bool {
 	return s.State == StateActive && s.MaxLifetime > 0 && !now.Before(s.runningSince().Add(s.MaxLifetime))
 }
 
+// pausedRetention is how long the session is kept once paused. Called with
+// sess.mu held.
+func (s *Session) pausedRetention() time.Duration {
+	if s.PausedRetention <= 0 {
+		return defaultPausedRetention
+	}
+	return s.PausedRetention
+}
+
+// pastRetention reports whether a paused session has been paused for its
+// whole retention. Called with sess.mu held.
+func (s *Session) pastRetention(now time.Time) bool {
+	return s.State == StatePaused && !now.Before(s.PausedAt.Add(s.pausedRetention()))
+}
+
 // Called with sess.mu held. Pauses (idle or at the max lifetime) are not
 // terminal exits; the reaper deletes only paused sandboxes past retention.
 func reapExitReason(sess *Session, now time.Time) string {
-	if sess.State == StatePaused && !now.Before(sess.PausedAt.Add(pauseTTL)) {
+	if sess.pastRetention(now) {
 		return exitreason.PausedExpired
 	}
 	return exitreason.Unknown
 }
 
-// reaper periodically PAUSES idle active sessions (freeing RAM/slot while
-// keeping state on disk) unless their agent is working (agentWorking),
-// pauses sessions that ran their max lifetime since they last started (agent
-// working or not), and hard-deletes paused sessions past the retention TTL.
+// reaper periodically PAUSES active sessions (freeing RAM/slot while keeping
+// state on disk) that are idle or ran their max lifetime since they last
+// started, unless their agent is working (agentWorking), and hard-deletes
+// paused sessions past their paused retention.
 func (m *Manager) reaper() {
 	ticker := time.NewTicker(reaperInterval)
 	defer ticker.Stop()

@@ -81,18 +81,19 @@ func (c *Client) Health(ctx context.Context) error {
 func (c *Client) Provision(ctx context.Context, request ProvisionRequest) (Placement, error) {
 	provisioned, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*orchestratorv1.ProvisionSandboxResponse, error) {
 		return c.sandboxes.ProvisionSandbox(ctx, &orchestratorv1.ProvisionSandboxRequest{
-			SandboxId:    request.SandboxID,
-			UserId:       request.UserID,
-			Image:        request.Image,
-			BillingModel: request.BillingModel,
-			Env:          request.Env,
-			Vcpus:        int32(request.VCPUs),
-			MemoryMb:     int32(request.MemoryMB),
-			DiskGb:       int32(request.DiskGB),
-			Internet:     request.Internet,
-			IdleTimeoutS: int32(request.IdleTimeoutS),
-			MaxLifetimeS: int32(request.MaxLifetimeS),
-			Pool:         request.Pool,
+			SandboxId:        request.SandboxID,
+			UserId:           request.UserID,
+			Image:            request.Image,
+			BillingModel:     request.BillingModel,
+			Env:              request.Env,
+			Vcpus:            int32(request.VCPUs),
+			MemoryMb:         int32(request.MemoryMB),
+			DiskGb:           int32(request.DiskGB),
+			Internet:         request.Internet,
+			IdleTimeoutS:     int32(request.IdleTimeoutS),
+			MaxLifetimeS:     int32(request.MaxLifetimeS),
+			Pool:             request.Pool,
+			PausedRetentionS: int32(request.PausedRetentionS),
 		})
 	})
 	if err != nil {

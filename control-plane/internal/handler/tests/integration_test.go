@@ -864,7 +864,7 @@ func (f *fakeSessionService) OpenTerminal(context.Context, string, string, strin
 
 func (f *fakeSessionService) CloseTerminal(context.Context, string, string) error { return nil }
 
-func (f *fakeSessionService) Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*plane.SessionInfo, error) {
+func (f *fakeSessionService) Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime, pausedRetention time.Duration) (*plane.SessionInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.createErr != nil {
@@ -873,15 +873,16 @@ func (f *fakeSessionService) Create(ctx context.Context, userID, billingModel, i
 
 	id := fmt.Sprintf("sess-%d", len(f.sessions)+1)
 	sess := &plane.SessionInfo{
-		ID:           id,
-		UserID:       userID,
-		BillingModel: billingModel,
-		Image:        image,
-		IdleTimeout:  idleTimeout,
-		MaxLifetime:  maxLifetime,
-		CreatedAt:    time.Now().UTC(),
-		LastUsed:     time.Now().UTC(),
-		State:        plane.StateActive,
+		ID:              id,
+		UserID:          userID,
+		BillingModel:    billingModel,
+		Image:           image,
+		IdleTimeout:     idleTimeout,
+		MaxLifetime:     maxLifetime,
+		PausedRetention: pausedRetention,
+		CreatedAt:       time.Now().UTC(),
+		LastUsed:        time.Now().UTC(),
+		State:           plane.StateActive,
 	}
 	f.sessions[id] = sess
 	return sess, nil

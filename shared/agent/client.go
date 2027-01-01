@@ -38,17 +38,18 @@ type Client struct {
 func (c *Client) Create(ctx context.Context, req plane.CreateRequest) (plane.CreateResponse, error) {
 	created, err := invoke(ctx, c, callTimeout, func(ctx context.Context) (*workerv1.CreateSandboxResponse, error) {
 		return c.api.CreateSandbox(ctx, &workerv1.CreateSandboxRequest{
-			SandboxId:    req.SandboxID,
-			UserId:       req.UserID,
-			Image:        req.Image,
-			BillingModel: req.BillingModel,
-			Env:          req.Env,
-			Vcpus:        int32(req.VCPUs),
-			MemoryMb:     int32(req.MemoryMB),
-			DiskGb:       int32(req.DiskGB),
-			Internet:     req.Internet,
-			IdleTimeoutS: int32(req.IdleTimeoutS),
-			MaxLifetimeS: int32(req.MaxLifetimeS),
+			SandboxId:        req.SandboxID,
+			UserId:           req.UserID,
+			Image:            req.Image,
+			BillingModel:     req.BillingModel,
+			Env:              req.Env,
+			Vcpus:            int32(req.VCPUs),
+			MemoryMb:         int32(req.MemoryMB),
+			DiskGb:           int32(req.DiskGB),
+			Internet:         req.Internet,
+			IdleTimeoutS:     int32(req.IdleTimeoutS),
+			MaxLifetimeS:     int32(req.MaxLifetimeS),
+			PausedRetentionS: int32(req.PausedRetentionS),
 		})
 	})
 	if err != nil {
@@ -124,17 +125,18 @@ func (c *Client) Resume(ctx context.Context, id string) error {
 func (c *Client) Adopt(ctx context.Context, id string, adoption plane.Adoption) error {
 	_, err := invoke(ctx, c, LifecycleTimeout, func(ctx context.Context) (*workerv1.ResumeSandboxResponse, error) {
 		return c.api.ResumeSandbox(ctx, &workerv1.ResumeSandboxRequest{SandboxId: id, Adopt: &workerv1.AdoptSandbox{
-			UserId:          adoption.UserID,
-			Image:           adoption.Image,
-			BillingModel:    adoption.BillingModel,
-			Vcpus:           int32(adoption.VCPUs),
-			MemoryMb:        int32(adoption.MemoryMB),
-			DiskGb:          int32(adoption.DiskGB),
-			Internet:        adoption.Internet,
-			IdleTimeoutS:    int32(adoption.IdleTimeoutS),
-			CreatedAtUnixMs: adoption.CreatedAt.UnixMilli(),
-			MaxLifetimeS:    int32(adoption.MaxLifetimeS),
-			FromWorkerId:    adoption.FromWorkerID,
+			UserId:           adoption.UserID,
+			Image:            adoption.Image,
+			BillingModel:     adoption.BillingModel,
+			Vcpus:            int32(adoption.VCPUs),
+			MemoryMb:         int32(adoption.MemoryMB),
+			DiskGb:           int32(adoption.DiskGB),
+			Internet:         adoption.Internet,
+			IdleTimeoutS:     int32(adoption.IdleTimeoutS),
+			CreatedAtUnixMs:  adoption.CreatedAt.UnixMilli(),
+			MaxLifetimeS:     int32(adoption.MaxLifetimeS),
+			FromWorkerId:     adoption.FromWorkerID,
+			PausedRetentionS: int32(adoption.PausedRetentionS),
 		}})
 	})
 	return err

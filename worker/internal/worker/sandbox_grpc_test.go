@@ -68,13 +68,16 @@ func TestSandboxGRPCCreateUsesControlPlaneSandboxID(t *testing.T) {
 
 	created, err := client.CreateSandbox(withToken(), &workerv1.CreateSandboxRequest{
 		SandboxId: "sandbox-from-control-plane", UserId: "user-1", Image: "alpine",
-		Vcpus: 2, MemoryMb: 512, DiskGb: 4, Internet: true,
+		Vcpus: 2, MemoryMb: 512, DiskGb: 4, Internet: true, PausedRetentionS: 3600,
 	})
 	if err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
 	if service.createdID != "sandbox-from-control-plane" || created.GetSandboxId() != "sandbox-from-control-plane" {
 		t.Fatalf("session got id %q, response %q", service.createdID, created.GetSandboxId())
+	}
+	if service.createdKeep != time.Hour {
+		t.Fatalf("session got paused retention %v, want 1h", service.createdKeep)
 	}
 	if created.GetVcpus() != 2 || created.GetMemoryMb() != 512 || created.GetDiskGb() != 4 || created.GetState() != "active" {
 		t.Fatalf("unexpected shape: %+v", created)

@@ -5,7 +5,19 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+// A paused sandbox recovered from the manifest keeps its own paused
+// retention; one without stays 0 (the default).
+func TestPausedRecordKeepsThePausedRetention(t *testing.T) {
+	for _, keep := range []time.Duration{0, time.Hour} {
+		recovered := recordFromSession(&Session{ID: "sandbox-1", PausedRetention: keep}).toSession()
+		if recovered.PausedRetention != keep {
+			t.Fatalf("paused retention = %v, want %v", recovered.PausedRetention, keep)
+		}
+	}
+}
 
 func TestPausedRecordPreservesImmutableRootfs(t *testing.T) {
 	want := filepath.Join(t.TempDir(), "rootfs-version.ext4")

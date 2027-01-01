@@ -31,6 +31,7 @@ type pausedRecord struct {
 	Internet           bool              `json:"internet"`
 	IdleTimeoutNs      int64             `json:"idle_timeout_ns"`
 	MaxLifetimeNs      int64             `json:"max_lifetime_ns"`
+	PausedRetentionNs  int64             `json:"paused_retention_ns,omitempty"` // 0: defaultPausedRetention
 	CreatedAt          time.Time         `json:"created_at"`
 	PausedAt           time.Time         `json:"paused_at"`
 	SnapPath           string            `json:"snap_path"`
@@ -57,6 +58,7 @@ func recordFromSession(s *Session) pausedRecord {
 		Internet:           s.Internet,
 		IdleTimeoutNs:      int64(s.IdleTimeout),
 		MaxLifetimeNs:      int64(s.MaxLifetime),
+		PausedRetentionNs:  int64(s.PausedRetention),
 		CreatedAt:          s.CreatedAt,
 		PausedAt:           s.PausedAt,
 		SnapPath:           s.SnapPath,
@@ -95,6 +97,7 @@ func (r pausedRecord) toSession() *Session {
 		Internet:                  r.Internet,
 		IdleTimeout:               time.Duration(r.IdleTimeoutNs),
 		MaxLifetime:               time.Duration(r.MaxLifetimeNs),
+		PausedRetention:           time.Duration(r.PausedRetentionNs),
 		CreatedAt:                 r.CreatedAt,
 		LastUsed:                  r.PausedAt,
 		State:                     StatePaused,

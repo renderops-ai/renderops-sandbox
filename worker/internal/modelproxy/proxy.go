@@ -201,6 +201,26 @@ func (p *Proxy) Unbind(sandboxID string) {
 	}
 }
 
+// Detach unbinds sandboxID's grant like Unbind (the listener and any open
+// connections close, so the slot can be released) and returns it, so a
+// sandbox that pauses can Bind the same grant again on its slot after it
+// resumes. ok is false when it had none.
+func (p *Proxy) Detach(sandboxID string) (grant Grant, ok bool) {
+	p.mu.Lock()
+	b := p.bindings[sandboxID]
+	delete(p.bindings, sandboxID)
+	if b != nil {
+		grant = b.grant
+	}
+	p.mu.Unlock()
+	if b == nil {
+		return Grant{}, false
+	}
+	closeBinding(b)
+	slog.Info("model access detached", "sandbox_id", sandboxID, "slot", b.slot)
+	return grant, true
+}
+
 // Close revokes every grant (worker shutdown).
 func (p *Proxy) Close() {
 	p.mu.Lock()

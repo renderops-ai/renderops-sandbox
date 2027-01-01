@@ -58,6 +58,7 @@ type SessionInfo struct {
 	Internet         bool
 	IdleTimeout      time.Duration
 	MaxLifetime      time.Duration
+	PausedRetention  time.Duration // kept this long once paused (0: the default, 30 days)
 	CreatedAt        time.Time
 	LastUsed         time.Time
 	PausedAt         time.Time
@@ -80,6 +81,9 @@ type CreateRequest struct {
 	Internet     bool              `json:"internet"`
 	IdleTimeoutS int               `json:"idle_timeout_s,omitempty"`
 	MaxLifetimeS int               `json:"max_lifetime_s,omitempty"`
+	// PausedRetentionS is how long the sandbox is kept once paused, then
+	// deleted (0: the worker's default, 30 days).
+	PausedRetentionS int `json:"paused_retention_s,omitempty"`
 }
 
 // Adoption is what the database knows about a paused sandbox moving to another
@@ -99,6 +103,8 @@ type Adoption struct {
 	CreatedAt    time.Time
 	MaxLifetimeS int
 	FromWorkerID string
+	// PausedRetentionS: kept this long once paused (0: the default).
+	PausedRetentionS int
 }
 
 // CreateResponse is the agent's reply after booting a sandbox.

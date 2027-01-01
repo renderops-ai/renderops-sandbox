@@ -22,22 +22,29 @@ func lifetimeTestManager(t *testing.T) (*Manager, *Session, *int) {
 	return m, sess, &attempts
 }
 
-// A sandbox that ran its max lifetime is paused even while its agent works;
-// a working agent still holds off the idle pause.
-func TestReaperPausesAtTheMaxLifetimeWhileTheAgentWorks(t *testing.T) {
+// A sandbox past its max lifetime keeps running while its agent works, and
+// pauses once the agent is not seen working; a working agent also holds off
+// the idle pause.
+func TestReaperLetsAWorkingAgentRunPastItsMaxLifetime(t *testing.T) {
 	now := time.Now()
 	for name, c := range map[string]struct {
 		maxLifetime time.Duration
+		working     bool
 		wantPause   bool
 	}{
-		"idle, agent working":            {0, false},
-		"past its max lifetime, working": {time.Hour, true},
+		"idle, agent working":                      {0, true, false},
+		"past its max lifetime, agent working":     {time.Hour, true, false},
+		"past its max lifetime, agent not working": {time.Hour, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, sess, attempts := lifetimeTestManager(t)
 			sess.MaxLifetime = c.maxLifetime
 			sess.RunningSince = now.Add(-time.Hour)
-			sess.agentRecheckAt = now.Add(time.Minute) // the agent was seen working
+			if c.working {
+				sess.agentRecheckAt = now.Add(time.Minute) // the agent was seen working
+			} else {
+				m.SetAgentBusyGrace(0) // no agent keeps it awake
+			}
 
 			m.reapOnce(context.Background(), now)
 

@@ -14,8 +14,8 @@ const (
 	// keep an idle sandbox awake. The agent's hooks rewrite the state on every
 	// tool call, so an older one means the agent (or its hooks) stopped.
 	DefaultAgentBusyGrace = 15 * time.Minute
-	// agentBusyRecheck is how long a working agent defers the idle pause
-	// before the reaper reads its state again.
+	// agentBusyRecheck is how long a working agent defers a pause (idle or
+	// at the max lifetime) before the reaper reads its state again.
 	agentBusyRecheck = time.Minute
 	// agentClockSkew is how far ahead of the guest clock updated_at may be
 	// and still count as fresh.
@@ -37,7 +37,7 @@ func (m *Manager) AgentBusyGrace() time.Duration {
 }
 
 // agentKeepsAwake decides, from one read of the agent-state file, whether
-// the sandbox's agent is working, so an idle pause would interrupt it. Only a
+// the sandbox's agent is working, so a pause would interrupt it. Only a
 // "working" state written within grace (on the guest's clock) counts. A
 // missing, unreadable or invalid file never keeps the sandbox awake. The
 // returned reason is for logs.
@@ -61,12 +61,13 @@ func agentKeepsAwake(state plane.AgentState, readErr error, grace time.Duration)
 	return true, plane.AgentStateWorking
 }
 
-// agentWorking is the reaper's check before an idle pause: it reports whether
-// the sandbox's agent is working (agentKeepsAwake). The state file is read
-// with a passive, quiet exec: it does not count as activity and stays out of
-// the sandbox's logs. A working agent defers the pause by agentBusyRecheck;
-// the reaper then reads the state again. This never extends the max
-// lifetime: a sandbox past it pauses without asking (pauseAtLifetime).
+// agentWorking is the reaper's check before a pause, idle or at the max
+// lifetime: it reports whether the sandbox's agent is working
+// (agentKeepsAwake). The state file is read with a passive, quiet exec: it
+// does not count as activity and stays out of the sandbox's logs. A working
+// agent defers the pause by agentBusyRecheck; the reaper then reads the state
+// again, so a sandbox past its max lifetime pauses once its agent stops
+// working or its state goes stale (pauseAtLifetime).
 func (m *Manager) agentWorking(ctx context.Context, sessionID string, now time.Time) bool {
 	grace := m.AgentBusyGrace()
 	if grace <= 0 {
@@ -94,13 +95,13 @@ func (m *Manager) agentWorking(ctx context.Context, sessionID string, now time.T
 	if !busy {
 		switch {
 		case errors.Is(err, plane.ErrAgentStateMissing), errors.Is(err, ErrNotActive):
-			log.Debug("idle pause: no agent state")
+			log.Debug("pause: no agent state")
 		case errors.Is(err, plane.ErrAgentStateInvalid):
-			log.Info("idle pause: agent state is invalid, pausing", "err", err)
+			log.Info("pause: agent state is invalid, pausing", "err", err)
 		case err != nil:
-			log.Warn("idle pause: agent state unreadable, pausing", "err", err)
+			log.Warn("pause: agent state unreadable, pausing", "err", err)
 		default:
-			log.Info("idle pause: agent is not working, pausing", "updated_at", state.UpdatedAt,
+			log.Info("pause: agent is not working, pausing", "updated_at", state.UpdatedAt,
 				"age_s", int64(state.Age.Seconds()))
 		}
 		return false
@@ -109,7 +110,7 @@ func (m *Manager) agentWorking(ctx context.Context, sessionID string, now time.T
 	sess.mu.Lock()
 	sess.agentRecheckAt = now.Add(agentBusyRecheck)
 	sess.mu.Unlock()
-	log.Info("idle pause deferred: agent is working", "updated_at", state.UpdatedAt,
+	log.Info("pause deferred: agent is working", "updated_at", state.UpdatedAt,
 		"age_s", int64(state.Age.Seconds()), "grace", grace.String(), "recheck_in", agentBusyRecheck.String())
 	return true
 }

@@ -120,6 +120,11 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 			// at the max lifetime, lifetime is capped at the policy ceiling.
 			idleTimeout := resolveDuration(createReq.IdleTimeoutS, tc.SessionIdleTimeout, tc.SessionMaxLifetime)
 			maxLifetime := resolveDuration(createReq.MaxLifetimeS, tc.SessionMaxLifetime, tc.SessionMaxLifetime)
+			pausedRetention, err := resolvePausedRetention(createReq.PausedRetentionS)
+			if err != nil {
+				writeTerminalError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestID)
+				return
+			}
 
 			// Refuse before the sandbox's row is written, so a refused create
 			// leaves nothing in the owner's list. Placement enforces the same
@@ -136,7 +141,7 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 				return
 			}
 
-			sess, err := mgr.Create(r.Context(), auth.TenantID, auth.Billing.Model, image, createReq.Env, size.VCPUs, size.MemoryMB, size.DiskGB, internet, idleTimeout, maxLifetime)
+			sess, err := mgr.Create(r.Context(), auth.TenantID, auth.Billing.Model, image, createReq.Env, size.VCPUs, size.MemoryMB, size.DiskGB, internet, idleTimeout, maxLifetime, pausedRetention)
 			if errors.Is(err, orchestrator.ErrSandboxLimit) {
 				slog.Info("sandbox create refused by running limit", "component", "session", "request_id", requestID, "user_id", auth.TenantID, "limit", count.Limit.Max, "err", err)
 				writeSandboxLimit(w, requestID, count.Limit.Max)
@@ -614,17 +619,42 @@ func SessionHandler(mgr plane.Service, usageLogger platform.UsageLogger) http.Ha
 	}
 }
 
-// pausedRetention is how long a paused sandbox is kept after it paused: the
-// worker deletes it then (pauseTTL in worker/internal/session; the database
-// sets a paused row's expires_at the same way, db/platform pausedRetention).
-const pausedRetention = 7 * 24 * time.Hour
+// defaultPausedRetention is how long a paused sandbox is kept after it
+// paused when it was created without paused_retention_s; the worker deletes
+// it then (defaultPausedRetention in worker/internal/session; the database
+// sets a paused row's expires_at the same way, pausedRetention in
+// db/platform). minPausedRetention and maxPausedRetention bound what a
+// create may ask for.
+const (
+	defaultPausedRetention = 30 * 24 * time.Hour
+	minPausedRetention     = time.Hour
+	maxPausedRetention     = 90 * 24 * time.Hour
+)
+
+// resolvePausedRetention is a create's paused_retention_s: 0 when omitted or
+// 0 (the default applies), else within 1 hour to 90 days.
+func resolvePausedRetention(requestedSec *int) (time.Duration, error) {
+	if requestedSec == nil || *requestedSec == 0 {
+		return 0, nil
+	}
+	d := time.Duration(*requestedSec) * time.Second
+	if d < minPausedRetention || d > maxPausedRetention {
+		return 0, fmt.Errorf("paused_retention_s must be between %d (1 hour) and %d (90 days)",
+			int(minPausedRetention.Seconds()), int(maxPausedRetention.Seconds()))
+	}
+	return d, nil
+}
 
 // sessionExpiresAt is when the sandbox next changes on its own: an active one
-// pauses after its idle timeout; a paused one is deleted pausedRetention after
-// it paused.
+// pauses after its idle timeout; a paused one is deleted its paused retention
+// after it paused.
 func sessionExpiresAt(sess *plane.SessionInfo) time.Time {
 	if sess.State == plane.StatePaused && !sess.PausedAt.IsZero() {
-		return sess.PausedAt.Add(pausedRetention)
+		keep := sess.PausedRetention
+		if keep <= 0 {
+			keep = defaultPausedRetention
+		}
+		return sess.PausedAt.Add(keep)
 	}
 	return sess.LastUsed.Add(sess.IdleTimeout)
 }

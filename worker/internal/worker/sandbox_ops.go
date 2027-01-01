@@ -67,7 +67,7 @@ func (s *Server) createSandbox(ctx context.Context, req plane.CreateRequest) (pl
 	sess, err := s.svc.CreateWithID(ctx, req.SandboxID, req.UserID, req.BillingModel, req.Image,
 		req.Env,
 		req.VCPUs, req.MemoryMB, req.DiskGB, req.Internet,
-		secs(req.IdleTimeoutS), secs(req.MaxLifetimeS))
+		secs(req.IdleTimeoutS), secs(req.MaxLifetimeS), secs(req.PausedRetentionS))
 	if err != nil {
 		if s.admission != nil {
 			s.admission.Release(req.SandboxID)

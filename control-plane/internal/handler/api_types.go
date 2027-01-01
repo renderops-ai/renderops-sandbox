@@ -62,6 +62,9 @@ type CreateSessionRequest struct {
 	Network      *NetworkConfig    `json:"network,omitempty"`        //nil = default (internet on)
 	IdleTimeoutS *int              `json:"idle_timeout_s,omitempty"` // nil = policy default; capped at max lifetime
 	MaxLifetimeS *int              `json:"max_lifetime_s,omitempty"` // nil = policy default/cap
+	// PausedRetentionS is how long the sandbox is kept once paused, then
+	// deleted: nil or 0 = 30 days; else 1 hour to 90 days.
+	PausedRetentionS *int `json:"paused_retention_s,omitempty"`
 }
 
 // --- POST /session/:id/exec ---

@@ -33,6 +33,9 @@ type Sandbox struct {
 	// default applies, see Adoption).
 	MaxLifetimeMs int            `json:"max_lifetime_ms,omitempty"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
+	// PausedRetentionMs is how long the sandbox is kept once paused, then
+	// deleted; 0 stores NULL (30 days applies, see pausedRetention).
+	PausedRetentionMs int `json:"paused_retention_ms,omitempty"`
 }
 
 type SandboxListItem struct {
@@ -49,14 +52,16 @@ type SandboxListItem struct {
 	Created       string         `json:"created_at,omitempty"`
 }
 
-const upsertSandboxQuery = `INSERT INTO sandboxes (id,user_id,api_key_id,name,state,billing_model,image,vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata,max_lifetime_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13,NULLIF($14::integer,0)) ON CONFLICT (id) DO UPDATE SET user_id=EXCLUDED.user_id,api_key_id=EXCLUDED.api_key_id,name=EXCLUDED.name,state=EXCLUDED.state,billing_model=EXCLUDED.billing_model,image=EXCLUDED.image,vcpus=EXCLUDED.vcpus,memory_mb=EXCLUDED.memory_mb,disk_gb=EXCLUDED.disk_gb,internet=EXCLUDED.internet,idle_timeout_ms=EXCLUDED.idle_timeout_ms,expires_at=EXCLUDED.expires_at,metadata=EXCLUDED.metadata,max_lifetime_ms=EXCLUDED.max_lifetime_ms,updated_at=now()`
+const upsertSandboxQuery = `INSERT INTO sandboxes (id,user_id,api_key_id,name,state,billing_model,image,vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata,max_lifetime_ms,paused_retention_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13,NULLIF($14::integer,0),NULLIF($15::integer,0)) ON CONFLICT (id) DO UPDATE SET user_id=EXCLUDED.user_id,api_key_id=EXCLUDED.api_key_id,name=EXCLUDED.name,state=EXCLUDED.state,billing_model=EXCLUDED.billing_model,image=EXCLUDED.image,vcpus=EXCLUDED.vcpus,memory_mb=EXCLUDED.memory_mb,disk_gb=EXCLUDED.disk_gb,internet=EXCLUDED.internet,idle_timeout_ms=EXCLUDED.idle_timeout_ms,expires_at=EXCLUDED.expires_at,metadata=EXCLUDED.metadata,max_lifetime_ms=EXCLUDED.max_lifetime_ms,paused_retention_ms=EXCLUDED.paused_retention_ms,updated_at=now()`
 
 const insertSandboxQuery = `
 		INSERT INTO sandboxes (
 			id,user_id,api_key_id,name,state,billing_model,image,
-			vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata,max_lifetime_ms
+			vcpus,memory_mb,disk_gb,internet,idle_timeout_ms,expires_at,metadata,max_lifetime_ms,
+			paused_retention_ms
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13,NULLIF($14::integer,0))`
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer,now()+(($12::integer)*interval '1 millisecond'),$13,NULLIF($14::integer,0),
+			NULLIF($15::integer,0))`
 
 // ListSandboxes lists the owner's sandboxes, newest first: every one but the
 // destroyed, and a lost one only for a day after it was lost (MarkPlacementLost
@@ -90,7 +95,7 @@ func (c *Client) UpsertSandbox(ctx context.Context, sb Sandbox) {
 	if sb.APIKeyID != "" {
 		apiKeyID = sb.APIKeyID
 	}
-	_, err := c.pool.Exec(ctx, upsertSandboxQuery, sb.ID, sb.UserID, apiKeyID, sb.Name, sb.State, sb.BillingModel, sb.Image, sb.VCPUs, sb.MemoryMB, sb.DiskGB, sb.Internet, sb.IdleTimeoutMs, metadata, sb.MaxLifetimeMs)
+	_, err := c.pool.Exec(ctx, upsertSandboxQuery, sb.ID, sb.UserID, apiKeyID, sb.Name, sb.State, sb.BillingModel, sb.Image, sb.VCPUs, sb.MemoryMB, sb.DiskGB, sb.Internet, sb.IdleTimeoutMs, metadata, sb.MaxLifetimeMs, sb.PausedRetentionMs)
 	if err != nil {
 		slog.Warn("sandbox upsert failed", "err", err)
 	}
@@ -159,6 +164,7 @@ func (c *Client) InsertSandbox(ctx context.Context, sb Sandbox) error {
 		sb.IdleTimeoutMs,
 		metadata,
 		sb.MaxLifetimeMs,
+		sb.PausedRetentionMs,
 	)
 	if err != nil {
 		return fmt.Errorf("insert sandbox: %w", err)
@@ -490,9 +496,11 @@ type SandboxRef struct {
 	IdleTimeoutMs int       `json:"idle_timeout_ms"`
 	Created       time.Time `json:"created_at"`
 	LastUsed      time.Time `json:"last_used_at"`
-	// PausedAt is when a paused sandbox paused (nil otherwise). Only
-	// GetSandbox reads it.
-	PausedAt *time.Time `json:"paused_at,omitempty"`
+	// PausedAt is when a paused sandbox paused (nil otherwise), and
+	// PausedRetentionMs how long it is kept once paused (nil: the default).
+	// Only GetSandbox reads them.
+	PausedAt          *time.Time `json:"paused_at,omitempty"`
+	PausedRetentionMs *int64     `json:"paused_retention_ms,omitempty"`
 }
 
 // GetSandbox fetches one sandbox row by id. ok=false when no row matches; a
@@ -503,8 +511,8 @@ func (c *Client) GetSandbox(ctx context.Context, id string) (SandboxRef, bool, e
 		return SandboxRef{}, false, nil
 	}
 	var ref SandboxRef
-	err := c.pool.QueryRow(ctx, `SELECT id::text,state,user_id::text,COALESCE(billing_model,'payg'),COALESCE(image,'alpine'),COALESCE(vcpus,0),COALESCE(memory_mb,0),COALESCE(disk_gb,0),COALESCE(internet,true),idle_timeout_ms,created_at,COALESCE(last_used_at,created_at),paused_at FROM sandboxes WHERE id=$1::uuid`, key).
-		Scan(&ref.ID, &ref.State, &ref.UserID, &ref.BillingModel, &ref.Image, &ref.VCPUs, &ref.MemoryMB, &ref.DiskGB, &ref.Internet, &ref.IdleTimeoutMs, &ref.Created, &ref.LastUsed, &ref.PausedAt)
+	err := c.pool.QueryRow(ctx, `SELECT id::text,state,user_id::text,COALESCE(billing_model,'payg'),COALESCE(image,'alpine'),COALESCE(vcpus,0),COALESCE(memory_mb,0),COALESCE(disk_gb,0),COALESCE(internet,true),idle_timeout_ms,created_at,COALESCE(last_used_at,created_at),paused_at,paused_retention_ms::bigint FROM sandboxes WHERE id=$1::uuid`, key).
+		Scan(&ref.ID, &ref.State, &ref.UserID, &ref.BillingModel, &ref.Image, &ref.VCPUs, &ref.MemoryMB, &ref.DiskGB, &ref.Internet, &ref.IdleTimeoutMs, &ref.Created, &ref.LastUsed, &ref.PausedAt, &ref.PausedRetentionMs)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SandboxRef{}, false, nil

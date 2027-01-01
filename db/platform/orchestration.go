@@ -20,10 +20,11 @@ import (
 // selecting a single random worker. This follows the best-of-K pattern with K=3.
 const bestOfKSampleSize = 3
 
-// pausedRetention is how long a paused sandbox is kept after it paused: the
-// worker deletes it then (pauseTTL in worker/internal/session). A paused
-// sandbox's expires_at says when.
-const pausedRetention = "interval '7 days'"
+// pausedRetention is how long a paused sandbox is kept after it paused: its
+// own paused_retention_ms, else 30 days (defaultPausedRetention in
+// worker/internal/session). The worker deletes it then; a paused sandbox's
+// expires_at says when.
+const pausedRetention = "COALESCE(paused_retention_ms * interval '1 millisecond', interval '30 days')"
 
 // FailStaleUnplacedSandboxes closes scheduling rows left behind when the
 // control plane failed before the orchestrator reserved a worker. Rows with a

@@ -47,7 +47,7 @@ func adoptRequest(id, from string) *workerv1.ResumeSandboxRequest {
 	return &workerv1.ResumeSandboxRequest{SandboxId: id, Adopt: &workerv1.AdoptSandbox{
 		UserId: "user-1", Image: "agents", BillingModel: "payg", Vcpus: 2, MemoryMb: 1024, DiskGb: 10,
 		Internet: true, IdleTimeoutS: 300, CreatedAtUnixMs: time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC).UnixMilli(),
-		MaxLifetimeS: 86400, FromWorkerId: from,
+		MaxLifetimeS: 86400, FromWorkerId: from, PausedRetentionS: 7200,
 	}}
 }
 
@@ -67,6 +67,7 @@ func TestResumeWithAdoptionAdoptsAnUnknownSandbox(t *testing.T) {
 	got := svc.adopted[0]
 	if got.UserID != "user-1" || got.Image != "agents" || got.VCPUs != 2 || got.MemoryMB != 1024 || got.DiskGB != 10 ||
 		!got.Internet || got.IdleTimeoutS != 300 || got.MaxLifetimeS != 86400 || got.FromWorkerID != "worker-a" ||
+		got.PausedRetentionS != 7200 ||
 		!got.CreatedAt.Equal(time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC)) {
 		t.Fatalf("adoption = %+v", got)
 	}

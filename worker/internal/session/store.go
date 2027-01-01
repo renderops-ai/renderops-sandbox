@@ -37,18 +37,20 @@ type Session struct {
 	IdleTimeout      time.Duration     // reaper pauses after this idle time (per-session)
 	MaxLifetime      time.Duration     // longest it runs before the reaper pauses it, counted from RunningSince (0 = no limit)
 	CreatedAt        time.Time
-	RunningSince     time.Time // last start (create or resume): MaxLifetime counts from here; not in the manifest (only paused sessions are recovered, and a resume sets it)
+	RunningSince     time.Time     // last start (create or resume): MaxLifetime counts from here; not in the manifest (only paused sessions are recovered, and a resume sets it)
+	PausedRetention  time.Duration // kept this long once paused, then deleted (0 = defaultPausedRetention)
 	LastUsed         time.Time
 	RunCount         int
 	TotalExecutionMs float64
 	LastExitCode     *int
-	mu               sync.Mutex            // serializes concurrent runs + pause/resume on same session
-	PooledVM         *firecracker.PooledVM // non-nil when VM came from a pool (active only)
-	Pool             *firecracker.VMPool   // which pool the VM came from (active only)
-	VsockConn        net.Conn              // persistent vsock connection, reused across all calls
-	Terminals        map[string]struct{}   // active guest PTYs, guarded by mu
-	terminalUsedAt   atomic.Int64          // unix nanos of the last typing or output in a terminal (see terminal_activity.go); not guarded by mu
-	agentRecheckAt   time.Time             // a working agent defers the idle pause until then (see agentWorking), guarded by mu
+	mu               sync.Mutex             // serializes concurrent runs + pause/resume on same session
+	PooledVM         *firecracker.PooledVM  // non-nil when VM came from a pool (active only)
+	Pool             *firecracker.VMPool    // which pool the VM came from (active only)
+	VsockConn        net.Conn               // persistent vsock connection, reused across all calls
+	Terminals        map[string]struct{}    // active guest PTYs, guarded by mu
+	parkedGrants     []func(slot int) error // proxy grants detached at pause, bound again on resume; guarded by mu
+	terminalUsedAt   atomic.Int64           // unix nanos of the last typing or output in a terminal (see terminal_activity.go); not guarded by mu
+	agentRecheckAt   time.Time              // a working agent defers a pause until then (see agentWorking), guarded by mu
 
 	// Auto-pause state. When State == StatePaused the VM is gone and these describe how
 	// to resume it: restore from SnapPath/MemPath, reattach WritableDiskPath in place,

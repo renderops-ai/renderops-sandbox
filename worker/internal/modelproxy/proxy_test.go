@@ -264,6 +264,45 @@ func TestUnbindClosesTheListener(t *testing.T) {
 	}
 }
 
+// A pausing sandbox detaches its grant: the old slot stops answering, and
+// the same grant (same token) binds again on the slot it resumes on, until
+// it expires.
+func TestDetachKeepsTheGrantForTheNextSlot(t *testing.T) {
+	h := newHarness(t)
+	if err := h.proxy.Bind("sbx-1", 3, h.grant()); err != nil {
+		t.Fatal(err)
+	}
+	grant, ok := h.proxy.Detach("sbx-1")
+	if !ok || grant != h.grant() {
+		t.Fatalf("detached grant = %+v, %v; want the bound grant", grant, ok)
+	}
+	if resp, err := h.post(3, "/v1/messages", bearer(proxyToken)); err == nil {
+		resp.Body.Close()
+		t.Fatalf("request after detach got %d", resp.StatusCode)
+	}
+	if _, ok := h.proxy.Detach("sbx-1"); ok {
+		t.Fatal("a second detach returned a grant")
+	}
+
+	if err := h.proxy.Bind("sbx-1", 5, grant); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := h.post(5, "/v1/messages", bearer(proxyToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(h.calls) != 1 {
+		t.Fatalf("after rebind: status %d, relay calls %d", resp.StatusCode, len(h.calls))
+	}
+
+	h.proxy.Unbind("sbx-1")
+	h.now = h.now.Add(2 * time.Hour)
+	if err := h.proxy.Bind("sbx-1", 5, grant); err == nil {
+		t.Fatal("an expired detached grant bound again")
+	}
+}
+
 func TestExpiredGrantIsRefused(t *testing.T) {
 	h := newHarness(t)
 	if err := h.proxy.Bind("sbx-1", 3, h.grant()); err != nil {

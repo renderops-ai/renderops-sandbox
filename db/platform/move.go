@@ -197,16 +197,19 @@ func (c *Client) Adoption(ctx context.Context, sandboxID string) (plane.Adoption
 	// from before sandboxes.max_lifetime_ms. Not expires_at: that is when
 	// it idle-pauses or, paused, is deleted.
 	var maxLifetimeMS *int64
+	// Its own paused retention; NULL (the default) stays 0 for the worker.
+	var pausedRetentionMS *int64
 	err := c.pool.QueryRow(ctx, `
 		SELECT s.user_id::text, COALESCE(s.image,'alpine'), s.billing_model, s.vcpus, s.memory_mb, s.disk_gb,
 		       s.internet, s.idle_timeout_ms, s.created_at,
-		       COALESCE(s.max_lifetime_ms, (SELECT p.session_max_lifetime_ms FROM execution_policies p WHERE p.id='default'))::bigint
+		       COALESCE(s.max_lifetime_ms, (SELECT p.session_max_lifetime_ms FROM execution_policies p WHERE p.id='default'))::bigint,
+		       s.paused_retention_ms::bigint
 		FROM sandboxes s
 		WHERE s.id=$1::uuid`,
 		sandboxID,
 	).Scan(&adoption.UserID, &adoption.Image, &adoption.BillingModel, &adoption.VCPUs,
 		&adoption.MemoryMB, &adoption.DiskGB, &adoption.Internet, &idleTimeoutMS,
-		&adoption.CreatedAt, &maxLifetimeMS)
+		&adoption.CreatedAt, &maxLifetimeMS, &pausedRetentionMS)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return plane.Adoption{}, orchestrator.ErrSandboxNotFound
 	}
@@ -217,6 +220,9 @@ func (c *Client) Adoption(ctx context.Context, sandboxID string) (plane.Adoption
 	if maxLifetimeMS != nil && *maxLifetimeMS > 0 {
 		// At least a second: 0 is no limit.
 		adoption.MaxLifetimeS = max(1, int(*maxLifetimeMS/1000))
+	}
+	if pausedRetentionMS != nil && *pausedRetentionMS > 0 {
+		adoption.PausedRetentionS = max(1, int(*pausedRetentionMS/1000))
 	}
 	return adoption, nil
 }

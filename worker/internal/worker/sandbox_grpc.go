@@ -38,17 +38,18 @@ func (s *SandboxGRPCServer) CreateSandbox(ctx context.Context, request *workerv1
 		return nil, err
 	}
 	created, err := s.ops.createSandbox(ctx, plane.CreateRequest{
-		SandboxID:    request.GetSandboxId(),
-		UserID:       request.GetUserId(),
-		Image:        request.GetImage(),
-		BillingModel: request.GetBillingModel(),
-		Env:          request.GetEnv(),
-		VCPUs:        int(request.GetVcpus()),
-		MemoryMB:     int(request.GetMemoryMb()),
-		DiskGB:       int(request.GetDiskGb()),
-		Internet:     request.GetInternet(),
-		IdleTimeoutS: int(request.GetIdleTimeoutS()),
-		MaxLifetimeS: int(request.GetMaxLifetimeS()),
+		SandboxID:        request.GetSandboxId(),
+		UserID:           request.GetUserId(),
+		Image:            request.GetImage(),
+		BillingModel:     request.GetBillingModel(),
+		Env:              request.GetEnv(),
+		VCPUs:            int(request.GetVcpus()),
+		MemoryMB:         int(request.GetMemoryMb()),
+		DiskGB:           int(request.GetDiskGb()),
+		Internet:         request.GetInternet(),
+		IdleTimeoutS:     int(request.GetIdleTimeoutS()),
+		MaxLifetimeS:     int(request.GetMaxLifetimeS()),
+		PausedRetentionS: int(request.GetPausedRetentionS()),
 	})
 	if err != nil {
 		return nil, sandboxStatus(err)
@@ -112,16 +113,17 @@ func (s *SandboxGRPCServer) ResumeSandbox(ctx context.Context, request *workerv1
 	resume := func() error { return s.ops.resumeSandbox(ctx, request.GetSandboxId()) }
 	if adopt := request.GetAdopt(); adopt != nil {
 		adoption := plane.Adoption{
-			UserID:       adopt.GetUserId(),
-			Image:        adopt.GetImage(),
-			BillingModel: adopt.GetBillingModel(),
-			VCPUs:        int(adopt.GetVcpus()),
-			MemoryMB:     int(adopt.GetMemoryMb()),
-			DiskGB:       int(adopt.GetDiskGb()),
-			Internet:     adopt.GetInternet(),
-			IdleTimeoutS: int(adopt.GetIdleTimeoutS()),
-			MaxLifetimeS: int(adopt.GetMaxLifetimeS()),
-			FromWorkerID: adopt.GetFromWorkerId(),
+			UserID:           adopt.GetUserId(),
+			Image:            adopt.GetImage(),
+			BillingModel:     adopt.GetBillingModel(),
+			VCPUs:            int(adopt.GetVcpus()),
+			MemoryMB:         int(adopt.GetMemoryMb()),
+			DiskGB:           int(adopt.GetDiskGb()),
+			Internet:         adopt.GetInternet(),
+			IdleTimeoutS:     int(adopt.GetIdleTimeoutS()),
+			MaxLifetimeS:     int(adopt.GetMaxLifetimeS()),
+			FromWorkerID:     adopt.GetFromWorkerId(),
+			PausedRetentionS: int(adopt.GetPausedRetentionS()),
 		}
 		if ms := adopt.GetCreatedAtUnixMs(); ms > 0 {
 			adoption.CreatedAt = time.UnixMilli(ms)

@@ -62,6 +62,8 @@ message ProvisionSandboxRequest {
   int32 max_lifetime_s = 11;
   // The worker pool to place in; empty means the default.
   string pool = 12;
+  // How long the sandbox is kept once paused (0: the worker's default).
+  int32 paused_retention_s = 13;
 }
 
 message ProvisionSandboxResponse {

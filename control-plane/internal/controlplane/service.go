@@ -55,7 +55,7 @@ func NewService(db *platform.Client, orchestrationClient Orchestrator, workers W
 
 // Create writes the scheduling row first, then asks the orchestrator to reserve
 // a healthy worker and boot this exact UUID. The worker never writes Postgres.
-func (s *Service) Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime time.Duration) (*plane.SessionInfo, error) {
+func (s *Service) Create(ctx context.Context, userID, billingModel, image string, env map[string]string, vcpus, memoryMB, diskGB int, internet bool, idleTimeout, maxLifetime, pausedRetention time.Duration) (*plane.SessionInfo, error) {
 	image, err := sandboximage.Normalize(image)
 	if err != nil {
 		return nil, err
@@ -66,35 +66,37 @@ func (s *Service) Create(ctx context.Context, userID, billingModel, image string
 	}
 	sandboxID := uuid.NewString()
 	if err := s.db.InsertSandbox(ctx, platform.Sandbox{
-		ID:            sandboxID,
-		UserID:        userID,
-		Image:         image,
-		Name:          "sandbox",
-		State:         "scheduling",
-		BillingModel:  billingModel,
-		VCPUs:         vcpus,
-		MemoryMB:      memoryMB,
-		DiskGB:        diskGB,
-		Internet:      internet,
-		IdleTimeoutMs: int(idleTimeout.Milliseconds()),
-		MaxLifetimeMs: int(maxLifetime.Milliseconds()),
+		ID:                sandboxID,
+		UserID:            userID,
+		Image:             image,
+		Name:              "sandbox",
+		State:             "scheduling",
+		BillingModel:      billingModel,
+		VCPUs:             vcpus,
+		MemoryMB:          memoryMB,
+		DiskGB:            diskGB,
+		Internet:          internet,
+		IdleTimeoutMs:     int(idleTimeout.Milliseconds()),
+		MaxLifetimeMs:     int(maxLifetime.Milliseconds()),
+		PausedRetentionMs: int(pausedRetention.Milliseconds()),
 	}); err != nil {
 		return nil, fmt.Errorf("create sandbox scheduling row: %w", err)
 	}
 
 	_, err = s.orchestrator.Provision(ctx, orchestrator.ProvisionRequest{
 		CreateRequest: plane.CreateRequest{
-			SandboxID:    sandboxID,
-			UserID:       userID,
-			Image:        image,
-			BillingModel: billingModel,
-			Env:          env,
-			VCPUs:        vcpus,
-			MemoryMB:     memoryMB,
-			DiskGB:       diskGB,
-			Internet:     internet,
-			IdleTimeoutS: int(idleTimeout.Seconds()),
-			MaxLifetimeS: int(maxLifetime.Seconds()),
+			SandboxID:        sandboxID,
+			UserID:           userID,
+			Image:            image,
+			BillingModel:     billingModel,
+			Env:              env,
+			VCPUs:            vcpus,
+			MemoryMB:         memoryMB,
+			DiskGB:           diskGB,
+			Internet:         internet,
+			IdleTimeoutS:     int(idleTimeout.Seconds()),
+			MaxLifetimeS:     int(maxLifetime.Seconds()),
+			PausedRetentionS: int(pausedRetention.Seconds()),
 		},
 	})
 	if err != nil {
@@ -524,6 +526,9 @@ func sessionFromRow(ref platform.SandboxRef) (*plane.SessionInfo, bool) {
 	}
 	if ref.PausedAt != nil {
 		info.PausedAt = *ref.PausedAt
+	}
+	if ref.PausedRetentionMs != nil {
+		info.PausedRetention = time.Duration(*ref.PausedRetentionMs) * time.Millisecond
 	}
 	return info, true
 }

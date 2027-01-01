@@ -41,6 +41,9 @@ message CreateSandboxRequest {
   bool internet = 9;
   int32 idle_timeout_s = 10;
   int32 max_lifetime_s = 11;
+  // How long the sandbox is kept once paused, then deleted (0: the worker's
+  // default, 30 days).
+  int32 paused_retention_s = 12;
 }
 
 message CreateSandboxResponse {
@@ -122,6 +125,8 @@ message AdoptSandbox {
   int32 max_lifetime_s = 10;
   // The worker the sandbox was paused on, for the logs.
   string from_worker_id = 11;
+  // How long it is kept once paused (0: the worker's default, 30 days).
+  int32 paused_retention_s = 12;
 }
 
 message ResumeSandboxResponse {}

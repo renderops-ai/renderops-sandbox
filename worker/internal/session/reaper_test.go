@@ -67,12 +67,27 @@ func TestReapActionFor(t *testing.T) {
 		},
 		{
 			name: "paused session reaches retention ttl",
-			sess: Session{State: StatePaused, PausedAt: now.Add(-pauseTTL)},
+			sess: Session{State: StatePaused, PausedAt: now.Add(-defaultPausedRetention)},
 			want: reapDestroy,
 		},
 		{
 			name: "paused session remains retained",
-			sess: Session{State: StatePaused, PausedAt: now.Add(-pauseTTL + time.Minute)},
+			sess: Session{State: StatePaused, PausedAt: now.Add(-defaultPausedRetention + time.Minute)},
+			want: reapNone,
+		},
+		{
+			name: "a week paused is no longer the end",
+			sess: Session{State: StatePaused, PausedAt: now.Add(-7*24*time.Hour - time.Minute)},
+			want: reapNone,
+		},
+		{
+			name: "its own paused retention",
+			sess: Session{State: StatePaused, PausedAt: now.Add(-time.Hour), PausedRetention: time.Hour},
+			want: reapDestroy,
+		},
+		{
+			name: "within its own paused retention",
+			sess: Session{State: StatePaused, PausedAt: now.Add(-59 * time.Minute), PausedRetention: time.Hour},
 			want: reapNone,
 		},
 	}

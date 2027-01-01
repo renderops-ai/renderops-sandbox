@@ -463,6 +463,7 @@ func main() {
 	defer gitProxy.Close()
 	workerServer.SetGitProxy(gitProxy)
 	sessionMgr.AddSlotRevoker(gitProxy.Unbind)
+	sessionMgr.AddSlotGrantKeeper(session.KeepSlotGrant(gitProxy.Detach, gitProxy.Bind))
 	// Model access for agent sessions: the proxy holds only per-grant proxy tokens
 	// and forwards to the control plane's relay, which holds the provider keys.
 	if relayURL := cfg.Identity.ControlPlaneURL; relayURL != "" && token != "" {
@@ -474,6 +475,7 @@ func main() {
 		defer modelProxy.Close()
 		workerServer.SetModelProxy(modelProxy)
 		sessionMgr.AddSlotRevoker(modelProxy.Unbind)
+		sessionMgr.AddSlotGrantKeeper(session.KeepSlotGrant(modelProxy.Detach, modelProxy.Bind))
 	} else {
 		slog.Warn("CONTROL_PLANE_INTERNAL_URL or WORKER_TOKEN not set; model access for agent sessions is disabled")
 	}

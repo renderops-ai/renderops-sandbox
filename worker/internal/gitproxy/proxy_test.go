@@ -194,6 +194,42 @@ func TestExpiredAndRevokedGrantsAreRefused(t *testing.T) {
 	}
 }
 
+// A pausing sandbox detaches its grant: the old slot's listener closes, and
+// the same grant binds again on the slot it resumes on, until it expires.
+func TestDetachKeepsTheGrantForTheNextSlot(t *testing.T) {
+	h := newHarness(t, nil)
+	if err := h.proxy.Bind("sbx-1", 2, h.grant("acme/widgets")); err != nil {
+		t.Fatal(err)
+	}
+	grant, ok := h.proxy.Detach("sbx-1")
+	if !ok || grant != h.grant("acme/widgets") {
+		t.Fatalf("detached grant = %+v, %v; want the bound grant", grant, ok)
+	}
+	h.mu.Lock()
+	addr := h.addrs[2]
+	h.mu.Unlock()
+	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("listener still accepting after Detach")
+	}
+	if _, ok := h.proxy.Detach("sbx-1"); ok {
+		t.Fatal("a second detach returned a grant")
+	}
+
+	if err := h.proxy.Bind("sbx-1", 4, grant); err != nil {
+		t.Fatal(err)
+	}
+	if response := h.do(4, http.MethodGet, "/acme/widgets.git/info/refs?service=git-upload-pack", "", nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("after rebind: status %d", response.StatusCode)
+	}
+
+	h.proxy.Unbind("sbx-1")
+	h.now = h.now.Add(2 * time.Hour)
+	if err := h.proxy.Bind("sbx-1", 4, grant); err == nil {
+		t.Fatal("an expired detached grant bound again")
+	}
+}
+
 func TestUpstreamRedirectIsNotPassedToTheGuest(t *testing.T) {
 	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "https://elsewhere.example/acme/widgets.git/info/refs", http.StatusFound)

@@ -70,7 +70,7 @@ func moveTestClient(t *testing.T) (*Client, *pgxpool.Pool) {
 			internet boolean NOT NULL DEFAULT true, idle_timeout_ms integer NOT NULL DEFAULT 120000,
 			created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz,
 			paused_at timestamptz, last_used_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(),
-			model_key_id uuid, max_lifetime_ms integer, api_key_id uuid);
+			model_key_id uuid, max_lifetime_ms integer, api_key_id uuid, paused_retention_ms integer);
 		CREATE TABLE audit_events(scope_type text, scope_id uuid, actor_type text, action text,
 			resource_type text, resource_id text, outcome text, metadata jsonb);
 		CREATE TABLE execution_policies(id text PRIMARY KEY, max_sessions integer NOT NULL,
