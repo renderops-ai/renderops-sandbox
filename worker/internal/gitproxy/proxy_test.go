@@ -201,6 +201,13 @@ func TestDetachKeepsTheGrantForTheNextSlot(t *testing.T) {
 	if err := h.proxy.Bind("sbx-1", 2, h.grant("acme/widgets")); err != nil {
 		t.Fatal(err)
 	}
+	// Use the grant first, as a sandbox does long before it pauses. Bind
+	// serves in a goroutine, and an http.Server closed before that goroutine
+	// starts keeps its listener open until it does, so the dial check below
+	// would race it.
+	if response := h.do(2, http.MethodGet, "/acme/widgets.git/info/refs?service=git-upload-pack", "", nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("before detach: status %d", response.StatusCode)
+	}
 	grant, ok := h.proxy.Detach("sbx-1")
 	if !ok || grant != h.grant("acme/widgets") {
 		t.Fatalf("detached grant = %+v, %v; want the bound grant", grant, ok)
