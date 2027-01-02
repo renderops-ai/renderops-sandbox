@@ -961,7 +961,8 @@ dashboard's Secrets page (stored encrypted). Granting access opens a model proxy
 on the sandbox's own gateway (`http://172.16.0.1:7081`), reachable only from
 inside that sandbox. The guest presents a random proxy token; the worker forwards
 to the control plane, which adds the saved key and allows only the models saved
-with it. Pause and destroy revoke the grant.
+with it. Destroy revokes the grant; a pause keeps it for the resume on the
+same worker (see `POST /session/{sandboxID}/pause`).
 
 ### `GET /v1/model-access`
 
